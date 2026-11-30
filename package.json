@@ -3,7 +3,7 @@
   "displayName": "Agent View",
   "description": "One panel for every Claude Code and Codex chat: live status, context, cost, running subagents and account usage.",
   "publisher": "tuscheteam",
-  "version": "0.16.5",
+  "version": "0.16.7",
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -56,10 +56,11 @@
             "type": "string"
           },
           "default": [
-            "claude-fable-5-1",
-            "gpt-6-astra"
+            "claude-fable-*",
+            "claude-mythos-*",
+            "gpt-*astra*"
           ],
-          "description": "Leaderboard names never recommended as subagent models (flagships priced for orchestration, not fan-out)."
+          "description": "Leaderboard names never recommended as subagent models (flagships priced for orchestration, not fan-out). An entry with * is a pattern: claude-fable-* blocks every Fable version."
         },
         "openEditorsTools.leaderboard.showDeepSeek": {
           "type": "string",
@@ -286,6 +287,12 @@
         "title": "Refresh Chats",
         "category": "Agent View",
         "icon": "$(refresh)"
+      },
+      {
+        "command": "openEditorsTools.rebuildChatsView",
+        "title": "Rebuild Chats View",
+        "category": "Agent View",
+        "icon": "$(debug-restart)"
       },
       {
         "command": "openEditorsTools.leaderboardInfo",
@@ -693,6 +700,11 @@
           "command": "openEditorsTools.arrangeLayout",
           "when": "view == openEditorsTools.chats",
           "group": "layout@1"
+        },
+        {
+          "command": "openEditorsTools.rebuildChatsView",
+          "when": "view == openEditorsTools.chats",
+          "group": "layout@2"
         },
         {
           "command": "openEditorsTools.newClaudeChat",

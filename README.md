@@ -54,6 +54,12 @@ rename or delete it; deleting a section puts its chats back in the history and
 touches nothing else. A section outlives its chats: close a chat and reopen it
 and it returns to its section.
 
+VS Code's tree for the list can break: stale rows sit over a black gap, and a
+click answers "Actual command not found". Agent View notices when the list
+stops loading its child rows, or when it cannot select the open chat, and
+rebuilds the tree. Running chats keep running, and no window reload is needed.
+**Rebuild Chats View** in the view's `...` menu does the same by hand.
+
 ## Chats on another machine
 
 Long jobs belong on a server. With `openEditorsTools.remoteHosts` set to ssh
@@ -159,9 +165,11 @@ It names the best-scoring coding model per provider, one for Claude and one for
 Codex, so an orchestrator picks its subagent model from the board instead of a
 line in your memory that goes stale the next time the ranking moves.
 
-`openEditorsTools.subagentExcludeModels` (default `["claude-fable-5-1",
-"gpt-6-astra"]`) lists names the file never recommends — flagship models priced
-for the orchestrator seat, not for fan-out. A change applies on the next
+`openEditorsTools.subagentExcludeModels` (default `["claude-fable-*",
+"claude-mythos-*", "gpt-*astra*"]`) lists names the file never recommends:
+flagship models priced for the orchestrator seat, not for fan-out. An entry
+with `*` is a pattern that covers every version; any other entry blocks that
+exact name. A change applies on the next
 refresh, no reload. `openEditorsTools.subagentRecommendation.enabled` set to
 `false` stops the file from being written. DeepSeek is never recommended.
 
@@ -485,7 +493,7 @@ running there.
 | `openEditorsTools.chats.showCrossProviderSubagents` | `true` | Codex runs started from a Claude chat (and the reverse) as subagent rows |
 | `openEditorsTools.leaderboard.showDeepSeek` | `auto` | DeepSeek row on the leaderboard: `auto` (while the router is on), `always`, `never` |
 | `openEditorsTools.subagentRecommendation.enabled` | `true` | Write `~/.agent-view/subagent-recommendation.json` |
-| `openEditorsTools.subagentExcludeModels` | `["claude-fable-5-1", "gpt-6-astra"]` | Models never recommended as subagents |
+| `openEditorsTools.subagentExcludeModels` | `["claude-fable-*", "claude-mythos-*", "gpt-*astra*"]` | Models never recommended as subagents (`*` matches any version) |
 | `openEditorsTools.claudeCodeAutoRepair` | `true` | Re-apply the chat-rename fix to new Claude Code installs at startup |
 | `openEditorsTools.accounts.enabled` | `false` | Accounts panel: switch all Claude Code chats between several Claude subscriptions |
 | `openEditorsTools.modelRouter.enabled` | `false` | Run the model router (OpenRouter models in Claude Code) |

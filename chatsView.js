@@ -169,6 +169,9 @@ function usageContribution(message) {
 // per content block), and every record repeats the message's full usage. Keyed
 // by message id, a repeat replaces the earlier contribution; summing every
 // record counted one real chat's tokens and cost nearly twice.
+// A field JSON.stringify skips: the parse-state file never stores it.
+const hidden = (obj, key, value) => Object.defineProperty(obj, key, { value, writable: true, enumerable: false, configurable: true });
+
 class UsageTally {
 	constructor() {
 		this.byId = new Map();
@@ -177,9 +180,25 @@ class UsageTally {
 
 	add(message) {
 		const c = usageContribution(message);
+		// A routed (OpenRouter) contribution keeps what it was priced from: its
+		// billed cost often lands in the router ledger after the transcript
+		// record, and reprice() then fixes it without reading the file again.
+		if (c.routed) hidden(c, '_msg', { id: message.id, model: message.model, usage: message.usage });
 		if (message.id) this.byId.set(message.id, c);
 		else this.loose.push(c);
 		return c;
+	}
+
+	// Price the routed contributions again from the current router ledger.
+	reprice() {
+		const again = (c) => {
+			if (!c._msg) return c;
+			const n = usageContribution(c._msg);
+			hidden(n, '_msg', c._msg);
+			return n;
+		};
+		for (const [id, c] of this.byId) this.byId.set(id, again(c));
+		this.loose = this.loose.map(again);
 	}
 
 	result() {
@@ -853,8 +872,9 @@ const SUBAGENT_ACTIVE_MS = 120000;
 // finished underneath it. 0.13.10 dropped the timer and advanced the frame
 // once per root render, which starved nothing but crawled — the glyph moved
 // only when a watcher or the sweep happened to fire. So now: each tick
-// repaints ONE parent row, round-robin, and while a root refresh is pending
-// or running the tick fires nothing at all (see spinnerTick).
+// repaints the child rows themselves (since 0.16.7; one parent row before),
+// and while a root refresh is pending or the view is hidden the tick fires
+// nothing at all (see spinnerTick).
 const REFRESH_COALESCE_MS = 120;
 
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -863,6 +883,12 @@ const SPINNER_INTERVAL_MS = 200;
 // disposed view) would otherwise mute the spinner forever; past this age the
 // pending flag is treated as stale and dropped.
 const ROOT_PENDING_MAX_MS = 10000;
+// Broken-tree watchdog (see rebuildView in register): how long after a root
+// render the child fetches must have arrived, how many silent renders in a row
+// rebuild the tree, and the least time between two automatic rebuilds.
+const TREE_CHECK_MS = 5000;
+const TREE_STRIKES = 2;
+const TREE_REBUILD_GAP_MS = 60000;
 const subagentCache = new Map();
 let subagentDirty = false;
 
@@ -893,16 +919,50 @@ function readSubagentMeta(transcriptFile) {
 // their transcripts carry the same per-message `usage` and `model` fields — but
 // they are separate files, so a parent chat's own transcript understates what
 // the work cost.
+// The description cut to a child row's width, or null.
+function metaName(meta) {
+	if (!meta || typeof meta.description !== 'string' || !meta.description.trim()) return null;
+	const desc = meta.description.trim();
+	// Same cap style as threadLabel, tighter: a child row shares its line
+	// with model/tokens/age/cost.
+	if (desc.length <= 40) return desc;
+	let cut = desc.slice(0, 39);
+	// The cut can land inside a surrogate pair; a lone high surrogate
+	// renders as U+FFFD in the tree, so drop it before the ellipsis.
+	if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1);
+	return `${cut.trimEnd()}…`;
+}
+
+// A running subagent's transcript grows every few seconds, and Claude Code
+// 2.1.330 writes an api-request-blob record holding the whole request body for
+// every turn, so a busy workflow agent reaches tens of megabytes. Reading each
+// one whole on every refresh blocked the extension host for up to 4 s (CPU
+// profiles of 2026-11-30, readSubagentSummary on top), and a refresh that slow
+// left the spinner racing the root render (see spinnerTick). So a summary keeps
+// its read offset and its tally, and a grown file is read from the offset on.
+// Both live in non-enumerable fields: the parse-state file stores the summary
+// with JSON.stringify, which skips them, so after a reload a changed transcript
+// is read once from the start. The read runs in SUBAGENT_CHUNK pieces, so a
+// first read of a 250 MB transcript neither holds it whole nor passes V8's
+// string limit, and an api-request-blob line is dropped without being decoded.
+const SUBAGENT_CHUNK = 16 * 1024 * 1024;
+const BLOB_HEAD = Buffer.from('{"type":"api-request-blob"');
+
 function readSubagentSummary(file, stat) {
 	const cached = subagentCache.get(file);
+	const ledgerMoved = !!(cached && cached.routed && routerCosts().mtimeMs !== cached.ledgerMtimeMs);
 	// A summary built before meta.json landed must not stick for a transcript
 	// that never changes again: on such a hit, re-check for the meta file once
 	// per refresh and rebuild only when it has appeared.
 	if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size
-		&& (cached._metaApplied || !readSubagentMeta(file))
-		&& !(cached.routed && routerCosts().mtimeMs !== cached.ledgerMtimeMs)) return cached;
+		&& (cached._metaApplied || !readSubagentMeta(file)) && !ledgerMoved) return cached;
 
-	const summary = {
+	// Grown in place: carry on from the stored offset. A shorter file or a
+	// summary from the parse-state file (no tally) reads from the start. A
+	// moved router ledger only reprices the routed messages already counted.
+	const resume = !!(cached && cached._tally instanceof UsageTally && stat.size >= cached._offset);
+	// A fresh object per update: a caller may still hold the previous summary.
+	const summary = resume ? Object.assign({}, cached) : {
 		mtimeMs: stat.mtimeMs,
 		size: stat.size,
 		model: null,
@@ -918,52 +978,98 @@ function readSubagentSummary(file, stat) {
 		cost: 0,
 		totals: { input: 0, output: 0, cacheRead: 0, write5m: 0, write1h: 0 },
 	};
+	hidden(summary, '_tally', resume ? cached._tally : new UsageTally());
+	hidden(summary, '_offset', resume ? cached._offset : 0);
+	hidden(summary, '_promptName', resume ? cached._promptName : null);
+	if (resume && ledgerMoved) summary._tally.reprice();
 
-	const meta = readSubagentMeta(file);
-	summary._metaApplied = !!meta;
-	if (meta) {
-		if (typeof meta.description === 'string' && meta.description.trim()) {
-			const desc = meta.description.trim();
-			// Same cap style as threadLabel, tighter: a child row shares its line
-			// with model/tokens/age/cost.
-			if (desc.length > 40) {
-				let cut = desc.slice(0, 39);
-				// The cut can land inside a surrogate pair; a lone high surrogate
-				// renders as U+FFFD in the tree, so drop it before the ellipsis.
-				if (/[\uD800-\uDBFF]$/.test(cut)) cut = cut.slice(0, -1);
-				summary.name = `${cut.trimEnd()}…`;
-			} else {
-				summary.name = desc;
-			}
+	if (!summary._metaApplied) {
+		const meta = readSubagentMeta(file);
+		summary._metaApplied = !!meta;
+		if (meta) {
+			if (typeof meta.agentType === 'string') summary.kind = meta.agentType;
+			if (typeof meta.workflowPhase === 'string') summary.phase = meta.workflowPhase;
+			if (typeof meta.model === 'string') summary.metaModel = meta.model;
+			summary._metaName = metaName(meta);
 		}
-		if (typeof meta.agentType === 'string') summary.kind = meta.agentType;
-		if (typeof meta.workflowPhase === 'string') summary.phase = meta.workflowPhase;
-		if (typeof meta.model === 'string') summary.metaModel = meta.model;
 	}
 
-	let text;
-	try { text = fs.readFileSync(file, 'utf8'); } catch (_) { return summary; }
+	const consume = (text) => {
+		for (const line of text.split('\n')) {
+			if (!line) continue;
+			// Only assistant records carry usage and the model, and the first user
+			// record names the agent. Everything else, the api-request-blob records
+			// above all, is skipped before JSON.parse.
+			const wantUser = !summary._promptName && line.includes('"type":"user"');
+			if (!wantUser && !line.includes('"type":"assistant"')) continue;
+			let record;
+			try { record = JSON.parse(line); } catch (_) { continue; }
+			if (record.type !== 'assistant' && record.type !== 'user') continue;
+			const message = record.message;
+			if (!message) continue;
 
-	const tally = new UsageTally();
-	for (const line of text.split('\n')) {
-		if (!line) continue;
-		let record;
-		try { record = JSON.parse(line); } catch (_) { continue; }
-		const message = record.message;
-		if (!message) continue;
+			if (!summary._promptName && message.role === 'user') summary._promptName = promptLabel(message.content);
+			// `<synthetic>` is what a replayed or cached turn reports; it is not a
+			// model and would price at the default rate. A sidechain record is a
+			// SUBAGENT turn stored in the same file, so its model must not become
+			// the chat's own: an Opus chat whose subagent ran DeepSeek would
+			// otherwise wear the DeepSeek logo and be priced as routed.
+			if (!record.isSidechain && message.model && message.model !== '<synthetic>') summary.model = message.model;
 
-		if (!summary.name && message.role === 'user') summary.name = promptLabel(message.content);
-		// `<synthetic>` is what a replayed or cached turn reports; it is not a
-		// model and would price at the default rate. A sidechain record is a
-		// SUBAGENT turn stored in the same file, so its model must not become
-		// the chat's own: an Opus chat whose subagent ran DeepSeek would
-		// otherwise wear the DeepSeek logo and be priced as routed.
-		if (!record.isSidechain && message.model && message.model !== '<synthetic>') summary.model = message.model;
+			if (!message.usage) continue;
+			summary._tally.add(message);
+		}
+	};
 
-		if (!message.usage) continue;
-		tally.add(message);
+	// Only whole lines: a record still being written waits for the next pass.
+	// `carry` holds the unfinished line between chunks; a blob line longer than
+	// a chunk is dropped as it streams past (`skipping`).
+	let fd;
+	try {
+		if (summary._offset < stat.size) fd = fs.openSync(file, 'r');
+		let pos = fd === undefined ? stat.size : summary._offset;
+		let carry = null;
+		// A blob line still being written when the last pass ended: drop the
+		// rest of it up to its newline.
+		let skipping = !!(resume && cached._skipping);
+		while (pos < stat.size) {
+			const want = Math.min(SUBAGENT_CHUNK, stat.size - pos);
+			const buf = Buffer.allocUnsafe(want);
+			const got = fs.readSync(fd, buf, 0, want, pos);
+			if (got <= 0) break; // shrank since the stat: the next pass sees it
+			pos += got;
+			let chunk = buf.subarray(0, got);
+			if (skipping) {
+				const lf = chunk.indexOf(10);
+				if (lf < 0) { summary._offset = pos; continue; }
+				chunk = chunk.subarray(lf + 1);
+				summary._offset = pos - chunk.length;
+				skipping = false;
+			}
+			if (carry) chunk = Buffer.concat([carry, chunk]);
+			const end = chunk.lastIndexOf(10);
+			if (end < 0) {
+				// No line ends in this chunk. A blob line is dropped as it goes;
+				// any other line is carried until its newline arrives.
+				if (chunk.subarray(0, BLOB_HEAD.length).equals(BLOB_HEAD)) { skipping = true; carry = null; summary._offset = pos; }
+				else carry = chunk;
+				continue;
+			}
+			consume(chunk.toString('utf8', 0, end + 1));
+			summary._offset = pos - (chunk.length - end - 1);
+			carry = end + 1 < chunk.length ? Buffer.from(chunk.subarray(end + 1)) : null;
+		}
+		hidden(summary, '_skipping', skipping);
+	} catch (_) {
+		// Vanished or locked: keep the previous summary and try again next time.
+		if (fd !== undefined) try { fs.closeSync(fd); } catch (__) { /* already closed */ }
+		return cached || summary;
 	}
-	const sums = tally.result();
+	if (fd !== undefined) try { fs.closeSync(fd); } catch (_) { /* already closed */ }
+	summary.mtimeMs = stat.mtimeMs;
+	summary.size = stat.size;
+	summary.name = summary._metaName || summary._promptName || null;
+	const sums = summary._tally.result();
 	summary.messages = sums.messages;
 	summary.totals = sums.totals;
 	summary.cost = sums.cost;
@@ -3051,9 +3157,11 @@ class ChatsProvider {
 		// Shared spinner frame, advanced by the 200 ms tick (spinnerTick).
 		this._spinnerFrame = 0;
 		this._spinnerTimer = null;
-		// Which parent row the next tick repaints — one per tick, round-robin,
-		// so at most five refresh promises per second are ever in flight.
-		this._spinnerParentIdx = 0;
+		// The tree view, set by register(): a hidden view gets no ticks.
+		this.view = null;
+		// register() watches for a broken tree through these (see rebuildView).
+		this.onRootRendered = null;
+		this.onChildrenFetched = null;
 		// True from "a root refresh was requested" until the root getChildren
 		// returned. Ticks stay silent while it is set: a tick's own refresh is
 		// exactly the kind of in-flight work AsyncDataTree makes the root wait
@@ -3128,32 +3236,37 @@ class ChatsProvider {
 		}, REFRESH_COALESCE_MS);
 	}
 
-	// Advance the shared frame and rewrite every child label in place, then
-	// repaint ONE parent row. A bare fire() would re-read every transcript
-	// five times a second, and firing all parents at once rebuilt the refresh
-	// pile-up that froze the tree in 0.13.9 — so the repaint rotates through
-	// the parents, and yields entirely while a root refresh is in flight.
+	// Advance the shared frame, rewrite every running child label in place and
+	// repaint those child rows: leaves, never a parent. A bare fire() would
+	// re-read every transcript five times a second. Up to 0.16.6 each tick
+	// repainted one parent row, which makes VS Code fetch that row's children
+	// again; a leaf repaint creates and removes no rows at all, so it is the
+	// smallest change the tree can be asked for. (It was not shown to cause the
+	// broken-tree state of 2026-11: VS Code 1.147 queues every repaint behind
+	// the previous one. See rebuildView() in register() for that.) Ticks stay
+	// silent while a root render is pending and while the view is hidden.
 	spinnerTick() {
 		this._spinnerFrame = (this._spinnerFrame + 1) % SPINNER_FRAMES.length;
 		const frame = SPINNER_FRAMES[this._spinnerFrame];
-		const parents = [];
+		const leaves = [];
 		const visit = (item) => {
-			// A section holds chat rows, not subagents: the rows inside it are
-			// the parents the spinner rotates through.
+			// A section holds chat rows, not subagents: visit the rows inside it.
 			if (item.contextValue === 'chatSection') { for (const child of item.subagentItems || []) visit(child); return; }
-			if (!item.subagentItems || !item.subagentItems.length) return;
-			parents.push(item);
-			for (const child of item.subagentItems) child.label = `${frame} ${child.baseLabel}`;
+			for (const child of item.subagentItems || []) {
+				// A stalled task keeps its pause mark and does not spin.
+				if (child.stalled) continue;
+				child.label = `${frame} ${child.baseLabel}`;
+				leaves.push(child);
+			}
 		};
 		for (const item of this.items) visit(item);
 		if (this._rootPending && Date.now() - this._rootPendingSince > ROOT_PENDING_MAX_MS) {
 			this._rootPending = false;
 			if (this.log) this.log('spinner: root refresh watchdog cleared');
 		}
-		if (this._rootPending || !parents.length) return;
-		this._spinnerParentIdx %= parents.length;
-		this._onDidChangeTreeData.fire(parents[this._spinnerParentIdx]);
-		this._spinnerParentIdx = (this._spinnerParentIdx + 1) % parents.length;
+		if (this._rootPending || !leaves.length) return;
+		if (this.view && this.view.visible === false) return;
+		this._onDidChangeTreeData.fire(leaves);
 	}
 
 	// Called after every root render: the interval runs only while a child
@@ -3278,7 +3391,10 @@ class ChatsProvider {
 	async getChildren(element) {
 		// Child level: the subagents attached to a chat row, or the chats a
 		// section holds.
-		if (element) return element.subagentItems || [];
+		if (element) {
+			if (this.onChildrenFetched) this.onChildrenFetched(element);
+			return element.subagentItems || [];
+		}
 
 		// Root render underway: a spinner tick that fired now would hand
 		// AsyncDataTree another child refresh to wait on, so ticks go silent
@@ -3653,6 +3769,7 @@ class ChatsProvider {
 		this._onDidRender.fire();
 		this._rootPending = false;
 		this.updateSpinner();
+		if (this.onRootRendered) this.onRootRendered(this.items);
 		return this.items;
 	}
 
@@ -4020,6 +4137,7 @@ class ChatsProvider {
 				const icon = stalled ? '⏸' : SPINNER_FRAMES[this._spinnerFrame];
 				const tchild = new vscode.TreeItem(`${icon} ${task.label}`, vscode.TreeItemCollapsibleState.None);
 				tchild.baseLabel = task.label;
+				tchild.stalled = stalled;
 				tchild.contextValue = 'backgroundTask';
 				tchild.description = [`${task.kind} · ${formatSpan(now - task.startedAt)}`,
 					stalled ? `no output ${formatSpan(quiet)}` : null].filter(Boolean).join(' · ');
@@ -4284,17 +4402,97 @@ function register(context) {
 	// VS Code never moves it when you switch tabs by any other route — clicking
 	// the tab itself, a keyboard shortcut, a new chat opening. It then read as a
 	// claim about which chat was open while pointing at a different one.
-	const view = vscode.window.createTreeView('openEditorsTools.chats', {
-		treeDataProvider: provider,
-		showCollapseAll: false,
-		dragAndDropController: provider.sectionDragAndDrop(),
-	});
+	//
+	// VS Code's tree can end up holding a row it no longer lists (2026-11-13,
+	// -23, -29, -30). From then on every refresh fails with "TreeError Invalid
+	// tree location", the list keeps stale rows over a black gap, and a click
+	// on one answers "Actual command not found, wanted to execute
+	// openEditorsTools.focusChat". VS Code's own repair is a window reload,
+	// which stops every running chat. rebuildView() disposes this tree view and
+	// creates a new one: VS Code then builds a fresh tree for the same view id
+	// (read in VS Code 1.147: $disposeTree clears the old tree, and the next
+	// registration runs createTree()). The dispose is awaited, or the new
+	// registration lands first and the broken tree stays.
+	let view = null;
+	let viewDisposables = [];
+	// Rows the user collapsed, and expandable rows VS Code fetched children for
+	// at least once in this tree's life (see the watchdog below).
+	const collapsedIds = new Set();
+	const fetchedIds = new Set();
+	const makeView = () => {
+		view = vscode.window.createTreeView('openEditorsTools.chats', {
+			treeDataProvider: provider,
+			showCollapseAll: false,
+			dragAndDropController: provider.sectionDragAndDrop(),
+		});
+		provider.view = view;
+		fetchedIds.clear();
+		if (typeof view.onDidCollapseElement === 'function') {
+			viewDisposables.push(
+				view.onDidCollapseElement((e) => { if (e && e.element && e.element.id) collapsedIds.add(e.element.id); }),
+				view.onDidExpandElement((e) => { if (e && e.element && e.element.id) collapsedIds.delete(e.element.id); }),
+			);
+		}
+	};
+	makeView();
+
+	let rebuilding = null;
+	let lastRebuildAt = 0;
+	let strikes = 0;
+	let lastRevealed = null;
+	const rebuildView = (reason) => {
+		if (rebuilding) return rebuilding;
+		lastRebuildAt = Date.now();
+		strikes = 0;
+		log(`chats view: rebuilding the tree (${reason})`);
+		rebuilding = (async () => {
+			const old = view;
+			provider.view = null;
+			for (const d of viewDisposables.splice(0)) { try { d.dispose(); } catch (_) { /* gone */ } }
+			try { await old.dispose(); } catch (err) { log(`chats view: dispose failed: ${err && err.message ? err.message : err}`); }
+			makeView();
+			lastRevealed = null;
+			provider.refresh();
+		})().finally(() => { rebuilding = null; });
+		return rebuilding;
+	};
+	const autoRebuild = (reason) => {
+		if (Date.now() - lastRebuildAt < TREE_REBUILD_GAP_MS) return;
+		rebuildView(reason);
+	};
+
+	// Watchdog. After a root render VS Code fetches the children of every
+	// expanded row; a broken tree throws in the root's setChildren first and
+	// fetches none. A row counts once VS Code fetched its children in this
+	// tree's life and while the user has not collapsed it, so a row collapsed
+	// in an earlier session never reads as "missing". Two silent renders in a
+	// row rebuild the tree.
+	let renderGen = 0;
+	let fetchGen = 0;
+	provider.onChildrenFetched = (element) => {
+		fetchGen = renderGen;
+		if (element && element.id) fetchedIds.add(element.id);
+	};
+	provider.onRootRendered = (items) => {
+		if (!view || view.visible === false || rebuilding) return;
+		const expected = items.some((it) => it.collapsibleState === vscode.TreeItemCollapsibleState.Expanded
+			&& it.subagentItems && it.subagentItems.length && fetchedIds.has(it.id) && !collapsedIds.has(it.id));
+		if (!expected) return;
+		const g = ++renderGen;
+		setTimeout(() => {
+			if (fetchGen >= g) { strikes = 0; return; }
+			if (!view || view.visible === false || rebuilding) return;
+			strikes += 1;
+			log(`chats view: no child rows fetched after root render ${g} (${strikes} in a row)`);
+			if (strikes >= TREE_STRIKES) autoRebuild('child rows stopped loading');
+		}, TREE_CHECK_MS);
+	};
 
 	// Point the selection at the chat that is actually open. Selection is not
 	// moved for a non-chat tab: the last chat stays marked, which is still the
 	// truth about which chat is in play.
-	let lastRevealed = null;
 	const syncSelection = () => {
+		if (!view || rebuilding) return;
 		const group = vscode.window.tabGroups.all.find((g) => g.isActive);
 		const active = group && group.activeTab;
 		const item = active && provider.itemByTab.get(active);
@@ -4306,9 +4504,17 @@ function register(context) {
 		if (lastRevealed === item.id && !expand) return;
 		lastRevealed = item.id;
 		// focus stays where the user put it — revealing must never steal the
-		// caret out of a chat's input box.
+		// caret out of a chat's input box. A reveal that fails on a broken tree
+		// is the other trigger for a rebuild.
 		Promise.resolve(view.reveal(item, { select: true, focus: false, expand }))
-			.then(undefined, () => { lastRevealed = null; });
+			.then(undefined, (err) => {
+				lastRevealed = null;
+				const msg = String(err && err.message ? err.message : err);
+				if (/Invalid tree location/i.test(msg)) {
+					log(`chats view: reveal failed: ${msg}`);
+					autoRebuild('reveal hit a broken tree');
+				}
+			});
 	};
 	provider.onDidRender(syncSelection);
 
@@ -4402,7 +4608,9 @@ function register(context) {
 		output,
 		watchCredentials(onCredentials),
 		{ dispose: () => credentialsDebounce && clearTimeout(credentialsDebounce) },
-		view,
+		// The current tree view: rebuildView() replaces it.
+		{ dispose: () => { provider.onRootRendered = null; for (const d of viewDisposables.splice(0)) { try { d.dispose(); } catch (_) { /* gone */ } } if (view) view.dispose(); } },
+		vscode.commands.registerCommand('openEditorsTools.rebuildChatsView', () => rebuildView('command')),
 		vscode.window.registerWebviewViewProvider('openEditorsTools.usage', usageView, {
 			// Cheap to keep alive, and it avoids a blank flash every time the
 			// container is revealed.

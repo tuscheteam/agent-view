@@ -58,8 +58,11 @@ Opt-in (`openEditorsTools.accounts.enabled`); code in `accounts.js` (vscode-free
   `CLAUDE_CODE_OAUTH_TOKEN` (`--setting-sources project --strict-mcp-config
   --no-session-persistence`, in the temp dir, about 4 s, one tiny Haiku turn on that account).
   Only that run may refuse a token: a wrong one answered "API Error: 401 OAuth access token is
-  invalid". A plain `/v1/messages` call with an OAuth bearer answers 429 outside Claude Code,
-  so it is no test.
+  invalid". A plain `/v1/messages` call with an OAuth bearer answered 429 outside Claude Code
+  on 2026-11-11, so it was no test then. On 2026-11-30 the same plain OAuth `/v1/messages`
+  call with a setup-token answered 200 (LLM gateway multi-account measurement). The usage
+  endpoint `/api/oauth/usage` refused a setup-token the same day with 403
+  `oauth_scope_insufficient`.
 - **The weekly figure rides on every reply.** Claude Code's replies carry
   `anthropic-ratelimit-unified-7d-utilization=0.34` (a fraction), `-7d-reset=1794888000`
   (epoch seconds) and `-7d-status` (`allowed`, `allowed_warning`, `rejected`). A verified Ultra
@@ -221,6 +224,54 @@ is not billed this way.
 
 Clicking a row focuses that chat. There is no API to activate an arbitrary tab and a webview tab
 has no URI to re-open, so it focuses the owning editor group and then jumps by tab index.
+
+### Subagent rows, the spinner and a tree that broke for good (0.16.7)
+
+On 2026-11-13, 2026-11-23, 2026-11-29 and 2026-11-30 the Chats view broke the same way:
+- Scrolling showed stale rows over a black gap.
+- A click answered "Actual command not found, wanted to execute openEditorsTools.focusChat".
+- The renderer log filled with `TreeError [openEditorsTools.chats] Invalid tree location`: 1,840 entries
+  on 2026-11-29/30, one per refresh. Each came from `AsyncDataTree.setChildren`, asking `isCollapsed`
+  for a row the tree had lost.
+- Only a window reload repaired it. VS Code keeps the lost row under its stable id, so every later
+  refresh trips over it, and the stale rows keep commands the extension host had already dropped.
+
+What is known about the cause:
+- **The broken state.** In VS Code 1.147, `createTreeNode` writes a row into the tree's node map
+  before `spliceSimple` attaches it to its parent. A splice that throws partway leaves a mapped row
+  that its parent does not list, which is the "Invalid tree location" state. The throw that started
+  it is not in any log: on 2026-11-30 the first entry was the TreeError itself, at 06:20:50.
+- **Blocked extension host.** Each time, the extension host hung around the first error, and VS
+  Code's CPU profiles put `readSubagentSummary` on top. It read every growing subagent transcript
+  whole on each refresh. Claude Code 2.1.330 writes an `api-request-blob` record with the full
+  request body for every turn, so a busy workflow agent reaches 40 MB with 25 messages.
+- **Not the spinner.** An adversarial review (2026-11-30) read VS Code's code: every repaint fired
+  through `onDidChangeTreeData` waits for the previous one, and a row refresh waits for a running
+  root refresh, so the old one-parent-per-tick repaint cannot overlap a root render.
+
+Since 0.16.7:
+- **Incremental subagent reads.**
+  - A subagent summary keeps its byte offset and tally, and a grown file is read from the offset on.
+    Both fields are non-enumerable, so the parse-state file does not store them.
+  - The read runs in 16 MB chunks. An `api-request-blob` line is dropped without decoding, also
+    across passes while it is still being written.
+  - A failed read keeps the previous summary and retries on the next refresh.
+  - A router ledger move reprices the routed (DeepSeek) messages in memory, with no file read.
+  - On the 40 largest subagent transcripts of a day (464 MB), the whole-file parse took 1.8 s per
+    refresh; a read after an append takes about 1 ms.
+- **Recovery without a reload.** `rebuildView()` in `register()` disposes the tree view, awaits
+  the dispose, and creates a new one. VS Code then builds a fresh tree for the same view id. It
+  runs in three cases:
+  - **Watchdog:** after a root render, VS Code fetches the children of every expanded row, and a
+    broken tree fetches none. A row counts once its children were fetched in this tree's life and
+    while the user has not collapsed it. Two root renders in a row without such a fetch rebuild the
+    tree.
+  - **Reveal:** a reveal that fails with "Invalid tree location" rebuilds the tree.
+  - **Command:** Rebuild Chats View in the view's `...` menu.
+  Automatic rebuilds are at least 60 s apart, and each one is logged in the Agent View output.
+- **Spinner.** A tick fires one event with the child rows (leaves) only, which creates and removes
+  no rows. Ticks stay silent while a root render is pending and while the view is hidden. A stalled
+  background task keeps its pause mark.
 
 ## Most-recent-first ordering
 

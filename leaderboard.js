@@ -19,7 +19,9 @@ const TIMER_MAX_MS = 24 * 60 * 60 * 1000;
 const ALLOWED_PROVIDERS = new Set(['openai', 'anthropic', 'deepseek']);
 // Flagship models are priced for the orchestrator seat, not for fan-out, so
 // they never win the subagent recommendation even when they top the board.
-const DEFAULT_SUBAGENT_EXCLUDE = ['claude-fable-5-1', 'gpt-6-astra'];
+// Patterns cover every version: the exact list of 0.16.5 ('claude-fable-5-1',
+// 'gpt-6-astra') let claude-fable-5-2 and gpt-6.2-astra through (2026-11-29).
+const DEFAULT_SUBAGENT_EXCLUDE = ['claude-fable-*', 'claude-mythos-*', 'gpt-*astra*'];
 const RECOMMENDATION_DIR = '.agent-view';
 const RECOMMENDATION_FILE = 'subagent-recommendation.json';
 // One fetch per slot across all windows: every window reads this file before
@@ -492,13 +494,19 @@ function normalizeModelName(name) {
 	return value;
 }
 
+// An entry with '*' is a pattern ('claude-fable-*' blocks every Fable version);
+// any other entry blocks that exact name.
 function buildExcludeSet(excluded) {
-	const set = new Set();
+	const names = new Set();
+	const patterns = [];
+	const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 	for (const entry of Array.isArray(excluded) ? excluded : []) {
 		const name = normalizeModelName(entry);
-		if (name) set.add(name);
+		if (!name) continue;
+		if (name.includes('*')) patterns.push(new RegExp('^' + name.split('*').map(escape).join('.*') + '$'));
+		else names.add(name);
 	}
-	return set;
+	return { has: (name) => names.has(name) || patterns.some((re) => re.test(name)) };
 }
 
 // DeepSeek rows are fetched and cached but drawn only when asked for, and
