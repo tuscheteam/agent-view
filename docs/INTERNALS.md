@@ -69,6 +69,12 @@ Opt-in (`openEditorsTools.accounts.enabled`); code in `accounts.js` (vscode-free
   account sends no 5-hour headers. The router records them per token fingerprint in
   `~/.agent-view/account-usage.json` (8 days, 20 entries: the `/login` access token has the
   same `sk-ant-oat01-` prefix and rotates).
+- **The `/login` token expires while an added account runs.** Claude Code renews
+  `~/.claude/.credentials.json` only when it uses that token. On 2026-12-01 the token had
+  expired on 2026-11-29 and the `/login` row still showed 97 % "due" 3.5 h after its weekly
+  reset. Agent View does not renew the token itself: a refresh rotates the refresh token
+  under Claude Code. The row settles windows past their reset to 0 % and names the figure's
+  age.
 - **Reading the token from `setup-token`.** Shell integration's `executeCommand` +
   `read()` returns the raw output. A narrow terminal wraps the token, so
   `tokenCandidates` offers joined and unjoined variants and the checks above pick the one that

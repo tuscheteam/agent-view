@@ -183,14 +183,19 @@ function usageRow(name, cls, usage, widths) {
 	if (usage.error) return `<div class="urow ${cls}"><div class="head"><span class="uname">${name}</span></div><div class="sub">${escapeHtml(failureText(usage))}</div></div>`;
 	if (!usage.windows.length) return `<div class="urow ${cls}"><div class="head"><span class="uname">${name}</span><span class="muted">no limits reported</span></div></div>`;
 
+	const now = Date.now();
 	const lines = usage.windows
 		.map(([label, w]) => {
-			const pct = clamp(w.pct);
+			// Stale bars outlive their window: past its reset the window is
+			// empty, not "97 % due".
+			const over = !!w.resetsAt && w.resetsAt <= now;
+			const pct = over ? 0 : clamp(w.pct);
 			widths.add(pct);
-			const reset = w.resetsAt ? formatReset(w.resetsAt) : '';
+			const reset = !over && w.resetsAt ? formatReset(w.resetsAt) : '';
 			// title= gives a native tooltip, which spells out what the
 			// right-hand column means without spending a line on it.
-			return `<div class="win" title="${escapeHtml(label)} window · ${pct}% used${reset ? ` · resets in ${escapeHtml(reset)}` : ''}">
+			const tip = over ? ` · reset ${ago(w.resetsAt)} ago` : `${reset ? ` · resets in ${reset}` : ''}`;
+			return `<div class="win" title="${escapeHtml(label)} window · ${pct}% used${escapeHtml(tip)}">
 	<span class="label">${escapeHtml(label)}</span>
 	<span class="track"><span class="fill w${pct}"></span></span>
 	<span class="pct">${pct}%</span>
@@ -201,8 +206,11 @@ function usageRow(name, cls, usage, widths) {
 
 	// No line under the bars for a lookup that merely waited: the age and
 	// the next try stay in the row tooltip, where they explain the numbers
-	// without reading as a defect on a healthy panel.
-	const stale = '';
+	// without reading as a defect on a healthy panel. A caller's note (the
+	// /login row while an added account runs, whose token cannot renew) gets
+	// a line with the figure's age.
+	const age = usage.note && usage.stale && usage.stale.since ? ago(usage.stale.since) : null;
+	const stale = usage.note ? `\n<div class="sub">${escapeHtml(age && age !== 'just now' ? `Read ${age} ago. ${usage.note}` : usage.note)}</div>` : '';
 	return `<div class="urow ${cls}">
 <div class="head"><span class="uname">${name}</span><span class="sub" title="${escapeHtml(usage.stale ? staleText(usage.stale) : usage.plan || '')}">${escapeHtml(usage.plan || '')}</span></div>
 ${lines}${stale}

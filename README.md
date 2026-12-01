@@ -292,6 +292,10 @@ right-click on an account opens **Use This Account**, **Rename Account...** and
   new account.
 - When the account in use has spent its week (or its 5-hour window), the panel
   says so and offers an account that still has room.
+- While an added account runs the chats, Claude Code does not renew the
+  `/login` token. The `/login` row then keeps its last figure and says how old
+  it is; **Refresh** cannot read a new one. A window whose reset has passed
+  reads 0 %. The figure updates once chats run on that account again.
 - **Rename Account...** and **Remove Account...** exist for added accounts.
   Remove does not revoke the token; it stays valid for its year.
 - The eye in the title bar blurs every account name (for a screenshot or a

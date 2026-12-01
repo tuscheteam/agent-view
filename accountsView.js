@@ -120,6 +120,15 @@ class AccountsViewProvider {
 		// Only Claude Code renews the /login token, and it does not while an
 		// added account runs the chats: the expiry note would blame the wrong thing.
 		if (activeToken && loginUsage && loginUsage.error && loginUsage.auth) loginUsage = { error: 'Usage shows again once chats run on this account.' };
+		if (loginUsage && !loginUsage.error) {
+			// The last good bars stay on screen while the lookup fails. A window
+			// whose reset has passed since then is empty, for the limit notice too.
+			loginUsage = { ...loginUsage, windows: accounts.settleWindows(loginUsage.windows) };
+			// With an added account in use the /login token expires and stays
+			// expired (2026-12-01: a 2-day-old 97 % after the weekly reset), so the
+			// row says how old its figure is.
+			if (activeToken && loginUsage.stale && loginUsage.stale.auth) loginUsage.note = 'Updates once chats run on this account.';
+		}
 		rows.push({
 			kind: 'login',
 			id: 'login',
