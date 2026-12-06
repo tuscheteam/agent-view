@@ -3,6 +3,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const { readAntigravityUsage } = require('./antigravity');
 
 // Remaining-quota lookups for both agents. Neither writes its quota to disk, so
 // both of these go out and ask:
@@ -484,11 +485,14 @@ class UsageCache {
 	constructor(onChange, log, options = {}) {
 		this.onChange = onChange;
 		this.log = log || (() => {});
-		this.entries = { claude: null, codex: null };
+		this.entries = { claude: null, codex: null, antigravity: null };
 		this.inFlight = {};
 		this.now = options.now || Date.now;
 		this.fetchImpl = options.fetchImpl || globalThis.fetch;
-		this.claudeState = new ClaudeUsageState(options.stateDir === undefined ? path.join(os.homedir(), '.agent-view') : options.stateDir);
+		this.readAntigravity = options.readAntigravity || readAntigravityUsage;
+		const stateDir = options.stateDir === undefined ? path.join(os.homedir(), '.agent-view') : options.stateDir;
+		this.claudeState = new ClaudeUsageState(stateDir);
+		this.antigravityStateFile = stateDir ? path.join(stateDir, 'antigravity-usage.json') : null;
 		this.owner = `${process.pid}-${crypto.randomBytes(5).toString('hex')}`;
 	}
 
@@ -497,6 +501,13 @@ class UsageCache {
 			const st = this.claudeState.read();
 			if (this._claudeDue(st, 'tick')) this._refreshClaude('tick');
 			return this._claudeView(this.claudeState.read());
+		}
+		if (provider === 'antigravity') {
+			const entry = this.entries.antigravity;
+			const cached = entry ? entry.value : this._readAntigravityCache();
+			const ttl = entry && entry.value && (entry.value.error || entry.value.stale) ? ERROR_TTL_MS : TTL_MS;
+			if (!entry || this.now() - entry.at > ttl) this._refresh('antigravity');
+			return cached;
 		}
 		const entry = this.entries[provider];
 		const ttl = entry && entry.value && entry.value.error ? ERROR_TTL_MS : TTL_MS;
@@ -522,6 +533,8 @@ class UsageCache {
 	refreshAll() {
 		this.entries.codex = null;
 		this._refresh('codex');
+		this.entries.antigravity = null;
+		this._refresh('antigravity');
 		const st = this.claudeState.read();
 		if (this._claudeDue(st, 'refresh')) this._refreshClaude('refresh');
 		else if (this.onChange) this.onChange();
@@ -617,18 +630,65 @@ class UsageCache {
 			});
 	}
 
+	_readAntigravityCache() {
+		if (!this.antigravityStateFile) return null;
+		try {
+			const parsed = JSON.parse(fs.readFileSync(this.antigravityStateFile, 'utf8'));
+			if (parsed && Array.isArray(parsed.windows) && parsed.windows.length) return parsed;
+		} catch (_) { /* missing or unreadable */ }
+		return null;
+	}
+
+	_writeAntigravityCache(value) {
+		if (!this.antigravityStateFile || !value || !Array.isArray(value.windows) || !value.windows.length) return;
+		const tmp = `${this.antigravityStateFile}.${process.pid}.tmp`;
+		const text = JSON.stringify({ email: value.email || null, plan: value.plan || null, windows: value.windows, at: value.at || this.now() });
+		try {
+			fs.mkdirSync(path.dirname(this.antigravityStateFile), { recursive: true });
+			fs.writeFileSync(tmp, text);
+			for (let attempt = 0; attempt < 5; attempt++) {
+				try { fs.renameSync(tmp, this.antigravityStateFile); return; } catch (err) {
+					if (!err || !['EPERM', 'EBUSY', 'EACCES'].includes(err.code)) break;
+					Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+				}
+			}
+			try { fs.writeFileSync(this.antigravityStateFile, text); } catch (_) { /* memory only */ }
+		} catch (_) { /* memory only */ } finally {
+			try { fs.unlinkSync(tmp); } catch (_) { /* renamed or never written */ }
+		}
+	}
+
 	_refresh(provider) {
-		if (provider !== 'codex' || this.inFlight[provider]) return;
-		const read = readCodexUsage;
+		if ((provider !== 'codex' && provider !== 'antigravity') || this.inFlight[provider]) return;
+		const read = provider === 'antigravity' ? () => this.readAntigravity() : readCodexUsage;
 		const startedAt = Date.now();
 		this.inFlight[provider] = Promise.resolve()
 			.then(read)
 			.catch((err) => ({ error: err && err.message ? err.message : String(err) }))
-			.then((value) => {
-				this.entries[provider] = { at: Date.now(), value };
+			.then((raw) => {
+				let value = raw;
+				if (provider === 'antigravity') {
+					const prev = (this.entries.antigravity && this.entries.antigravity.value && !this.entries.antigravity.value.error && !this.entries.antigravity.value.unavailable)
+						? this.entries.antigravity.value : this._readAntigravityCache();
+					if (value && Array.isArray(value.windows) && value.windows.length) {
+						value = {
+							...value,
+							email: value.email || (prev && prev.email) || null,
+							plan: value.plan || (prev && prev.plan) || null,
+							at: value.at || this.now(),
+						};
+						this._writeAntigravityCache(value);
+					} else if (value && value.error && prev && Array.isArray(prev.windows) && prev.windows.length) {
+						value = { ...prev, stale: { since: prev.at || null, error: value.error } };
+					}
+				}
+				this.entries[provider] = { at: this.now(), value };
 				delete this.inFlight[provider];
 				const took = Date.now() - startedAt;
-				this.log(`${provider} usage: ${value && value.error ? `ERROR ${value.error}` : `${(value && value.windows || []).length} window(s)`} (${took}ms)`);
+				const desc = value && value.unavailable ? 'unavailable'
+					: value && value.error ? `ERROR ${value.error}`
+						: `${(value && value.windows || []).length} window(s)${value && value.stale ? ' stale' : ''}`;
+				this.log(`${provider} usage: ${desc} (${took}ms)`);
 				if (this.onChange) this.onChange();
 			});
 	}

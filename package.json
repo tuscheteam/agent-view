@@ -1,9 +1,9 @@
 {
   "name": "agent-view",
   "displayName": "Agent View",
-  "description": "One panel for every Claude Code and Codex chat: live status, context, cost, running subagents and account usage.",
+  "description": "One panel for every Claude Code, Codex and Antigravity chat: live status, context, cost, running subagents and account usage.",
   "publisher": "tuscheteam",
-  "version": "0.16.8",
+  "version": "0.16.11",
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -28,6 +28,12 @@
           "type": "number",
           "default": 30,
           "markdownDescription": "Codex chats with no activity in this many days are collapsed into one \"N older Codex chats hidden\" row. `0` lists every Codex chat Codex itself still shows. Claude chats use `openEditorsTools.closedChatHours`.",
+          "scope": "application"
+        },
+        "openEditorsTools.antigravityClosedDays": {
+          "type": "number",
+          "default": 30,
+          "markdownDescription": "Antigravity chats with no activity in this many days are collapsed into one \"N older Antigravity chats hidden\" row. Active, running and pinned conversations always show. `0` lists every Antigravity chat.",
           "scope": "application"
         },
         "openEditorsTools.closedChatHours": {
@@ -271,6 +277,15 @@
         }
       },
       {
+        "command": "openEditorsTools.newAntigravityChat",
+        "title": "New Antigravity Chat",
+        "category": "Agent View",
+        "icon": {
+          "light": "resources/antigravity.svg",
+          "dark": "resources/antigravity.svg"
+        }
+      },
+      {
         "command": "openEditorsTools.pin",
         "title": "Pin Active Editor",
         "category": "Agent View",
@@ -333,6 +348,22 @@
         "title": "Open Claude Session in Tab",
         "category": "Agent View",
         "icon": "$(history)"
+      },
+      {
+        "command": "openEditorsTools.openAntigravityConversation",
+        "title": "Open Antigravity Conversation",
+        "category": "Agent View",
+        "icon": "$(history)"
+      },
+      {
+        "command": "openEditorsTools.openAntigravityChat",
+        "title": "Open Antigravity Chat",
+        "category": "Agent View"
+      },
+      {
+        "command": "openEditorsTools.showAllAntigravityChats",
+        "title": "Show All Antigravity Chats",
+        "category": "Agent View"
       },
       {
         "command": "openEditorsTools.openCodexInSidebar",
@@ -405,6 +436,38 @@
         "title": "New Section",
         "category": "Agent View",
         "icon": "$(new-folder)"
+      },
+      {
+        "command": "openEditorsTools.newChatInSection",
+        "title": "New Chat in Section…",
+        "category": "Agent View",
+        "icon": "$(add)"
+      },
+      {
+        "command": "openEditorsTools.newClaudeChatInSection",
+        "title": "New Claude Chat",
+        "category": "Agent View"
+      },
+      {
+        "command": "openEditorsTools.newAntigravityChatInSection",
+        "title": "New Antigravity Chat",
+        "category": "Agent View"
+      },
+      {
+        "command": "openEditorsTools.newCodexChatInSection",
+        "title": "New Codex Agent",
+        "category": "Agent View"
+      },
+      {
+        "command": "openEditorsTools.newRemoteChatInSection",
+        "title": "New Remote Chat…",
+        "category": "Agent View"
+      },
+      {
+        "command": "openEditorsTools.newRemoteChat",
+        "title": "New Remote Chat (VPS)…",
+        "category": "Agent View",
+        "icon": "$(vm)"
       },
       {
         "command": "openEditorsTools.renameSection",
@@ -551,6 +614,30 @@
           "when": "false"
         },
         {
+          "command": "openEditorsTools.openAntigravityChat",
+          "when": "false"
+        },
+        {
+          "command": "openEditorsTools.newChatInSection",
+          "when": "false"
+        },
+        {
+          "command": "openEditorsTools.newClaudeChatInSection",
+          "when": "false"
+        },
+        {
+          "command": "openEditorsTools.newAntigravityChatInSection",
+          "when": "false"
+        },
+        {
+          "command": "openEditorsTools.newCodexChatInSection",
+          "when": "false"
+        },
+        {
+          "command": "openEditorsTools.newRemoteChatInSection",
+          "when": "false"
+        },
+        {
           "command": "openEditorsTools.openCodexInSidebar",
           "when": "false"
         },
@@ -656,33 +743,58 @@
         },
         {
           "command": "openEditorsTools.renameChat",
-          "when": "view == openEditorsTools.chats && viewItem =~ /^(claudeChat|closedClaudeChat|codexChat|closedCodexChat|codexLiveChat|codexClosedChat|remoteChat|claudeChatArchived|closedClaudeChatArchived|codexChatArchived|closedCodexChatArchived|codexLiveChatArchived|codexClosedChatArchived|remoteChatArchived)$/",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(claudeChat|closedClaudeChat|codexChat|closedCodexChat|codexLiveChat|codexClosedChat|antigravityChat|remoteChat|claudeChatArchived|closedClaudeChatArchived|codexChatArchived|closedCodexChatArchived|codexLiveChatArchived|codexClosedChatArchived|antigravityChatArchived|remoteChatArchived)$/",
           "group": "section@0"
         },
         {
           "command": "openEditorsTools.moveChatToSection",
-          "when": "view == openEditorsTools.chats && viewItem =~ /^(claudeChat|closedClaudeChat|codexChat|closedCodexChat|codexLiveChat|codexClosedChat|remoteChat)$/",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(claudeChat|closedClaudeChat|codexChat|closedCodexChat|codexLiveChat|codexClosedChat|antigravityChat|remoteChat)$/",
           "group": "section@1"
         },
         {
           "command": "openEditorsTools.removeFromSection",
-          "when": "view == openEditorsTools.chats && viewItem =~ /^(claudeChat|closedClaudeChat|codexChat|closedCodexChat|codexLiveChat|codexClosedChat|remoteChat|claudeChatArchived|closedClaudeChatArchived|codexChatArchived|closedCodexChatArchived|codexLiveChatArchived|codexClosedChatArchived|remoteChatArchived)$/",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(claudeChat|closedClaudeChat|codexChat|closedCodexChat|codexLiveChat|codexClosedChat|antigravityChat|remoteChat|claudeChatArchived|closedClaudeChatArchived|codexChatArchived|closedCodexChatArchived|codexLiveChatArchived|codexClosedChatArchived|antigravityChatArchived|remoteChatArchived)$/",
           "group": "section@2"
         },
         {
           "command": "openEditorsTools.markChatUnread",
-          "when": "view == openEditorsTools.chats && viewItem =~ /^(claudeChat|claudeChatArchived)$/",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(claudeChat|claudeChatArchived|antigravityChat|antigravityChatArchived)$/",
           "group": "read@1"
         },
         {
           "command": "openEditorsTools.archiveChat",
-          "when": "view == openEditorsTools.chats && viewItem =~ /^(claudeChat|closedClaudeChat|codexChat|closedCodexChat|codexLiveChat|codexClosedChat|remoteChat)$/",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(claudeChat|closedClaudeChat|codexChat|closedCodexChat|codexLiveChat|codexClosedChat|antigravityChat|remoteChat)$/",
           "group": "section@3"
         },
         {
           "command": "openEditorsTools.unarchiveChat",
-          "when": "view == openEditorsTools.chats && viewItem =~ /^(claudeChatArchived|closedClaudeChatArchived|codexChatArchived|closedCodexChatArchived|codexLiveChatArchived|codexClosedChatArchived|remoteChatArchived)$/",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(claudeChatArchived|closedClaudeChatArchived|codexChatArchived|closedCodexChatArchived|codexLiveChatArchived|codexClosedChatArchived|antigravityChatArchived|remoteChatArchived)$/",
           "group": "section@4"
+        },
+        {
+          "command": "openEditorsTools.newChatInSection",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection)$/",
+          "group": "inline@1"
+        },
+        {
+          "command": "openEditorsTools.newClaudeChatInSection",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection)$/",
+          "group": "1_new@1"
+        },
+        {
+          "command": "openEditorsTools.newAntigravityChatInSection",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection)$/",
+          "group": "1_new@2"
+        },
+        {
+          "command": "openEditorsTools.newCodexChatInSection",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection)$/",
+          "group": "1_new@3"
+        },
+        {
+          "command": "openEditorsTools.newRemoteChatInSection",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection)$/",
+          "group": "1_new@4"
         },
         {
           "command": "openEditorsTools.renameSection",
@@ -727,9 +839,14 @@
           "group": "navigation@4"
         },
         {
-          "command": "openEditorsTools.refreshChats",
+          "command": "openEditorsTools.newAntigravityChat",
           "when": "view == openEditorsTools.chats",
           "group": "navigation@5"
+        },
+        {
+          "command": "openEditorsTools.refreshChats",
+          "when": "view == openEditorsTools.chats",
+          "group": "navigation@6"
         },
         {
           "command": "openEditorsTools.leaderboardInfo",
@@ -764,12 +881,12 @@
         {
           "command": "openEditorsTools.newSection",
           "when": "view == openEditorsTools.chats",
-          "group": "navigation@6"
+          "group": "navigation@7"
         },
         {
           "command": "openEditorsTools.toggleArchivedChats",
           "when": "view == openEditorsTools.chats",
-          "group": "navigation@7"
+          "group": "navigation@8"
         },
         {
           "command": "openEditorsTools.addClaudeAccount",

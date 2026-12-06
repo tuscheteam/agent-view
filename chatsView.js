@@ -1,4 +1,5 @@
 const vscode = require('vscode');
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -15,6 +16,7 @@ const { AccountsViewProvider, NAMES_HIDDEN_CONTEXT } = require('./accountsView')
 const accountsCore = require('./accounts');
 const { LeaderboardCache, DEFAULT_SUBAGENT_EXCLUDE, visibleRows } = require('./leaderboard');
 const { LeaderboardViewProvider, infoLines } = require('./leaderboardView');
+const { AntigravityIndex, AntigravityWorkspaceState, antigravityStateOf, antigravityDir } = require('./antigravity');
 
 // A CHATS tree of our own, because the built-in OPEN EDITORS rows cannot carry
 // extra information: Claude chats are createWebviewPanel("claudeVSCodePanel")
@@ -889,6 +891,30 @@ const ROOT_PENDING_MAX_MS = 10000;
 const TREE_CHECK_MS = 5000;
 const TREE_STRIKES = 2;
 const TREE_REBUILD_GAP_MS = 60000;
+// Row fields an in-place update leaves alone: the row's identity, its place
+// in the tree and whether VS Code shows it open (VS Code keeps that itself).
+const PATCH_KEEP = new Set(['id', 'collapsibleState', 'subagentItems', 'parentItem']);
+// Everything VS Code draws for a row, as one string: two rows with the same
+// key look the same, so a repaint can be skipped.
+function visibleKeyOf(item) {
+	const icon = (i) => {
+		if (!i) return '';
+		if (typeof i === 'string') return i;
+		if (i.id !== undefined) return `theme:${i.id}:${i.color && i.color.id ? i.color.id : ''}`;
+		if (i.light || i.dark) return `pair:${icon(i.light)}|${icon(i.dark)}`;
+		return `uri:${String(i)}`;
+	};
+	const text = (t) => (t && typeof t === 'object' ? `md:${t.value}` : String(t === undefined || t === null ? '' : t));
+	const json = (v) => { try { return JSON.stringify(v); } catch (_) { return String(Math.random()); } };
+	const label = item.label && typeof item.label === 'object' ? json(item.label) : String(item.label === undefined ? '' : item.label);
+	const cmd = item.command ? `${item.command.command}|${json(item.command.arguments || [])}` : '';
+	return [
+		label, text(item.description), text(item.tooltip), icon(item.iconPath), item.contextValue || '',
+		item.resourceUri ? String(item.resourceUri) : '', cmd,
+		item.checkboxState === undefined ? '' : json(item.checkboxState),
+		item.accessibilityInformation ? json(item.accessibilityInformation) : '',
+	].join('\u0001');
+}
 const subagentCache = new Map();
 let subagentDirty = false;
 
@@ -2015,6 +2041,48 @@ function codexUri(conversationId) {
 // is exactly the Claude behaviour. The tab lands in CHATS via codexTabs() as
 // soon as the conversation exists.
 const CODEX_EXTENSION_ID = 'openai.chatgpt';
+const ANTIGRAVITY_EXTENSION_ID = 'google.google-antigravity';
+const antigravityState = new AntigravityWorkspaceState();
+
+function antigravityInWindow(entry, cutoff, activeId) {
+	if (!entry) return false;
+	if (entry.pinned) return true;
+	if (activeId && entry.id === activeId) return true;
+	if (entry.waitingQuestion || entry.runState === 'RUN_STATE_RUNNING' || entry.runState === 'RUN_STATE_CANCELLING') return true;
+	return !cutoff || entry.lastActivity >= cutoff;
+}
+
+function requireAntigravity() {
+	if (vscode.extensions.getExtension(ANTIGRAVITY_EXTENSION_ID)) return true;
+	vscode.window.showWarningMessage('This needs the Google Antigravity extension, which is not installed.');
+	return false;
+}
+
+async function openAntigravityConversation(conversationId) {
+	if (!requireAntigravity()) return false;
+	try {
+		await vscode.commands.executeCommand('antigravity.openConversation', conversationId);
+		return true;
+	} catch (_) {
+		try {
+			await vscode.commands.executeCommand('antigravity.panel.focus');
+		} catch (err) {
+			vscode.window.showErrorMessage(`Could not open Antigravity conversation — ${err.message}`);
+		}
+		return false;
+	}
+}
+
+async function newAntigravityChat() {
+	if (!requireAntigravity()) return false;
+	try {
+		await vscode.commands.executeCommand('antigravity.startNewConversation');
+		return true;
+	} catch (err) {
+		vscode.window.showErrorMessage(`Could not start a new Antigravity chat: ${err.message}`);
+		return false;
+	}
+}
 
 // register() hands over its Output-channel logger so the free-function Codex
 // commands can trace the sidebar route they navigate to.
@@ -2916,7 +2984,11 @@ function uriFor(sessionId) {
 // being closed and reopened, and a stale entry is ignored rather than shown.
 const SECTIONS_KEY = 'openEditorsTools.chatSections';
 const sectionStore = {
-	state: { sections: [], assign: {} },
+	// collapsed: the sections the user closed. VS Code forgets a closed row
+	// whenever it builds the tree anew (a window reload, a tree rebuild, a
+	// section that was empty for a moment) and then opens it from the row's
+	// own state, so the state has to live here.
+	state: { sections: [], assign: {}, collapsed: [] },
 	context: null,
 	load(context) {
 		if (context) this.context = context;
@@ -2932,8 +3004,22 @@ const sectionStore = {
 			// list instead of vanishing.
 			if (ids.has(String(id))) assign[key] = String(id);
 		}
-		this.state = { sections, assign };
+		const collapsed = Array.isArray(state.collapsed) ? [...new Set(state.collapsed.map(String))].filter((id) => ids.has(id)) : [];
+		this.state = { sections, assign, collapsed };
 		return this.state;
+	},
+	isCollapsed(id) {
+		return Array.isArray(this.state.collapsed) && this.state.collapsed.includes(id);
+	},
+	setCollapsed(id, collapsed) {
+		if (!id || !this.byId(id)) return false;
+		if (!Array.isArray(this.state.collapsed)) this.state.collapsed = [];
+		const has = this.state.collapsed.includes(id);
+		if (collapsed === has) return false;
+		if (collapsed) this.state.collapsed.push(id);
+		else this.state.collapsed = this.state.collapsed.filter((x) => x !== id);
+		this.save();
+		return true;
 	},
 	save() {
 		const store = this.context && this.context.workspaceState;
@@ -2958,6 +3044,7 @@ const sectionStore = {
 	remove(id) {
 		this.state.sections = this.state.sections.filter((x) => x.id !== id);
 		for (const [key, val] of Object.entries(this.state.assign)) if (val === id) delete this.state.assign[key];
+		if (Array.isArray(this.state.collapsed)) this.state.collapsed = this.state.collapsed.filter((x) => x !== id);
 		this.save();
 	},
 	move(id, beforeId) {
@@ -3093,6 +3180,12 @@ const archivedChats = {
 		if (row.kind === 'codex' || row.kind === 'codex-live' || row.kind === 'codex-closed') {
 			return Number(row.data.lastActivity) > this.archivedAt(key) + ARCHIVE_SLACK_CODEX_MS ? 'the thread was used after it was archived' : null;
 		}
+		if (row.kind === 'antigravity') {
+			const typedAt = Number(row.data.lastTypedAt) || 0;
+			if (typedAt > this.archivedAt(key) + ARCHIVE_SLACK_MS) return 'a message was typed after it was archived';
+			if ((row.state === 'running' || row.state === 'question') && Number(row.data.lastActivity) > this.archivedAt(key) + ARCHIVE_SLACK_MS) return 'the chat is active after it was archived';
+			return null;
+		}
 		const typedAt = Number(row.data.lastTypedAt) || 0;
 		if (typedAt > this.archivedAt(key) + ARCHIVE_SLACK_MS) return 'a message was typed after it was archived';
 		if (this.legacy.has(key) && row.kind === 'claude' && row.tab && typedAt > this.archivedAt(key) - LEGACY_REVIVE_MS) return 'it is open in a tab and was written in during the last day';
@@ -3126,10 +3219,115 @@ const archivedChats = {
 function chatRowKey(row) {
 	if (!row) return null;
 	if ((row.kind === 'claude' || row.kind === 'claude-closed') && row.data && row.data.sessionId) return `claude:${row.data.sessionId}`;
+	if (row.kind === 'antigravity' && row.conversationId) return `antigravity:${row.conversationId}`;
 	if (row.conversationId) return `codex:${row.conversationId}`;
 	if (row.kind === 'remote' && row.data) return `remote:${row.data.host}:${row.data.sessionId}`;
 	return null;
 }
+
+function pendingKindOf(row) {
+	if (!row) return null;
+	if (row.kind === 'claude' || row.kind === 'claude-closed') return 'claude';
+	if (row.kind === 'codex' || row.kind === 'codex-live' || row.kind === 'codex-closed') return 'codex';
+	if (row.kind === 'antigravity') return 'antigravity';
+	if (row.kind === 'remote') return 'remote';
+	return null;
+}
+
+function rowIdOf(row) {
+	if (!row) return null;
+	if ((row.kind === 'claude' || row.kind === 'claude-closed') && row.data) return row.data.sessionId || null;
+	if (row.kind === 'antigravity') return row.conversationId || null;
+	if (row.conversationId) return row.conversationId;
+	if (row.kind === 'remote' && row.data) return row.data.sessionId || null;
+	return null;
+}
+
+// Pending auto-file assignments for chats started from inside a section.
+// Antigravity (via CreateConversation) and remote chats (pre-assigned UUID) file
+// immediately; Claude and Codex only get a session/thread id on the first
+// message, so their newly opened tab (or next new id) is bound to the section
+// as soon as it appears.
+const PENDING_SECTION_TTL_MS = 15 * 60 * 1000;
+const PENDING_TAB_GRACE_MS = 5000;
+class PendingSectionQueue {
+	constructor() {
+		this.entries = [];
+	}
+
+	clear() {
+		this.entries = [];
+	}
+
+	hasTab(tab) {
+		return Boolean(tab) && this.entries.some((p) => p.tab === tab);
+	}
+
+	add({ kind, sectionId, beforeIds, tab = null, at = Date.now() }) {
+		if (!kind || !sectionId) return null;
+		const entry = { kind, sectionId, beforeIds: new Set(beforeIds || []), tab, at };
+		this.entries.push(entry);
+		return entry;
+	}
+
+	claim(rows, openTabs, now = Date.now()) {
+		if (!this.entries.length) return [];
+		const liveTabs = new Set(openTabs || []);
+		const claimed = [];
+		const assignedKeys = new Set();
+
+		this.entries = this.entries.filter((p) => {
+			if (now - p.at > PENDING_SECTION_TTL_MS) return false;
+			if (!sectionStore.byId(p.sectionId)) return false;
+			if (p.tab && !liveTabs.has(p.tab) && now - p.at > PENDING_TAB_GRACE_MS) return false;
+			return true;
+		});
+
+		// Pass 1: exact tab match so two parallel new chats in different sections never cross-file.
+		for (let i = 0; i < this.entries.length;) {
+			const p = this.entries[i];
+			if (!p.tab) { i++; continue; }
+			const row = rows.find((r) => r.tab === p.tab);
+			const key = row ? chatRowKey(row) : null;
+			const id = row ? rowIdOf(row) : null;
+			if (key && id && !p.beforeIds.has(id) && !sectionStore.sectionOf(key) && !assignedKeys.has(key)) {
+				sectionStore.assign(key, p.sectionId);
+				assignedKeys.add(key);
+				claimed.push({ key, sectionId: p.sectionId });
+				this.entries.splice(i, 1);
+				continue;
+			}
+			i++;
+		}
+
+		// Pass 2: tabless match (Antigravity fallback, Codex sidebar, Claude side panel).
+		for (let i = 0; i < this.entries.length;) {
+			const p = this.entries[i];
+			if (p.tab) { i++; continue; }
+			const match = rows.find((r) => {
+				if (pendingKindOf(r) !== p.kind) return false;
+				const key = chatRowKey(r);
+				const id = rowIdOf(r);
+				if (!key || !id || p.beforeIds.has(id)) return false;
+				if (sectionStore.sectionOf(key) || assignedKeys.has(key)) return false;
+				const stamp = (r.data && (r.data.createTime || r.data.lastActivity)) || 0;
+				return stamp >= p.at - 5000;
+			});
+			if (match) {
+				const key = chatRowKey(match);
+				sectionStore.assign(key, p.sectionId);
+				assignedKeys.add(key);
+				claimed.push({ key, sectionId: p.sectionId });
+				this.entries.splice(i, 1);
+				continue;
+			}
+			i++;
+		}
+
+		return claimed;
+	}
+}
+const pendingSections = new PendingSectionQueue();
 
 class ChatsProvider {
 	constructor(index, extensionUri, decorations, seen) {
@@ -3144,7 +3342,9 @@ class ChatsProvider {
 		this.icon = vscode.Uri.joinPath(extensionUri, 'resources', 'claude.svg');
 		this.codexIcon = vscode.Uri.joinPath(extensionUri, 'resources', 'codex.svg');
 		this.deepseekIcon = vscode.Uri.joinPath(extensionUri, 'resources', 'deepseek.svg');
+		this.antigravityIcon = vscode.Uri.joinPath(extensionUri, 'resources', 'antigravity.svg');
 		this.codex = new CodexIndex();
+		this.antigravity = new AntigravityIndex();
 		// codexTabs() is a free function shared by commands that run outside
 		// any provider, so it reaches the thread index through this ref.
 		codexIndexForTabs = this.codex;
@@ -3168,6 +3368,18 @@ class ChatsProvider {
 		// for, and enough of them back to back starve it out entirely.
 		this._rootPending = false;
 		this._rootPendingSince = 0;
+		// _render(): a build in progress, another render asked for meanwhile,
+		// a root render asked of VS Code and not yet fetched, and a root render
+		// requested whatever the comparison says.
+		this._rendering = false;
+		this._renderAgain = false;
+		this._awaitingRoot = false;
+		this._awaitingRootSince = 0;
+		this._fullRender = false;
+		this._rootSeq = 0;
+		this._parkTimer = null;
+		// Counted for the 10-minute line in the Agent View log.
+		this.renderStats = { root: 0, inPlace: 0, repainted: 0 };
 		// Labels of tabs the scan could not classify, as last logged — the
 		// "unrecognised tabs" diagnostic line fires only when this set changes.
 		this._lastUnrecognised = '';
@@ -3206,7 +3418,9 @@ class ChatsProvider {
 	// A file write that changes nothing visible costs a render, and an active
 	// chat writes constantly. Compare what the list is built from first.
 	refreshIfChanged() {
-		const stamp = typeof this.index.stamp === 'function' ? this.index.stamp() : null;
+		const cStamp = typeof this.index.stamp === 'function' ? this.index.stamp() : null;
+		const aStamp = this.antigravity && typeof this.antigravity.stamp === 'function' ? this.antigravity.stamp() : '';
+		const stamp = cStamp !== null ? `${cStamp}|${aStamp}` : null;
 		if (stamp !== null && stamp === this._lastStamp) return;
 		this._lastStamp = stamp;
 		this.refresh();
@@ -3221,18 +3435,24 @@ class ChatsProvider {
 		this.seen.flush();
 	}
 
-	refresh() {
-		// The one place a root refresh is requested. Marking it before the
-		// fire() lets spinnerTick yield until the render lands. Calls that
-		// arrive within a moment of each other collapse into one render: a
-		// burst of file events used to queue a render per event, and the tree
-		// sat with its progress bar on while they drained.
+	refresh(full) {
+		// The one place a render is requested. Marking it before the work
+		// lets spinnerTick yield until the render lands. Calls that arrive
+		// within a moment of each other collapse into one render: a burst of
+		// file events used to queue a render per event, and the tree sat with
+		// its progress bar on while they drained. full asks for a root render
+		// even when no row changed (a new tree view needs its rows).
 		this._rootPending = true;
 		this._rootPendingSince = Date.now();
+		if (full) this._fullRender = true;
 		if (this._refreshTimer) return;
 		this._refreshTimer = setTimeout(() => {
 			this._refreshTimer = null;
-			this._onDidChangeTreeData.fire();
+			this._render().catch((err) => {
+				this._rendering = false;
+				if (this.log) this.log(`render failed: ${err && err.message ? err.message : err}`);
+				this._fireRoot();
+			});
 		}, REFRESH_COALESCE_MS);
 	}
 
@@ -3404,10 +3624,37 @@ class ChatsProvider {
 		this._rootPending = true;
 		this._rootPendingSince = Date.now();
 
+		// VS Code keeps only the root fetch that started last; an older one
+		// that finishes later must not replace the rows on screen.
+		const seq = ++this._rootSeq;
+		let built;
+		try {
+			built = await this._buildRoot();
+		} catch (err) {
+			// A failed root fetch must not park later renders behind it.
+			if (seq === this._rootSeq) {
+				this._awaitingRoot = false;
+				this._rootPending = false;
+				this._afterRender();
+			}
+			throw err;
+		}
+		if (seq !== this._rootSeq) return built.items;
+		return this._commitRoot(built);
+	}
+
+	// Everything a root render shows, built without touching the tree. The
+	// result becomes the new root (_commitRoot) or, when no row came, went or
+	// moved, new text on the rows VS Code already shows (_render).
+	async _buildRoot() {
 		const folder = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
-		await this.index.refresh(folder ? folder.uri.fsPath : null);
+		await Promise.all([
+			this.index.refresh(folder ? folder.uri.fsPath : null),
+			this.antigravity.refresh().catch((err) => { if (this.log) this.log(`antigravity refresh failed: ${err && err.message ? err.message : err}`); }),
+		]);
 
 		this.codex.refresh();
+		antigravityState.refresh();
 		const live = liveSessionIds();
 		const defaultModel = claudeDefaultModel(folder && folder.uri.fsPath);
 
@@ -3530,8 +3777,7 @@ class ChatsProvider {
 		const openSessionIds = new Set(rows.filter((r) => r.kind === 'claude' && r.data).map((r) => r.data.sessionId));
 
 		this.hasRunningSubagents = rows.some((r) => (r.subs && r.subs.length) || (r.tasks && r.tasks.length));
-		// Codex rows are appended below, so re-check after they land.
-		this.decorations.replace(rows.map((r) => [r.data && r.data.sessionId, r.state]));
+		// Decorations are replaced below once Antigravity rows are built too.
 		this.seen.flush();
 
 		// Codex threads carry no pending-tool or liveness signal, so they never
@@ -3655,6 +3901,30 @@ class ChatsProvider {
 			if (codexHidden) rows.push({ kind: 'codex-hidden', count: codexHidden, days: codexDays });
 		}
 
+		// Antigravity chats live in Antigravity's sidebar panel (one active
+		// conversation at a time, plus recent history in the hub/SQLite). All
+		// active, running, pinned and in-window conversations join this list
+		// regardless of closedChatHours, with their own antigravityClosedDays
+		// window mirroring Codex.
+		const agyDays = vscode.workspace.getConfiguration('openEditorsTools').get('antigravityClosedDays', 30);
+		const agyCutoff = agyDays > 0 ? Date.now() - agyDays * 86400e3 : 0;
+		const activeAgyId = antigravityState.activeConversationId;
+		const agyHidden = [];
+		for (const [id, entry] of this.antigravity.byId) {
+			if (entry.archived) continue;
+			if (!antigravityInWindow(entry, agyCutoff, activeAgyId)) { agyHidden.push(entry); continue; }
+			const isActivePanel = !!(activeAgyId && activeAgyId === id);
+			const state = antigravityStateOf(entry, this.seen, isActivePanel);
+			const subs = this.antigravity.subagentsFor(id, Date.now() - SUBAGENT_ACTIVE_MS);
+			rows.push({ kind: 'antigravity', conversationId: id, data: entry, state, activeInPanel: isActivePanel, subs });
+		}
+		if (agyHidden.length) rows.push({ kind: 'antigravity-hidden', count: agyHidden.length, entries: agyHidden, days: agyDays });
+		this.hasRunningSubagents = this.hasRunningSubagents || rows.some((r) => r.kind === 'antigravity' && r.subs && r.subs.length);
+		this.hasRunningAntigravity = rows.some((r) => r.kind === 'antigravity' && (r.state === 'running' || r.state === 'question'));
+		this.decorations.replace(rows.map((r) => (r.kind === 'antigravity'
+			? [`antigravity:${r.conversationId}`, r.state]
+			: [r.kind === 'claude' && r.data ? r.data.sessionId : null, r.state])));
+
 		// Chats from the hosts in openEditorsTools.remoteHosts join the history
 		// before it is sorted, so they take their place by age like any other
 		// row. The cache fills in the background; this pass only reads it.
@@ -3697,13 +3967,23 @@ class ChatsProvider {
 				: row.kind === 'codex-live' ? this._codexLiveItem(row)
 				: row.kind === 'claude-closed' ? this._closedClaudeItem(row.data, row.live, row.side)
 				: row.kind === 'codex-hidden' ? this._hiddenCodexItem(row)
+				: row.kind === 'antigravity-hidden' ? this._hiddenAntigravityItem(row)
 				: row.kind === 'claude-hidden' ? this._hiddenClaudeItem(row)
-					: row.kind === 'codex-closed' ? this._closedCodexItem(row)
+				: row.kind === 'codex-closed' ? this._closedCodexItem(row)
+				: row.kind === 'antigravity' ? this._antigravityItem(row)
 				: row.kind === 'remote' ? this._remoteItem(row)
 				: this._item(row);
 			item.expandable = Boolean(item.subagentItems && item.subagentItems.length);
 			return { item, tab: row.tab };
 		});
+		// Auto-file newly created chats started from a section before building the
+		// section tree, so they appear inside their section on the very first render.
+		const openTabRefs = [...claudeTabs().map((t) => t.tab), ...codexTabs().map((t) => t.tab)];
+		const filed = pendingSections.claim(rows, openTabRefs);
+		if (filed.length && this.log) {
+			for (const f of filed) this.log(`section: auto-filed ${f.key} into ${f.sectionId}`);
+		}
+
 		// Sections sit above the history, in the order they were made. A chat
 		// assigned to one leaves the flat list; unassigned chats stay where
 		// they were, so a list without sections looks exactly as before.
@@ -3733,12 +4013,13 @@ class ChatsProvider {
 		const placed = new Set();
 		const sectionItems = sections.sections.map((sec) => {
 			const children = visible.filter((k) => k.key && sections.assign[k.key] === sec.id).map((k) => { placed.add(k.key); return k.item; });
-			const node = new vscode.TreeItem(sec.name, children.length ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None);
+			const open = sectionStore.isCollapsed(sec.id) ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.Expanded;
+			const node = new vscode.TreeItem(sec.name, children.length ? open : vscode.TreeItemCollapsibleState.None);
 			node.id = `section:${sec.id}`;
 			node.contextValue = 'chatSection';
 			node.iconPath = new vscode.ThemeIcon('folder');
 			node.description = children.length ? String(children.length) : 'empty';
-			node.tooltip = `${sec.name} — ${children.length} chat(s). Drag a chat onto this section to file it here, or right-click a chat and choose Move to Section.`;
+			node.tooltip = `${sec.name}: ${children.length} chat(s). Click + or right-click to start a new chat here, or drag a chat onto this section.`;
 			// reveal() walks upward from a chat, so a filed chat names its section.
 			for (const child of children) child.parentItem = node;
 			node.subagentItems = children;
@@ -3748,17 +4029,39 @@ class ChatsProvider {
 		});
 		const rootChats = visible.filter((k) => !(k.key && placed.has(k.key))).map((k) => k.item);
 		if (archivedCount) rootChats.push(this._archivedFoldItem(archivedCount, archivedChats.shown));
-		this.items = [...sectionItems, ...rootChats];
-		this.rememberModels(rows);
-		this.itemByTab = new Map(items.filter((x) => x.tab).map((x) => [x.tab, x.item]));
+		// The row each tab points at; a later entry for the same tab wins.
+		const tabTargets = items.filter((x) => x.tab).map((x) => [x.tab, x.item]);
 		const foldItem = items.find((x) => x.item.id === 'claude-hidden');
-		if (foldItem && !this.showTranscriptless) for (const r of transcriptless) this.itemByTab.set(r.tab, foldItem.item);
+		if (foldItem && !this.showTranscriptless) for (const r of transcriptless) tabTargets.push([r.tab, foldItem.item]);
 		// An open tab of a hidden archived chat points at the archive row, so
 		// selection sync never reveals an item that is not in the tree.
 		const archiveFold = rootChats.find((it) => it.id === 'archived-fold');
 		if (archiveFold && !archivedChats.shown) {
-			keyed.forEach((k, i) => { if (archivedChats.has(k.key) && items[i].tab) this.itemByTab.set(items[i].tab, archiveFold); });
+			keyed.forEach((k, i) => { if (archivedChats.has(k.key) && items[i].tab) tabTargets.push([items[i].tab, archiveFold]); });
 		}
+		return { items: [...sectionItems, ...rootChats], rows, tabTargets };
+	}
+
+	// A new root list: VS Code replaces every row.
+	_commitRoot(built) {
+		this.renderStats.root += 1;
+		this.items = built.items;
+		this._applyTables(built, (item) => item);
+		this._awaitingRoot = false;
+		this._onDidRender.fire();
+		this._rootPending = false;
+		this.updateSpinner();
+		if (this.onRootRendered) this.onRootRendered(this.items);
+		this._afterRender();
+		return this.items;
+	}
+
+	// The lookups the commands and the selection read, pointed at the rows
+	// the tree holds. resolve() maps a freshly built row to the row on screen.
+	_applyTables(built, resolve) {
+		const { rows } = built;
+		this.rememberModels(rows);
+		this.itemByTab = new Map(built.tabTargets.map(([tab, item]) => [tab, resolve(item)]));
 		// For the right-click placement commands: which tab holds a session,
 		// and whether that chat is mid-turn.
 		lastTabOwners = new Map(rows.filter((r) => r.kind === 'claude' && r.data).map((r) => [r.tab, r.data.sessionId]));
@@ -3766,11 +4069,101 @@ class ChatsProvider {
 			.map((r) => [r.data.sessionId, { tab: r.tab, running: r.state === 'running' || r.state === 'question' || !!(r.tab && r.tab.isDirty) }]));
 		this.liveTabless = new Set(rows.filter((r) => r.kind === 'claude-closed' && r.live).map((r) => r.data.sessionId));
 		this._logUnrecognisedTabs();
-		this._onDidRender.fire();
-		this._rootPending = false;
-		this.updateSpinner();
-		if (this.onRootRendered) this.onRootRendered(this.items);
-		return this.items;
+	}
+
+	// VS Code shows its loading bar over the list for as long as a root
+	// render takes, and an active chat used to cause one every couple of
+	// seconds (each transcript write). Now the list is built here first. When
+	// the same rows stand in the same order, only the rows whose text, icon or
+	// tooltip changed are repainted, which needs no root fetch. A row that came,
+	// went or moved still gets a root render.
+	async _render() {
+		if (this._rendering) { this._renderAgain = true; return; }
+		// A root render is on its way: the next comparison starts from its rows.
+		// Should VS Code never fetch it, the parked render runs once the wait
+		// has run out.
+		const waited = Date.now() - this._awaitingRootSince;
+		if (this._awaitingRoot && waited < ROOT_PENDING_MAX_MS) {
+			this._renderAgain = true;
+			if (!this._parkTimer) {
+				this._parkTimer = setTimeout(() => {
+					this._parkTimer = null;
+					if (this._renderAgain) { this._renderAgain = false; this.refresh(); }
+				}, ROOT_PENDING_MAX_MS - waited + 50);
+			}
+			return;
+		}
+		const hidden = !this.view || this.view.visible === false;
+		if (this._fullRender || hidden || !this.items.length) {
+			this._fullRender = false;
+			this._fireRoot();
+			return;
+		}
+		this._rendering = true;
+		let built = null;
+		try {
+			built = await this._buildRoot();
+		} catch (err) {
+			if (this.log) this.log(`render failed, asking for a root render: ${err && err.message ? err.message : err}`);
+		} finally {
+			this._rendering = false;
+		}
+		const patch = built && !this._fullRender && this.view && this.view.visible !== false ? this._patch(this.items, built.items) : null;
+		if (!patch) {
+			// The root fetch builds the list again: it must show the state at
+			// the moment VS Code asks, not the one compared here.
+			this._fullRender = false;
+			this._fireRoot();
+		} else {
+			this.renderStats.inPlace += 1;
+			this.renderStats.repainted += patch.changed.length;
+			this._applyTables(built, (item) => patch.pairs.get(item) || item);
+			this._onDidRender.fire();
+			this._rootPending = false;
+			this.updateSpinner();
+			if (patch.changed.length) this._onDidChangeTreeData.fire(patch.changed);
+		}
+		this._afterRender();
+	}
+
+	_fireRoot() {
+		if (this.view && this.view.visible !== false) {
+			this._awaitingRoot = true;
+			this._awaitingRootSince = Date.now();
+		}
+		this._onDidChangeTreeData.fire();
+	}
+
+	_afterRender() {
+		if (!this._renderAgain) return;
+		this._renderAgain = false;
+		this.refresh();
+	}
+
+	// Copies a fresh build onto the rows on screen when both have the same
+	// rows in the same places (ids, order, nesting, expandable or not).
+	// Returns null otherwise. changed lists the rows whose visible fields
+	// differ, also inside a closed section: VS Code keeps those rows and
+	// shows them as they were when the section opens again, so they must be
+	// repainted too. A row the tree does not hold is dropped by VS Code.
+	_patch(oldList, newList) {
+		const shape = (list) => (list || []).map((it) => `${it.id}${it.collapsibleState ? '+' : '-'}(${shape(it.subagentItems)})`).join(',');
+		if (!oldList.length || shape(oldList) !== shape(newList)) return null;
+		const pairs = new Map();
+		const changed = [];
+		const walk = (olds, news) => {
+			olds.forEach((o, i) => {
+				const n = news[i];
+				pairs.set(n, o);
+				const before = visibleKeyOf(o);
+				for (const k of Object.keys(o)) if (!PATCH_KEEP.has(k) && !Object.prototype.hasOwnProperty.call(n, k)) delete o[k];
+				for (const k of Object.keys(n)) if (!PATCH_KEEP.has(k)) o[k] = n[k];
+				if (visibleKeyOf(o) !== before) changed.push(o);
+				walk(o.subagentItems || [], n.subagentItems || []);
+			});
+		};
+		walk(oldList, newList);
+		return { pairs, changed };
 	}
 
 	// Diagnostic trail for tabs the scan cannot classify — a webview view
@@ -3961,6 +4354,83 @@ class ChatsProvider {
 		md.appendMarkdown(`\nClick to show every Codex chat (sets \`openEditorsTools.codexClosedDays\` to 0).`);
 		item.tooltip = md;
 		item.command = { command: 'openEditorsTools.showAllCodexChats', title: 'Show all Codex chats' };
+		return item;
+	}
+
+	_hiddenAntigravityItem(row) {
+		const item = new vscode.TreeItem(`${row.count} older Antigravity chat${row.count === 1 ? '' : 's'} hidden`, vscode.TreeItemCollapsibleState.None);
+		item.id = 'antigravity-hidden';
+		item.iconPath = new vscode.ThemeIcon('history');
+		item.contextValue = 'antigravityHidden';
+		item.description = `${row.days} d window`;
+		const md = new vscode.MarkdownString();
+		const older = (row.entries || []).slice().sort((a, b) => b.lastActivity - a.lastActivity);
+		md.appendMarkdown(`${row.count} Antigravity chat${row.count === 1 ? '' : 's'} with no activity in the last ${row.days} days.\n\n`);
+		for (const t of older.slice(0, 8)) md.appendMarkdown(`- ${t.title}\n`);
+		md.appendMarkdown(`\nClick to show every Antigravity chat (sets \`openEditorsTools.antigravityClosedDays\` to 0).`);
+		item.tooltip = md;
+		item.command = { command: 'openEditorsTools.showAllAntigravityChats', title: 'Show all Antigravity chats' };
+		return item;
+	}
+
+	_antigravityItem(row) {
+		const { data, conversationId, state, subs } = row;
+		const hasSubs = Boolean(subs && subs.length);
+		const label = chatNames.get(`antigravity:${conversationId}`) || data.title;
+		const item = new vscode.TreeItem(label, hasSubs
+			? vscode.TreeItemCollapsibleState.Expanded
+			: vscode.TreeItemCollapsibleState.None);
+		item.id = `antigravity:${conversationId}`;
+		item.conversationId = conversationId;
+		item.iconPath = this.antigravityIcon;
+		item.contextValue = 'antigravityChat';
+		item.resourceUri = uriFor(`antigravity:${conversationId}`);
+		item.command = {
+			command: 'openEditorsTools.openAntigravityChat',
+			title: 'Open Antigravity conversation',
+			arguments: [conversationId],
+		};
+
+		if (hasSubs) {
+			item.subagentItems = subs.map((sub) => {
+				const child = new vscode.TreeItem(`${SPINNER_FRAMES[this._spinnerFrame]} ${sub.name}`, vscode.TreeItemCollapsibleState.None);
+				child.baseLabel = sub.name;
+				child.id = `${item.id}:agent:${sub.id}`;
+				child.parentItem = item;
+				child.contextValue = 'subagent';
+				child.description = [sub.model, sub.tokens ? `${formatTokens(sub.tokens)} tok` : null, formatAge(sub.lastActivity)].filter(Boolean).join(' · ');
+				child.tooltip = `${sub.name} — Antigravity subagent of this conversation.`;
+				return child;
+			});
+		}
+
+		const live = state === 'running' || state === 'question';
+		const elapsed = live && data.lastUserAt ? formatSpan(Math.max(0, Date.now() - data.lastUserAt)) : null;
+		item.description = [
+			hasSubs ? `${subs.length} agent${subs.length > 1 ? 's' : ''}` : null,
+			live ? (elapsed ? `${elapsed} turn` : 'working…') : formatAge(data.lastActivity),
+			data.contextTokens ? `${formatTokens(data.contextTokens)}/${formatTokens(data.contextLimit)}` : null,
+			data.model || null,
+		].filter(Boolean).join(' · ');
+
+		const pct = data.contextLimit && data.contextTokens ? Math.round((data.contextTokens / data.contextLimit) * 100) : 0;
+		const md = new vscode.MarkdownString();
+		md.appendMarkdown(`**${label}**\n\n`);
+		md.appendMarkdown(`| | |\n|---|---|\n`);
+		md.appendMarkdown(`| Agent | Antigravity |\n`);
+		md.appendMarkdown(`| Status | ${(DECORATION[state] && DECORATION[state].tooltip) || 'Idle'} |\n`);
+		if (data.model) md.appendMarkdown(`| Model | \`${data.model}\` |\n`);
+		md.appendMarkdown(`| Last activity | ${formatAge(data.lastActivity)} |\n`);
+		if (data.contextTokens) md.appendMarkdown(`| Context in play | ${data.contextTokens.toLocaleString()} / ${data.contextLimit.toLocaleString()} (${pct}%) |\n`);
+		if (data.turns) md.appendMarkdown(`| Turns | ${data.turns.toLocaleString()} |\n`);
+		if (data.totals && (data.totals.input || data.totals.output || data.totals.cacheRead)) {
+			md.appendMarkdown(`| Input | ${data.totals.input.toLocaleString()} |\n`);
+			md.appendMarkdown(`| Output | ${data.totals.output.toLocaleString()} |\n`);
+			md.appendMarkdown(`| Cache read | ${data.totals.cacheRead.toLocaleString()} |\n`);
+		}
+		md.appendMarkdown(`| Conversation | \`${conversationId}\` |\n\n`);
+		md.appendMarkdown(`_Click to open this conversation in Antigravity._`);
+		item.tooltip = md;
 		return item;
 	}
 
@@ -4297,6 +4767,7 @@ function register(context) {
 	claudeState.configure(
 		context.storageUri ? path.dirname(context.storageUri.fsPath) : null,
 		context.globalStorageUri ? path.dirname(context.globalStorageUri.fsPath) : null);
+	antigravityState.configure(context.storageUri ? path.dirname(context.storageUri.fsPath) : null);
 	// One channel for everything this extension does that can fail quietly:
 	// usage fetches, webview resolution, layout moves. Opened from
 	// "Agent View: Show Log".
@@ -4331,6 +4802,7 @@ function register(context) {
 	const seen = new SeenStore(context.globalState);
 	const provider = new ChatsProvider(index, context.extensionUri, decorations, seen);
 	sectionStore.load(context);
+	pendingSections.clear();
 	remoteNames.load(context);
 	chatNames.load(context);
 	archivedChats.load(context);
@@ -4382,7 +4854,7 @@ function register(context) {
 					});
 				}
 			}
-			if (e.affectsConfiguration('openEditorsTools.chats') || e.affectsConfiguration('openEditorsTools.codexClosedDays') || e.affectsConfiguration('openEditorsTools.closedChatHours')) provider.refresh();
+			if (e.affectsConfiguration('openEditorsTools.chats') || e.affectsConfiguration('openEditorsTools.codexClosedDays') || e.affectsConfiguration('openEditorsTools.antigravityClosedDays') || e.affectsConfiguration('openEditorsTools.closedChatHours')) provider.refresh();
 			if (e.affectsConfiguration('openEditorsTools.remoteHosts') && provider.remote) {
 				provider.remote.prune();
 				provider.remote.lastIndexAt = 0;
@@ -4427,10 +4899,21 @@ function register(context) {
 		});
 		provider.view = view;
 		fetchedIds.clear();
+		// A section remembers being closed for good (see sectionStore); a chat
+		// row's subagent list only for this window's life.
 		if (typeof view.onDidCollapseElement === 'function') {
 			viewDisposables.push(
-				view.onDidCollapseElement((e) => { if (e && e.element && e.element.id) collapsedIds.add(e.element.id); }),
-				view.onDidExpandElement((e) => { if (e && e.element && e.element.id) collapsedIds.delete(e.element.id); }),
+				view.onDidCollapseElement((e) => {
+					if (!e || !e.element) return;
+					if (e.element.id) collapsedIds.add(e.element.id);
+					if (e.element.sectionId) sectionStore.setCollapsed(e.element.sectionId, true);
+				}),
+				view.onDidExpandElement((e) => {
+					if (!e || !e.element) return;
+					if (e.element.id) collapsedIds.delete(e.element.id);
+					// The open chat may sit in the section just opened: mark it.
+					if (e.element.sectionId && sectionStore.setCollapsed(e.element.sectionId, false)) setTimeout(() => syncSelection(), 0);
+				}),
 			);
 		}
 	};
@@ -4452,7 +4935,7 @@ function register(context) {
 			try { await old.dispose(); } catch (err) { log(`chats view: dispose failed: ${err && err.message ? err.message : err}`); }
 			makeView();
 			lastRevealed = null;
-			provider.refresh();
+			provider.refresh(true);
 		})().finally(() => { rebuilding = null; });
 		return rebuilding;
 	};
@@ -4495,12 +4978,16 @@ function register(context) {
 		if (!view || rebuilding) return;
 		const group = vscode.window.tabGroups.all.find((g) => g.isActive);
 		const active = group && group.activeTab;
-		const item = active && provider.itemByTab.get(active);
-		if (!item) return;
+		const chat = active && provider.itemByTab.get(active);
+		if (!chat) return;
+		// reveal() opens every row above the target. A chat in a section the
+		// user closed marks its section row instead, so the section stays shut.
+		const section = chat.parentItem && chat.parentItem.sectionId ? chat.parentItem : null;
+		const item = section && sectionStore.isCollapsed(section.sectionId) ? section : chat;
 		// Expanding here rather than through a changing item id: an id that moves
 		// with the running-subagent count would reintroduce the drift this whole
-		// mechanism exists to fix.
-		const expand = item.expandable || undefined;
+		// mechanism exists to fix. A subagent list the user closed stays closed.
+		const expand = (item === chat && item.expandable && !collapsedIds.has(item.id)) || undefined;
 		if (lastRevealed === item.id && !expand) return;
 		lastRevealed = item.id;
 		// focus stays where the user put it — revealing must never steal the
@@ -4536,22 +5023,44 @@ function register(context) {
 	// The project dir is watched recursively (supported on Windows and macOS):
 	// subagent transcripts live two levels down in <session>/subagents/, and
 	// their writes are what drive the running-agent child rows.
-	for (const [target, options] of [
-		[dir, { recursive: true }],
-		[path.join(claudeConfigDir(), 'sessions'), undefined],
-		[path.join(codexDir(), 'session_index.jsonl'), undefined],
+	const onAgyChange = () => { provider.antigravity.noteChange(); scheduleRefresh(); };
+	for (const [target, options, cb] of [
+		[dir, { recursive: true }, scheduleRefresh],
+		[path.join(claudeConfigDir(), 'sessions'), undefined, scheduleRefresh],
+		[path.join(codexDir(), 'session_index.jsonl'), undefined, scheduleRefresh],
+		[path.join(antigravityDir(), 'annotations'), undefined, onAgyChange],
+		[path.join(antigravityDir(), 'daemon'), undefined, onAgyChange],
 	]) {
 		if (!target) continue;
 		try {
-			watchers.push(options ? fs.watch(target, options, scheduleRefresh) : fs.watch(target, scheduleRefresh));
+			const w = options ? fs.watch(target, options, cb) : fs.watch(target, cb);
+			if (w && typeof w.on === 'function') w.on('error', () => { /* still readable on the sweep */ });
+			watchers.push(w);
 		} catch (_) { /* still readable, just no live refresh */ }
 	}
+	// Watch Antigravity's root dir only for conversation_summaries.db* writes
+	// so live run-state transitions show up without watching cache/ or brain/.
+	try {
+		const agyRoot = antigravityDir();
+		if (fs.existsSync(agyRoot)) {
+			const w = fs.watch(agyRoot, (_ev, name) => {
+				if (name && String(name).startsWith('conversation_summaries.db')) onAgyChange();
+			});
+			if (w && typeof w.on === 'function') w.on('error', () => { /* still readable on the sweep */ });
+			watchers.push(w);
+		}
+	} catch (_) { /* still readable on the sweep */ }
 
 	// A finished subagent stops writing, which means no event ever fires to
 	// clear its spinner — sweep on a timer, but only while spinners are up.
 	const sweep = setInterval(() => {
 		if (provider.hasRunningSubagents) provider.refresh();
 	}, 45000);
+	// While an Antigravity chat is running, poll every 10 s so elapsed time and
+	// runState transitions from the hub stay fresh even between DB checkpoints.
+	const agySweep = setInterval(() => {
+		if (provider.hasRunningAntigravity) provider.refresh();
+	}, 10000);
 
 	// The usage bars need a heartbeat of their own. UsageCache.get() is what
 	// notices a stale entry and refetches, and only render() calls it — but
@@ -4559,6 +5068,13 @@ function register(context) {
 	// nothing ever asked again and the bars sat unchanged for days. Ticking
 	// well under the 5-minute TTL keeps them honest; get() is a Map lookup
 	// unless the entry has actually expired.
+	// How the list was redrawn. Root renders show VS Code's loading bar; a
+	// busy chat should cause in-place updates, not a stream of root renders.
+	const renderLog = setInterval(() => {
+		const st = provider.renderStats;
+		if (st.root || st.inPlace) log(`chats view: ${st.root} root render(s), ${st.inPlace} in-place update(s) repainting ${st.repainted} row(s) in 10 min`);
+		provider.renderStats = { root: 0, inPlace: 0, repainted: 0 };
+	}, 600000);
 	const usageTick = setInterval(() => { usageView.render(); if (!usageView.isVisible()) leaderboardView.render(); accountsView.render(); }, 60000);
 
 	// Another window switching accounts rewrites Claude Code's settings; the
@@ -4602,6 +5118,129 @@ function register(context) {
 			usage.invalidate('claude');
 			usageView.render();
 		}, 1000);
+	};
+
+	// Launch a new chat directly inside a section (Claude, Antigravity, Codex,
+	// or a remote SSH host). Antigravity (hub CreateConversation) and remote
+	// sessions (pre-generated UUID) file immediately; Claude and Codex capture
+	// the newly opened tab and auto-file the moment their first message writes
+	// a session/thread id.
+	const sectionIdOf = (item) => {
+		const id = typeof item === 'string' ? item : (item && item.sectionId);
+		return id && sectionStore.byId(id) ? id : null;
+	};
+	const waitNewTab = async (listFn, beforeSet, attempts = 15) => {
+		for (let i = 0; i < attempts; i++) {
+			const found = listFn().find((t) => !beforeSet.has(t.tab) && !pendingSections.hasTab(t.tab));
+			if (found) return found.tab;
+			await sleep(100);
+		}
+		return null;
+	};
+	let sectionLaunchChain = Promise.resolve();
+	const serializeLaunch = (fn) => {
+		const run = sectionLaunchChain.then(fn, fn);
+		sectionLaunchChain = run.catch(() => {});
+		return run;
+	};
+	const startClaudeInSection = (sectionId) => serializeLaunch(async () => {
+		if (!vscode.extensions.getExtension('Anthropic.claude-code')) {
+			vscode.window.showWarningMessage('This needs the Claude Code extension, which is not installed.');
+			return;
+		}
+		const beforeIds = new Set([...index.byFile.values()].map((e) => e.sessionId).filter(Boolean));
+		const beforeTabs = new Set(claudeTabs().map((t) => t.tab));
+		const column = claudeColumn();
+		if (column !== null) await focusGroup(column);
+		try {
+			await vscode.commands.executeCommand('claude-vscode.editor.open');
+		} catch (err) {
+			vscode.window.showErrorMessage(`Could not open a new Claude chat: ${err.message}`);
+			return;
+		}
+		if (sectionId && sectionStore.byId(sectionId)) {
+			const freshTab = await waitNewTab(claudeTabs, beforeTabs);
+			pendingSections.add({ kind: 'claude', sectionId, beforeIds, tab: freshTab });
+			log(`section: queued new Claude chat for ${sectionId}${freshTab ? ' (tab captured)' : ''}`);
+		}
+	});
+	const startAntigravityInSection = async (sectionId) => {
+		if (!requireAntigravity()) return;
+		const beforeIds = new Set(provider.antigravity.byId.keys());
+		const activeId = antigravityState.activeConversationId;
+		const activeEntry = activeId ? provider.antigravity.lookup(activeId) : null;
+		const projectId = activeEntry && activeEntry.projectId ? activeEntry.projectId : undefined;
+		const createdId = sectionId ? await provider.antigravity.createConversation({ projectId }) : null;
+		if (createdId) {
+			if (sectionStore.byId(sectionId)) {
+				sectionStore.assign(`antigravity:${createdId}`, sectionId);
+				log(`section: created Antigravity chat ${createdId} in ${sectionId}`);
+			}
+			await openAntigravityConversation(createdId);
+			provider.antigravity.noteChange();
+			provider.refresh();
+			return;
+		}
+		const ok = await newAntigravityChat();
+		if (ok && sectionId && sectionStore.byId(sectionId)) {
+			pendingSections.add({ kind: 'antigravity', sectionId, beforeIds });
+			log(`section: queued new Antigravity chat for ${sectionId} (fallback)`);
+		}
+	};
+	const startCodexInSection = async (sectionId) => {
+		if (!requireCodex()) return;
+		provider.codex.refresh();
+		const beforeIds = new Set(provider.codex.byId.keys());
+		const beforeTabs = new Set(codexTabs().map((t) => t.tab));
+		try {
+			await newCodexChat();
+		} catch (err) {
+			vscode.window.showErrorMessage(`Could not start a new Codex agent: ${err.message}`);
+			return;
+		}
+		if (sectionId && sectionStore.byId(sectionId)) {
+			// A new Codex editor tab keeps route /extension/panel/new (no
+			// conversationId) while its thread lands as a tabless codex-live
+			// row, or gets replaced by /local/<id>. Bind by tab only if the tab
+			// already carries a real conversationId; otherwise match by new id.
+			const fresh = codexTabs().find((t) => !beforeTabs.has(t.tab) && t.conversationId && !pendingSections.hasTab(t.tab));
+			pendingSections.add({ kind: 'codex', sectionId, beforeIds, tab: fresh ? fresh.tab : null });
+			log(`section: queued new Codex chat for ${sectionId}${fresh ? ' (tab captured)' : ''}`);
+		}
+	};
+	const startRemoteInSection = async (sectionId) => {
+		const hosts = provider.remote ? provider.remote.hosts() : [];
+		if (!hosts.length) {
+			const pick = await vscode.window.showInformationMessage(
+				'Set openEditorsTools.remoteHosts in Settings to start remote chats on a VPS.',
+				'Open Settings');
+			if (pick === 'Open Settings') {
+				await vscode.commands.executeCommand('workbench.action.openSettings', 'openEditorsTools.remoteHosts');
+			}
+			return;
+		}
+		let host = hosts[0];
+		if (hosts.length > 1) {
+			const picked = await vscode.window.showQuickPick(
+				hosts.map((h) => ({ label: h, host: h })),
+				{ placeHolder: 'Choose a remote host for the new Claude chat' });
+			if (!picked) return;
+			host = picked.host;
+		}
+		const sessionId = crypto.randomUUID();
+		if (sectionId && sectionStore.byId(sectionId)) {
+			sectionStore.assign(`remote:${host}:${sessionId}`, sectionId);
+			log(`section: assigned new remote chat ${host}:${sessionId} to ${sectionId}`);
+		}
+		const remoteCmd = `export IS_SANDBOX=1; claude --session-id ${shellQuote(sessionId)}`;
+		const sec = sectionId ? sectionStore.byId(sectionId) : null;
+		const terminal = vscode.window.createTerminal({
+			name: `${host}${sec ? ` · ${sec.name}` : ''} · ${sessionId.slice(0, 8)}`,
+			shellPath: 'ssh',
+			shellArgs: ['-t', host, remoteCmd],
+		});
+		terminal.show();
+		provider.refresh();
 	};
 
 	context.subscriptions.push(
@@ -4668,6 +5307,47 @@ function register(context) {
 			await vscode.workspace.getConfiguration('openEditorsTools').update('codexClosedDays', 0, vscode.ConfigurationTarget.Global);
 			provider.refresh();
 			vscode.window.showInformationMessage('Agent View now lists every Codex chat, however old. Set openEditorsTools.codexClosedDays back to a number of days to hide the quiet ones again.');
+		}),
+		vscode.commands.registerCommand('openEditorsTools.openAntigravityChat', async (conversationId) => {
+			if (!conversationId) return;
+			const ok = await openAntigravityConversation(conversationId);
+			if (!ok) return;
+			const markKey = `antigravity:${conversationId}`;
+			provider.seen.arm(markKey);
+			provider.seen.mark(markKey);
+			provider.seen.flush();
+			if (archivedChats.remove(markKey)) log(`archive: ${markKey} reopened, back in the list`);
+			provider.refresh();
+		}),
+		vscode.commands.registerCommand('openEditorsTools.newAntigravityChat', newAntigravityChat),
+		vscode.commands.registerCommand('openEditorsTools.openAntigravityConversation', async () => {
+			if (!requireAntigravity()) return;
+			await provider.antigravity.refresh();
+			const items = [...provider.antigravity.byId.values()]
+				.filter((e) => !e.archived)
+				.sort((a, b) => b.lastActivity - a.lastActivity)
+				.slice(0, 60)
+				.map((e) => ({
+					label: chatNames.get(`antigravity:${e.id}`) || e.title,
+					description: [archivedChats.has(`antigravity:${e.id}`) ? 'archived' : null, formatAge(e.lastActivity), e.model || null].filter(Boolean).join(' · '),
+					detail: e.id,
+					id: e.id,
+				}));
+			if (!items.length) {
+				vscode.window.showWarningMessage(`No Antigravity conversations found (source: ${provider.antigravity.source}).`);
+				return;
+			}
+			const picked = await vscode.window.showQuickPick(items, {
+				title: 'Open Antigravity conversation',
+				matchOnDescription: true,
+				matchOnDetail: true,
+			});
+			if (picked) await vscode.commands.executeCommand('openEditorsTools.openAntigravityChat', picked.id);
+		}),
+		vscode.commands.registerCommand('openEditorsTools.showAllAntigravityChats', async () => {
+			await vscode.workspace.getConfiguration('openEditorsTools').update('antigravityClosedDays', 0, vscode.ConfigurationTarget.Global);
+			provider.refresh();
+			vscode.window.showInformationMessage('Agent View now lists every Antigravity chat, however old. Set openEditorsTools.antigravityClosedDays back to a number of days to hide the quiet ones again.');
 		}),
 		// Two explicit row commands so either surface is one right-click away
 		// regardless of the setting. Both take the tree item and read its
@@ -4858,6 +5538,11 @@ function register(context) {
 `);
 					} catch (_) { /* read-only transcript: the row name still holds */ }
 				}
+				// An Antigravity chat is also renamed through the live hub so
+				// Antigravity's own sidebar updates too.
+				if (trimmed && key.startsWith('antigravity:')) {
+					provider.antigravity.renameConversation(key.slice('antigravity:'.length), trimmed).catch(() => {});
+				}
 			}
 			provider.refresh();
 		}),
@@ -4866,6 +5551,13 @@ function register(context) {
 		// answer later.
 		vscode.commands.registerCommand('openEditorsTools.markChatUnread', (item) => {
 			const key = item && item.rowKey;
+			if (key && key.startsWith('antigravity:')) {
+				provider.seen.markUnread(key, null);
+				provider.seen.arm(key);
+				provider.seen.flush();
+				provider.refresh();
+				return;
+			}
 			const sessionId = item && item.chatData && item.chatData.sessionId
 				? item.chatData.sessionId
 				: key && key.startsWith('claude:') ? key.slice('claude:'.length) : null;
@@ -4899,6 +5591,49 @@ function register(context) {
 			if (!key) return;
 			sectionStore.assign(key, null);
 			provider.refresh();
+		}),
+
+		vscode.commands.registerCommand('openEditorsTools.newRemoteChat', () => startRemoteInSection(null)),
+		vscode.commands.registerCommand('openEditorsTools.newClaudeChatInSection', (item) => {
+			const sid = sectionIdOf(item);
+			if (sid) return startClaudeInSection(sid);
+		}),
+		vscode.commands.registerCommand('openEditorsTools.newAntigravityChatInSection', (item) => {
+			const sid = sectionIdOf(item);
+			if (sid) return startAntigravityInSection(sid);
+		}),
+		vscode.commands.registerCommand('openEditorsTools.newCodexChatInSection', (item) => {
+			const sid = sectionIdOf(item);
+			if (sid) return startCodexInSection(sid);
+		}),
+		vscode.commands.registerCommand('openEditorsTools.newRemoteChatInSection', (item) => {
+			const sid = sectionIdOf(item);
+			if (sid) return startRemoteInSection(sid);
+		}),
+		vscode.commands.registerCommand('openEditorsTools.newChatInSection', async (item) => {
+			const sectionId = sectionIdOf(item);
+			if (!sectionId) return;
+			const sec = sectionStore.byId(sectionId);
+			const hosts = provider.remote ? provider.remote.hosts() : [];
+			const choices = [
+				{ label: '$(sparkle) New Claude Chat', description: 'Local Claude Code tab', kind: 'claude' },
+				{ label: '$(rocket) New Antigravity Chat', description: 'Antigravity panel', kind: 'antigravity' },
+				{ label: '$(hubot) New Codex Agent', description: 'Codex tab or sidebar', kind: 'codex' },
+				{
+					label: '$(vm) New Remote Chat (VPS)',
+					description: hosts.length ? hosts.join(', ') : 'Configure openEditorsTools.remoteHosts',
+					kind: 'remote',
+				},
+			];
+			const picked = await vscode.window.showQuickPick(choices, {
+				title: `New chat in ${sec ? sec.name : 'section'}`,
+				placeHolder: 'Choose which agent to start in this section',
+			});
+			if (!picked) return;
+			if (picked.kind === 'claude') await startClaudeInSection(sectionId);
+			else if (picked.kind === 'antigravity') await startAntigravityInSection(sectionId);
+			else if (picked.kind === 'codex') await startCodexInSection(sectionId);
+			else if (picked.kind === 'remote') await startRemoteInSection(sectionId);
 		}),
 
 		vscode.commands.registerCommand('openEditorsTools.newSection', async () => {
@@ -5190,7 +5925,7 @@ function register(context) {
 		// instant — the 1.5s transcript debounce is for file writes, not clicks.
 		vscode.window.tabGroups.onDidChangeTabs(() => provider.refresh()),
 		vscode.window.onDidChangeWindowState(() => provider.refresh()),
-		{ dispose: () => { if (pending) clearTimeout(pending); clearInterval(sweep); clearInterval(usageTick); leaderboard.dispose(); provider.stopSpinner(); watchers.forEach((w) => w.close()); accountWatchers.forEach((w) => w.close()); if (accountsDebounce) clearTimeout(accountsDebounce); } }
+		{ dispose: () => { pendingSections.clear(); if (pending) clearTimeout(pending); clearInterval(sweep); clearInterval(agySweep); clearInterval(usageTick); clearInterval(renderLog); if (provider._parkTimer) clearTimeout(provider._parkTimer); leaderboard.dispose(); provider.stopSpinner(); watchers.forEach((w) => w.close()); accountWatchers.forEach((w) => w.close()); if (accountsDebounce) clearTimeout(accountsDebounce); } }
 	);
 	return { log };
 }
@@ -5203,7 +5938,7 @@ module.exports = {
 		readTranscript, currentModelOf, claudeDefaultModel, pickerModelIds, codexInWindow, projectDirFor, ratesFor, usageContribution, isRoutedModel, formatAge, formatTokens, formatCost,
 		stateOf, withBackground, userRecordEffect, DECORATION, PARSE_STATE_VERSION, liveSessionIds, CodexIndex, codexConversationId,
 		liveSessionRecord, endClaudeProcess, claudeProcessOwner, processTools, sideColumnSessions, sideColumnIndex, claudeColumn, loadSideColumn, codexViewColumn, newCodexInTab, claudeState, ClaudeCodeState, titleMatches,
-		chatRowKey, sectionStore, SECTIONS_KEY, remoteNames, chatNames, archivedChats, RemoteChats, shellQuote, renameCommand,
+		chatRowKey, sectionStore, pendingSections, PendingSectionQueue, SECTIONS_KEY, remoteNames, chatNames, archivedChats, RemoteChats, shellQuote, renameCommand,
 		serializeState, hydrateState, freshParseState,
 		backgroundLaunch, finishedTaskIds, liveBackgroundTasks, formatSpan, BG_TASK_MAX_AGE_MS,
 		shellTaskRunning, shellTaskEnded, taskOutputFile, taskDirsFor, taskDirs, processList, hasLiveDescendants,
@@ -5211,5 +5946,6 @@ module.exports = {
 		subagentsFor, promptLabel, readSubagentSummary, threadLabel, SUBAGENT_ACTIVE_MS,
 		columnOf, claudeColumn, codexColumn, claudeTabs, codexTabs,
 		resolveCodexTarget, openCodexInSidebar, openCodexInEditor, newCodexChat,
+		AntigravityIndex, antigravityStateOf, antigravityInWindow, antigravityState, openAntigravityConversation, newAntigravityChat,
 	},
 };

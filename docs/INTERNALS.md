@@ -81,6 +81,13 @@ Opt-in (`openEditorsTools.accounts.enabled`); code in `accounts.js` (vscode-free
   works. The terminal is disposed once the token is stored; when nothing was stored it stays
   open, because the token may be on screen there and nowhere else. The token never reaches a
   log.
+- **Antigravity weekly quota row.** When Google Antigravity is installed or running, the panel
+  also shows its signed-in account and weekly Gemini usage bar below the Claude accounts. Quota
+  comes from `RetrieveUserQuotaSummary` and email/plan from `GetUserStatus` on the local hub in
+  `~/.gemini/antigravity/daemon/hub_<port>.json` (with `agy usage --json` as offline fallback
+  and `~/.agent-view/antigravity-usage.json` as disk cache). The row uses `webviewSection:
+  'antigravity'` so Claude's Use/Rename/Remove menu and switch notices never apply to it, and it
+  respects the panel's name-blur eye toggle.
 
 
 ## The CHATS view
@@ -140,6 +147,24 @@ price list for them; an invented rate would be worse than none.
 
 Status dots are Claude-only — the Codex thread record has no pending-tool or liveness signal to
 derive them from.
+
+### Antigravity chats
+
+Google Antigravity conversations (`antigravity.js`) join the same newest-first list. Live
+conversations come from `POST /product.v1.ConversationService/ListConversations` on the running
+hub discovered from `~/.gemini/antigravity/daemon/hub_<port>.json` (PID-checked), enriched with
+read-only SQLite metadata (`~/.gemini/antigravity/conversation_summaries.db`), view timestamps
+(`~/.gemini/antigravity/annotations/<id>.pbtxt`), and model/context stats
+(`~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript.jsonl`, where context in
+play is `input_tokens + cache_read_tokens`). When the hub is not running, the index falls back
+to SQLite (excluding headless `default-cli-project` runs) and annotations, and never marks a
+conversation as running.
+
+Antigravity rows carry status badges through `ChatDecorations` (`claude-chat:/antigravity:<id>`):
+blue while `RUN_STATE_RUNNING` or `RUN_STATE_CANCELLING`, orange `?` when waiting for user input,
+and green when `lastReplyAt` is newer than `last_user_view_time` (or after **Mark as Unread**).
+Clicking a row runs `antigravity.openConversation` with its conversation ID. Renaming also calls
+`ConversationService/UpdateConversation` so Antigravity's own sidebar updates.
 
 ### Closed chats
 
@@ -278,6 +303,42 @@ Since 0.16.7:
 - **Spinner.** A tick fires one event with the child rows (leaves) only, which creates and removes
   no rows. Ticks stay silent while a root render is pending and while the view is hidden. A stalled
   background task keeps its pause mark.
+
+### Loading bar and sections that opened again (0.16.11)
+
+Two complaints from 2026-12-06: the loading bar over the Chats list showed every few seconds, and
+sections the user had closed opened again, all of them every half hour or so.
+- **Loading bar.** VS Code 1.147 wraps every `getChildren` of a custom tree in
+  `withProgress({ location: viewId })` with no delay, so each root render shows the bar for as long
+  as the build takes. Every transcript write asked for a root render: the Agent View log of
+  2026-12-03 to 2026-12-06 counted about 116,000 root renders, one every two seconds.
+- **Sections.** VS Code keeps a closed row closed only while its tree lives. A new tree takes each
+  row's own `collapsibleState`, and every section row said `Expanded`. Three tree rebuilds by the
+  watchdog in those days reopened all sections at once. A section left empty for a moment came back
+  open the same way. `reveal()` also opens every row above its target, so the selection following
+  the open chat reopened the chat's section on each tab switch.
+
+Since 0.16.11:
+- **In-place updates.** `refresh()` builds the list in `_buildRoot()` without touching the tree.
+  When the same rows stand in the same order and nesting, `_patch()` copies the new fields onto the
+  rows VS Code already shows and fires only the rows whose label, description, tooltip, icon,
+  context value, URI or command changed. A leaf repaint fetches no children, so no bar shows. A
+  row that came, went or moved still gets a root render, which builds the list anew.
+- **Closed sections are stored.** `sectionStore.state.collapsed` (workspace state) lists the
+  sections the user closed, written from `onDidCollapseElement` and `onDidExpandElement`. A section
+  row is built `Collapsed` from it, so a reload, a rebuild or an emptied section keeps it closed.
+- **Selection.** A chat in a closed section selects the section row. Opening the section moves the
+  selection onto the chat. A chat row whose subagent list the user closed is no longer expanded by
+  the selection either.
+- Rows inside a closed section are repainted like any other. VS Code keeps them while the section
+  is closed and shows them unchanged when it opens, without asking for them again.
+- Each root fetch carries a number, and only the newest one replaces the rows: VS Code keeps only
+  the fetch that started last. A root fetch that fails releases the renders waiting behind it, and
+  a render parked behind a root fetch VS Code never makes runs once the 10 s wait is over.
+- Limits: a chat row with subagent rows is no leaf, so repainting it makes VS Code fetch its
+  children, and the loading bar flashes briefly. The broken-tree watchdog runs after root renders
+  only, which are now rare; a reveal that fails on a broken tree still rebuilds it at once.
+- Every 10 minutes the Agent View log counts root renders and in-place updates.
 
 ## Most-recent-first ordering
 

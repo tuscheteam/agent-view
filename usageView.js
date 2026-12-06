@@ -12,6 +12,8 @@ const { formatReset } = require('./usage');
 const CLAUDE_FILL = '#D97757';
 const CODEX_FILL_DARK = '#FFFFFF';
 const CODEX_FILL_LIGHT = '#8E8E8E';
+// Taken from resources/antigravity.svg (Google / Antigravity blue).
+const ANTIGRAVITY_FILL = '#4285F4';
 
 class UsageViewProvider {
 	constructor(usage, log) {
@@ -48,11 +50,13 @@ class UsageViewProvider {
 		if (!this.view) { this.log('render skipped: view not resolved yet'); return; }
 		let claude = null;
 		let codex = null;
+		let antigravity = null;
 		try {
 			claude = this.usage.get('claude');
 			codex = this.usage.get('codex');
-			this.view.webview.html = this._html(claude, codex);
-			this.log(`rendered claude=${describe(claude)} codex=${describe(codex)}`);
+			antigravity = this.usage.get('antigravity');
+			this.view.webview.html = this._html(claude, codex, antigravity);
+			this.log(`rendered claude=${describe(claude)} codex=${describe(codex)} antigravity=${describe(antigravity)}`);
 		} catch (err) {
 			// Whatever went wrong, say so in the panel. An empty webview reads
 			// as "this feature is broken" and carries no way to find out why.
@@ -75,13 +79,13 @@ class UsageViewProvider {
 	// collapsed or hidden. Every selector is scoped under .usage and the two
 	// class names both sheets used (.row, .name) are .urow/.uname here.
 	block() {
-		const page = this._html(this.usage.get('claude'), this.usage.get('codex'));
+		const page = this._html(this.usage.get('claude'), this.usage.get('codex'), this.usage.get('antigravity'));
 		const css = /<style[^>]*>([\s\S]*?)<\/style>/.exec(page)[1].replace(/\tbody \{[\s\S]*?\n\t\}\n/, '');
 		const html = /<body>\n([\s\S]*?)\n<\/body>/.exec(page)[1];
 		return { css, html };
 	}
 
-	_html(claude, codex) {
+	_html(claude, codex, antigravity = null) {
 		const nonce = crypto.randomBytes(16).toString('base64');
 		const csp = `default-src 'none'; style-src 'nonce-${nonce}';`;
 
@@ -90,10 +94,14 @@ class UsageViewProvider {
 		// attributes — those need 'unsafe-inline'. With the attribute silently
 		// dropped, every bar renders full width and reads as 100% used.
 		const widths = new Set();
-		const rows = [
+		const list = [
 			this._row('Claude', 'claude', claude, widths),
 			this._row('Codex', 'codex', codex, widths),
-		].join('\n');
+		];
+		if (antigravity && !antigravity.unavailable) {
+			list.push(this._row('Antigravity', 'antigravity', antigravity, widths));
+		}
+		const rows = list.join('\n');
 		const widthRules = [...widths].map((w) => `.usage .w${w} { width: ${w}%; }`).join('\n\t');
 
 		return `<!DOCTYPE html>
@@ -173,6 +181,7 @@ function usageRules() {
 	.usage .codex .fill { background: ${CODEX_FILL_DARK}; }
 	/* White disappears on a light theme; fall back to the logo's own grey. */
 	body.vscode-light .usage .codex .fill { background: ${CODEX_FILL_LIGHT}; }
+	.usage .antigravity .fill { background: ${ANTIGRAVITY_FILL}; }
 	.usage .muted { color: var(--vscode-descriptionForeground); }`;
 }
 
@@ -252,6 +261,7 @@ function clamp(pct) {
 
 function describe(usage) {
 	if (!usage) return 'pending';
+	if (usage.unavailable) return 'unavailable';
 	if (usage.error) return `error(${usage.error})`;
 	return `${usage.windows.length} window(s)${usage.stale ? ' stale' : ''}`;
 }
@@ -260,4 +270,4 @@ function escapeHtml(text) {
 	return String(text).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 }
 
-module.exports = { UsageViewProvider, usageRow, usageRules, escapeHtml, CLAUDE_FILL };
+module.exports = { UsageViewProvider, usageRow, usageRules, escapeHtml, CLAUDE_FILL, ANTIGRAVITY_FILL };

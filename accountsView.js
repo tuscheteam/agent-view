@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const accounts = require('./accounts');
 const { tokenFingerprint } = require('./usage');
-const { usageRow, usageRules, escapeHtml, CLAUDE_FILL } = require('./usageView');
+const { usageRow, usageRules, escapeHtml, CLAUDE_FILL, ANTIGRAVITY_FILL } = require('./usageView');
 
 // The Accounts panel (opt-in: openEditorsTools.accounts.enabled). One row for
 // the /login account, one per added Claude account, each with its weekly bar.
@@ -148,7 +148,26 @@ class AccountsViewProvider {
 			});
 		}
 		const unknownActive = !!activeToken && !rows.some((r) => r.active);
-		return { rows, unknownActive, switchedAt: this.context.globalState.get(SWITCHED_KEY) || 0 };
+		const agyRaw = this.usage.get('antigravity');
+		const agyExt = vscode.extensions && typeof vscode.extensions.getExtension === 'function'
+			? vscode.extensions.getExtension('google.google-antigravity') : null;
+		let antigravity = null;
+		if ((agyRaw && !agyRaw.unavailable) || (!agyRaw && agyExt)) {
+			let agyUsage = agyRaw;
+			if (agyRaw && !agyRaw.error && Array.isArray(agyRaw.windows)) {
+				const settled = accounts.settleWindows(agyRaw.windows);
+				const weekly = settled.filter(([label]) => label === 'week');
+				agyUsage = { ...agyRaw, windows: weekly.length ? weekly : settled };
+			}
+			antigravity = {
+				kind: 'antigravity',
+				id: 'antigravity',
+				name: (agyRaw && agyRaw.email) || 'Antigravity',
+				plan: (agyRaw && agyRaw.plan) || 'Gemini',
+				usage: agyUsage,
+			};
+		}
+		return { rows, antigravity, unknownActive, switchedAt: this.context.globalState.get(SWITCHED_KEY) || 0 };
 	}
 
 	// Newest of what the router saw and what the usage endpoint said; nothing
@@ -303,8 +322,21 @@ class AccountsViewProvider {
 ${bars}
 </section>`;
 		}).join('\n');
+		let agyRow = '';
+		if (snap.antigravity) {
+			const ag = snap.antigravity;
+			const plan = ag.plan || (ag.usage && !ag.usage.error && ag.usage.plan) || '';
+			const usage = ag.usage && !ag.usage.error ? { ...ag.usage, plan } : ag.usage;
+			let bars = usageRow(who(ag.name), 'antigravity', usage, widths);
+			if (!hidden) bars = bars.replace('<span class="uname">', () => `<span class="uname" title="${escapeHtml(ag.name)}">`);
+			if (plan && usage && usage.error) bars = bars.replace('</span></div>', () => `</span><span class="sub">${escapeHtml(plan)}</span></div>`);
+			const menu = { webviewSection: 'antigravity', accountId: ag.id, accountKind: 'antigravity', preventDefaultContextMenuItems: true };
+			const label = hidden ? 'Antigravity' : ag.name;
+			agyRow = `\n<section class="acct agy-acct" data-id="${escapeHtml(ag.id)}" tabindex="0" aria-label="${escapeHtml(label)}${plan ? `, ${escapeHtml(plan)}` : ''}" data-vscode-context="${escapeHtml(JSON.stringify(menu))}">\n${bars}\n</section>`;
+		}
 		const widthRules = [...widths].map((w) => `.usage .w${w} { width: ${w}%; }`).join('\n\t');
-		const restoreFocus = this.focusId && snap.rows.some((r) => r.id === this.focusId) ? ` data-restore-focus="${escapeHtml(this.focusId)}"` : '';
+		const restoreFocus = this.focusId && (snap.rows.some((r) => r.id === this.focusId) || (snap.antigravity && snap.antigravity.id === this.focusId))
+			? ` data-restore-focus="${escapeHtml(this.focusId)}"` : '';
 		return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -336,6 +368,7 @@ ${bars}
 	.acct:hover { background: var(--vscode-list-hoverBackground); }
 	.acct:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
 	.acct.active { border-left-color: ${CLAUDE_FILL}; }
+	.acct.agy-acct { border-left-color: ${ANTIGRAVITY_FILL}; border-top: 1px solid var(--vscode-widget-border); margin-top: 8px; padding-top: 8px; }
 	/* A hidden name: its blurred shape, never its text. */
 	.masked { filter: blur(4px); user-select: none; }
 	/* The notice buttons: VS Code's secondary button colours on a pill, at the
@@ -367,7 +400,7 @@ ${bars}
 <body data-vscode-context='{"preventDefaultContextMenuItems":true}'${restoreFocus}>
 ${notices.join('\n')}
 <div class="usage">
-${rows}
+${rows}${agyRow}
 </div>
 <script nonce="${nonce}">
 	const vscode = acquireVsCodeApi();
