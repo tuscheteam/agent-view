@@ -894,6 +894,9 @@ const TREE_REBUILD_GAP_MS = 60000;
 // Row fields an in-place update leaves alone: the row's identity, its place
 // in the tree and whether VS Code shows it open (VS Code keeps that itself).
 const PATCH_KEEP = new Set(['id', 'collapsibleState', 'subagentItems', 'parentItem']);
+// Appended to the id of a row while it has child rows, so VS Code builds the
+// row anew, open, when its first child row appears (see _buildRoot).
+const PARENT_ID_SUFFIX = '#rows';
 // Everything VS Code draws for a row, as one string: two rows with the same
 // key look the same, so a repaint can be skipped.
 function visibleKeyOf(item) {
@@ -2547,7 +2550,8 @@ const CLAUDE_SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9
 function placementTarget(item) {
 	if (!item) return null;
 	if (item.contextValue === 'claudeChat' || item.contextValue === 'closedClaudeChat') {
-		const id = String(item.id || '').replace(/^(?:chat|closed):/, '');
+		// A row with child rows carries PARENT_ID_SUFFIX after the session id.
+		const id = String(item.id || '').replace(/^(?:chat|closed):/, '').replace(PARENT_ID_SUFFIX, '');
 		return CLAUDE_SESSION_ID.test(id) ? { kind: 'claude', sessionId: id } : null;
 	}
 	if ((item.contextValue === 'codexChat' || item.contextValue === 'closedCodexChat') && item.conversationId) {
@@ -3378,6 +3382,9 @@ class ChatsProvider {
 		this._fullRender = false;
 		this._rootSeq = 0;
 		this._parkTimer = null;
+		// Chat rows whose child list the user closed, by row key (see
+		// PARENT_ID_SUFFIX); register() keeps it from the tree's events.
+		this.collapsedRows = new Set();
 		// Counted for the 10-minute line in the Agent View log.
 		this.renderStats = { root: 0, inPlace: 0, repainted: 0 };
 		// Labels of tabs the scan could not classify, as last logged — the
@@ -3974,6 +3981,17 @@ class ChatsProvider {
 				: row.kind === 'remote' ? this._remoteItem(row)
 				: this._item(row);
 			item.expandable = Boolean(item.subagentItems && item.subagentItems.length);
+			// A row with child rows (subagents, background tasks) carries an id
+			// of its own. VS Code keeps a row's open state per id and builds a
+			// row it does not know from its collapsibleState, so a chat whose
+			// first subagent starts opens by itself. Up to 0.16.11 the
+			// selection opened it through reveal(), which also scrolled the
+			// list back to that chat on every update. A list the user closed
+			// stays closed for this window's life.
+			if (item.expandable) {
+				item.id = `${item.id}${PARENT_ID_SUFFIX}`;
+				if (this.collapsedRows.has(chatRowKey(row) || item.id)) item.collapsibleState = vscode.TreeItemCollapsibleState.Collapsed;
+			}
 			return { item, tab: row.tab };
 		});
 		// Auto-file newly created chats started from a section before building the
@@ -4906,11 +4924,16 @@ function register(context) {
 				view.onDidCollapseElement((e) => {
 					if (!e || !e.element) return;
 					if (e.element.id) collapsedIds.add(e.element.id);
-					if (e.element.sectionId) sectionStore.setCollapsed(e.element.sectionId, true);
+					// The open chat may sit in the section just closed: its row
+					// becomes the target while it is still on screen, so marking
+					// it scrolls nothing.
+					if (e.element.sectionId) { if (sectionStore.setCollapsed(e.element.sectionId, true)) setTimeout(() => syncSelection(), 0); }
+					else if (e.element.expandable) provider.collapsedRows.add(e.element.rowKey || e.element.id);
 				}),
 				view.onDidExpandElement((e) => {
 					if (!e || !e.element) return;
 					if (e.element.id) collapsedIds.delete(e.element.id);
+					if (!e.element.sectionId) provider.collapsedRows.delete(e.element.rowKey || e.element.id);
 					// The open chat may sit in the section just opened: mark it.
 					if (e.element.sectionId && sectionStore.setCollapsed(e.element.sectionId, false)) setTimeout(() => syncSelection(), 0);
 				}),
@@ -4922,7 +4945,9 @@ function register(context) {
 	let rebuilding = null;
 	let lastRebuildAt = 0;
 	let strikes = 0;
-	let lastRevealed = null;
+	// The row the selection last went to, by a key that outlives id changes:
+	// the chat's row key, or the section.
+	let lastRevealedKey = null;
 	const rebuildView = (reason) => {
 		if (rebuilding) return rebuilding;
 		lastRebuildAt = Date.now();
@@ -4934,7 +4959,7 @@ function register(context) {
 			for (const d of viewDisposables.splice(0)) { try { d.dispose(); } catch (_) { /* gone */ } }
 			try { await old.dispose(); } catch (err) { log(`chats view: dispose failed: ${err && err.message ? err.message : err}`); }
 			makeView();
-			lastRevealed = null;
+			lastRevealedKey = null;
 			provider.refresh(true);
 		})().finally(() => { rebuilding = null; });
 		return rebuilding;
@@ -4971,9 +4996,14 @@ function register(context) {
 		}, TREE_CHECK_MS);
 	};
 
-	// Point the selection at the chat that is actually open. Selection is not
-	// moved for a non-chat tab: the last chat stays marked, which is still the
-	// truth about which chat is in play.
+	// Point the selection at the chat that is actually open. reveal() also
+	// scrolls the list to that row, so it runs once per change of the open
+	// chat (a tab switch, a new chat's first row, the chat moving into or out
+	// of a closed section) and never again for the same chat: the list must
+	// not jump back while the user scrolls it. Selection is not moved for a
+	// non-chat tab (a file, a diff waiting for approval): the last chat stays
+	// marked, which is still the truth about which chat is in play, and coming
+	// back to that chat scrolls nothing.
 	const syncSelection = () => {
 		if (!view || rebuilding) return;
 		const group = vscode.window.tabGroups.all.find((g) => g.isActive);
@@ -4984,23 +5014,18 @@ function register(context) {
 		// user closed marks its section row instead, so the section stays shut.
 		const section = chat.parentItem && chat.parentItem.sectionId ? chat.parentItem : null;
 		const item = section && sectionStore.isCollapsed(section.sectionId) ? section : chat;
-		// Expanding here rather than through a changing item id: an id that moves
-		// with the running-subagent count would reintroduce the drift this whole
-		// mechanism exists to fix. A subagent list the user closed stays closed.
-		const expand = (item === chat && item.expandable && !collapsedIds.has(item.id)) || undefined;
-		if (lastRevealed === item.id && !expand) return;
-		lastRevealed = item.id;
+		const key = item === chat ? `row:${chat.rowKey || String(chat.id).replace(PARENT_ID_SUFFIX, '')}` : `section:${section.sectionId}`;
+		if (lastRevealedKey === key) return;
+		lastRevealedKey = key;
 		// focus stays where the user put it — revealing must never steal the
-		// caret out of a chat's input box. A reveal that fails on a broken tree
-		// is the other trigger for a rebuild.
-		Promise.resolve(view.reveal(item, { select: true, focus: false, expand }))
+		// caret out of a chat's input box. A failed reveal is not retried (a
+		// retry on every update scrolled the list each time); one that fails on
+		// a broken tree rebuilds it, and the rebuilt tree marks the chat again.
+		Promise.resolve(view.reveal(item, { select: true, focus: false }))
 			.then(undefined, (err) => {
-				lastRevealed = null;
 				const msg = String(err && err.message ? err.message : err);
-				if (/Invalid tree location/i.test(msg)) {
-					log(`chats view: reveal failed: ${msg}`);
-					autoRebuild('reveal hit a broken tree');
-				}
+				log(`chats view: reveal failed: ${msg}`);
+				if (/Invalid tree location/i.test(msg)) autoRebuild('reveal hit a broken tree');
 			});
 	};
 	provider.onDidRender(syncSelection);
@@ -5938,7 +5963,7 @@ module.exports = {
 		readTranscript, currentModelOf, claudeDefaultModel, pickerModelIds, codexInWindow, projectDirFor, ratesFor, usageContribution, isRoutedModel, formatAge, formatTokens, formatCost,
 		stateOf, withBackground, userRecordEffect, DECORATION, PARSE_STATE_VERSION, liveSessionIds, CodexIndex, codexConversationId,
 		liveSessionRecord, endClaudeProcess, claudeProcessOwner, processTools, sideColumnSessions, sideColumnIndex, claudeColumn, loadSideColumn, codexViewColumn, newCodexInTab, claudeState, ClaudeCodeState, titleMatches,
-		chatRowKey, sectionStore, pendingSections, PendingSectionQueue, SECTIONS_KEY, remoteNames, chatNames, archivedChats, RemoteChats, shellQuote, renameCommand,
+		chatRowKey, placementTarget, sectionStore, pendingSections, PendingSectionQueue, SECTIONS_KEY, remoteNames, chatNames, archivedChats, RemoteChats, shellQuote, renameCommand,
 		serializeState, hydrateState, freshParseState,
 		backgroundLaunch, finishedTaskIds, liveBackgroundTasks, formatSpan, BG_TASK_MAX_AGE_MS,
 		shellTaskRunning, shellTaskEnded, taskOutputFile, taskDirsFor, taskDirs, processList, hasLiveDescendants,

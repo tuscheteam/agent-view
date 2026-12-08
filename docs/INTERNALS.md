@@ -340,6 +340,29 @@ Since 0.16.11:
   only, which are now rare; a reveal that fails on a broken tree still rebuilds it at once.
 - Every 10 minutes the Agent View log counts root renders and in-place updates.
 
+### The list jumped back to a working chat (0.16.12)
+
+Complaint from 2026-12-08: while a chat worked, scrolling the Chats list down was impossible, because
+the list jumped back to that chat at once, even with its section closed.
+- **Cause.** `syncSelection()` revealed the open chat after every update whenever its row had child
+  rows, to open a subagent list that had just appeared. VS Code's `reveal()` scrolls the list until
+  the row is visible, and with 0.16.11 an update came every two seconds or so. A failed reveal also
+  reset the last target, so a failing reveal ran again, and scrolled, on every update.
+- **Reveal once.** The selection now goes to the open chat once per change of that chat: a tab
+  switch, a new chat's first row, the chat moving into or out of a closed section, or a rebuilt
+  tree. The key is the chat's row key, not the row id. A non-chat tab (a file, a diff waiting for
+  approval) leaves the key and the mark alone, so coming back to the chat scrolls nothing. Closing
+  the open chat's section marks the section row at once, while it is still on screen. A failed
+  reveal is logged and not retried.
+- `placementTarget()` strips the suffix before it reads the session id from a row id.
+- **Parent rows open by themselves.** A row with child rows gets the id suffix `#rows`. VS Code
+  keeps a row's open state per id and builds an unknown row from its `collapsibleState`, so a chat
+  whose first subagent starts is a new row and opens without a reveal. Child row ids keep the base
+  id. A subagent list the user closed is remembered per chat for the window's life
+  (`provider.collapsedRows`) and built closed.
+- **Trade-off.** When the open chat's row gains or loses child rows, VS Code builds it anew and its
+  selection mark is gone until the next tab switch. Marking it again would scroll the list.
+
 ## Most-recent-first ordering
 
 `openEditorsTools.recentFirst` (default `false`) slides the editor you just activated to
