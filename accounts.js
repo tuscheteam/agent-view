@@ -255,7 +255,7 @@ async function usageOf(token, fetchImpl = globalThis.fetch) {
 			return { status: res.status, retryAfterMs: retryAfterMs(header) };
 		}
 		const bars = claudeBars(await res.json(), {});
-		return { windows: bars.windows, at: Date.now() };
+		return { windows: bars.windows, scoped: bars.scoped || [], at: Date.now() };
 	} catch (err) {
 		return { status: 0, error: err && err.message ? err.message : String(err) };
 	}
@@ -263,21 +263,43 @@ async function usageOf(token, fetchImpl = globalThis.fetch) {
 
 // The unified rate-limit headers of one reply as usage windows, or null when
 // the reply carried none. Utilization arrives as a fraction of 1.
-function windowsFromHeaders(headers) {
-	const get = (name) => {
-		const v = headers[name];
-		return Array.isArray(v) ? v[0] : v;
-	};
-	const windows = [];
-	for (const [key, label] of [['5h', '5h'], ['7d', 'week']]) {
+//
+// A model's own weekly limit rides only on that model's replies, as
+// anthropic-ratelimit-unified-7d_<code>-* (2026-12-08: a Fable reply carried
+// 7d_oi, an Opus reply none). The code is a rotating name, so the bar takes
+// its label from the model the request asked for; without one it is left out.
+// Such bars come back in `scoped`, apart from the account-wide `windows`:
+// a version before 0.16.13 reads `windows` only and so never shows them or
+// counts them as a spent account.
+const SCOPED_WEEK = /^anthropic-ratelimit-unified-(7d_[a-z0-9]+)-utilization$/;
+function windowsFromHeaders(headers, model = null, now = Date.now()) {
+	const lower = {};
+	for (const [k, v] of Object.entries(headers || {})) lower[String(k).toLowerCase()] = Array.isArray(v) ? v[0] : v;
+	const get = (name) => lower[name];
+	const read = (key, label, extra) => {
 		const raw = get(`anthropic-ratelimit-unified-${key}-utilization`);
 		const u = raw === undefined || raw === null || String(raw).trim() === '' ? NaN : Number(raw);
-		if (!Number.isFinite(u)) continue;
+		if (!Number.isFinite(u)) return null;
 		const reset = Number(get(`anthropic-ratelimit-unified-${key}-reset`));
-		windows.push([label, { pct: Math.round(u * 100), resetsAt: Number.isFinite(reset) && reset > 0 ? reset * 1000 : null, status: get(`anthropic-ratelimit-unified-${key}-status`) || null }]);
+		return [label, { pct: Math.round(u * 100), resetsAt: Number.isFinite(reset) && reset > 0 ? reset * 1000 : null, status: get(`anthropic-ratelimit-unified-${key}-status`) || null, ...extra }];
+	};
+	const windows = [['5h', '5h'], ['7d', 'week']].map(([key, label]) => read(key, label)).filter(Boolean);
+	const scoped = [];
+	const scopedLabel = modelFamily(model);
+	if (scopedLabel) {
+		const name = Object.keys(lower).find((k) => SCOPED_WEEK.test(k));
+		const w = name ? read(SCOPED_WEEK.exec(name)[1], scopedLabel, { scoped: true, seenAt: now }) : null;
+		if (w) scoped.push(w);
 	}
-	if (!windows.length) return null;
-	return { windows, status: get('anthropic-ratelimit-unified-status') || null };
+	if (!windows.length && !scoped.length) return null;
+	return { windows, scoped, status: get('anthropic-ratelimit-unified-status') || null };
+}
+
+// "claude-fable-5-2" and "claude-fable-5-2[1m]" read "Fable"; a name without a
+// family word reads null.
+function modelFamily(model) {
+	const m = /^(?:.*\/)?claude-([a-z]+)(?=-|\[|$)/i.exec(String(model || ''));
+	return m ? m[1].charAt(0).toUpperCase() + m[1].slice(1).toLowerCase() : null;
 }
 
 function bearerOf(headers) {
@@ -296,22 +318,32 @@ function readObserved(file = OBSERVED_FILE) {
 // Called by the router for every Claude reply with an OAuth bearer, keyed by
 // the token's fingerprint (never the token). The /login access token carries
 // the same sk-ant-oat01- prefix but rotates every few hours, so its entries
-// pile up: entries older than 8 days go, and at most 20 stay.
+// pile up: entries older than 8 days go, and at most 64 stay.
 const OBSERVED_KEEP_MS = 8 * 24 * 3600 * 1000;
 // About 24 /login tokens rotate through in 8 days; 64 keeps an idle added
 // account's last figure alive for the whole week.
 const OBSERVED_KEEP_N = 64;
-function recordObserved(requestHeaders, responseHeaders, file = OBSERVED_FILE, now = Date.now()) {
+function recordObserved(requestHeaders, responseHeaders, file = OBSERVED_FILE, now = Date.now(), model = null) {
 	const token = bearerOf(requestHeaders);
 	if (!token || !token.startsWith(TOKEN_HEAD)) return false;
-	const seen = windowsFromHeaders(responseHeaders || {});
+	const seen = windowsFromHeaders(responseHeaders || {}, model, now);
 	if (!seen) return false;
 	const id = tokenFingerprint(token);
 	const all = readObserved(file);
-	// One write per minute per token is plenty; a busy chat answers far more often.
 	const prev = all[id];
-	if (prev && now - (prev.at || 0) < 60 * 1000 && JSON.stringify(prev.windows) === JSON.stringify(seen.windows)) return false;
-	all[id] = { at: now, windows: seen.windows, status: seen.status };
+	// A reply without the account-wide headers keeps the stored ones.
+	const windows = seen.windows.length ? seen.windows : (prev && Array.isArray(prev.windows) ? prev.windows : []);
+	// A model's own bar comes only with that model's replies: an Opus reply
+	// keeps the Fable figure the last Fable reply brought, until its reset.
+	// Sorted by label, so the order never depends on which model answered last.
+	const keptScoped = prev && Array.isArray(prev.scoped)
+		? prev.scoped.filter(([label, w]) => w && !(w.resetsAt && w.resetsAt <= now) && !seen.scoped.some(([l]) => l === label))
+		: [];
+	const scoped = seen.scoped.concat(keptScoped).sort((a, b) => String(a[0]).localeCompare(String(b[0])));
+	// One write per minute per token is plenty; a busy chat answers far more often.
+	const figures = (ws, sc) => JSON.stringify([ws || [], (sc || []).map(([l, w]) => [l, w.pct, w.resetsAt, w.status])]);
+	if (prev && now - (prev.at || 0) < 60 * 1000 && figures(prev.windows, prev.scoped) === figures(windows, scoped)) return false;
+	all[id] = { at: now, windows, scoped, status: seen.status };
 	const kept = Object.entries(all)
 		.filter(([, v]) => v && now - (v.at || 0) < OBSERVED_KEEP_MS)
 		.sort((a, b) => (b[1].at || 0) - (a[1].at || 0))
@@ -331,9 +363,10 @@ function settleWindows(windows, now = Date.now()) {
 }
 
 // The first window that says the account cannot take more work until its
-// reset, as [label, window], or null.
+// reset, as [label, window], or null. A model's own bar (Fable) does not
+// count: the account still runs every other model.
 function spentWindow(windows) {
-	return (windows || []).find(([, w]) => w && (w.status === 'rejected' || Number(w.pct) >= 100)) || null;
+	return (windows || []).find(([, w]) => w && !w.scoped && (w.status === 'rejected' || Number(w.pct) >= 100)) || null;
 }
 function isExhausted(windows) {
 	return !!spentWindow(windows);
@@ -356,6 +389,6 @@ module.exports = {
 	TOKEN_HEAD, OBSERVED_FILE,
 	settingsPath, activeToken, writeActiveToken, loginAccount,
 	stripAnsi, tokenCandidates, checkToken, checkTokenWithClaude, cliStatus, profileOf, usageOf,
-	windowsFromHeaders, bearerOf, readObserved, recordObserved, settleWindows, isExhausted, spentWindow,
+	windowsFromHeaders, modelFamily, bearerOf, readObserved, recordObserved, settleWindows, isExhausted, spentWindow,
 	WRITTEN_FILE, noteWritten, wroteToken,
 };

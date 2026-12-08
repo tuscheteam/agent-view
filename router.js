@@ -673,7 +673,9 @@ class ModelRouter {
 			const body = req.method === 'GET' || req.method === 'HEAD' ? null : anthropicBody(rawOut, jsonOut);
 			// The weekly figure of a setup-token account (Accounts panel): only
 			// replies sent with such a token are kept, by fingerprint.
-			const observe = (status, upHeaders) => { if ((status === 200 || status === 429) && this.observeAccounts()) recordObserved(headersOut, upHeaders, this.observedFile); };
+			// The model actually sent names a model's own weekly bar (Fable).
+			const sentModel = jsonOut && typeof jsonOut.model === 'string' ? jsonOut.model : null;
+			const observe = (status, upHeaders) => { if ((status === 200 || status === 429) && this.observeAccounts()) recordObserved(headersOut, upHeaders, this.observedFile, Date.now(), sentModel); };
 			forward(this.anthropicBase, req, res, body, headersOut, onDone, observe);
 		});
 	}

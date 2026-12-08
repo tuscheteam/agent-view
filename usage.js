@@ -147,21 +147,25 @@ function claudeBars(body, creds) {
 	// scope.model.display_name = "Fable".
 	if (Array.isArray(body.limits) && body.limits.length) {
 		// A scoped limit is one model's own weekly bar ("Fable" and friends).
-		// The account-wide bars already carry the number that matters, so the
-		// per-model ones stay out of the panel.
-		const scoped = body.limits.filter((limit) => limit && limit.scope && limit.scope.model);
-		const flat = body.limits.filter((limit) => !(limit && limit.scope && limit.scope.model));
-		const windows = (flat.length ? flat : scoped)
-			.filter((limit) => limit && typeof limit.percent === 'number')
-			.map((limit) => [
-				limitLabel(limit),
-				{
-					pct: limit.percent,
-					resetsAt: limit.resets_at ? Date.parse(limit.resets_at) : null,
-					severity: limit.severity,
-				},
-			]);
-		return { plan: planLabel(creds), windows };
+		// It rides in `scoped`, apart from the account-wide `windows`: the
+		// Accounts panel shows it, the Usage panel and versions before 0.16.13
+		// (other windows share the cached value) read `windows` only. With no
+		// account-wide bar at all, the scoped ones are the account's bars.
+		const isScoped = (limit) => !!(limit && limit.scope && limit.scope.model);
+		const toWindow = (extra) => (limit) => [
+			limitLabel(limit),
+			{
+				pct: limit.percent,
+				resetsAt: limit.resets_at ? Date.parse(limit.resets_at) : null,
+				severity: limit.severity,
+				...extra,
+			},
+		];
+		const usable = body.limits.filter((limit) => limit && typeof limit.percent === 'number');
+		const flat = usable.filter((limit) => !isScoped(limit));
+		const scoped = usable.filter(isScoped);
+		if (!flat.length) return { plan: planLabel(creds), windows: scoped.map(toWindow({})), scoped: [] };
+		return { plan: planLabel(creds), windows: flat.map(toWindow({})), scoped: scoped.map(toWindow({ scoped: true })) };
 	}
 
 	// Fallback for accounts or versions that do not return `limits` yet.

@@ -67,8 +67,31 @@ Opt-in (`openEditorsTools.accounts.enabled`); code in `accounts.js` (vscode-free
   `anthropic-ratelimit-unified-7d-utilization=0.34` (a fraction), `-7d-reset=1794888000`
   (epoch seconds) and `-7d-status` (`allowed`, `allowed_warning`, `rejected`). A verified Ultra
   account sends no 5-hour headers. The router records them per token fingerprint in
-  `~/.agent-view/account-usage.json` (8 days, 20 entries: the `/login` access token has the
+  `~/.agent-view/account-usage.json` (8 days, 64 entries: the `/login` access token has the
   same `sk-ant-oat01-` prefix and rotates).
+- **Fable's own week rides only on Fable replies (0.16.13).** On 2026-12-08 a one-token Fable
+  request with a setup-token answered `anthropic-ratelimit-unified-7d_oi-utilization=0.16`,
+  `-7d_oi-reset`, `-7d_oi-status` and `-7d_oi-usage-scope`; the same request on Opus carried no
+  `7d_oi` header. `oi` is a rotating code, like the bucket names of the usage endpoint, so the
+  router passes the model it sent and the bar is named after its family word (`Fable`). A reply
+  from another model keeps the last Fable figure in `account-usage.json`, with the time it was
+  read (`seenAt`); the bar's tooltip names that age once it passes an hour, and a figure past
+  its reset is dropped. The usage endpoint (the `/login` row) names the bar itself: `limits[]`
+  kind `weekly_scoped` with `scope.model.display_name`.
+- **Scoped windows ride in their own field.** Both sources store them as `scoped`, apart from
+  `windows`, in `account-usage.json` and in the shared `claude-usage.json`. A window still on
+  0.16.12 reads `windows` only, so it neither shows a Fable bar nor counts a spent Fable week
+  as a spent account. When such a window runs the router or the usage lookup, it rewrites
+  both files without `scoped`, so every VS Code window needs the reload. The
+  Accounts panel merges both fields; the Usage panel shows `windows` only.
+- **A Claude row without a Fable figure keeps an empty Fable line.** An added account gets its
+  first figure from its first Fable reply, so its clock says so. The `/login` row gets it from
+  the next usage lookup and shows the empty line without a note. A lookup that answered and
+  listed no scoped limit (`scopedKnown`) shows no Fable line.
+- **The note sits in a clock (0.16.13).** A line under the bars ("Read 2d ago. Updates once
+  chats run on this account.", or why a row has no figure) became the tooltip of a Lucide clock
+  right of the account name, at Tom's request. The row's screen-reader label carries the same
+  text. While names are hidden, an address quoted in the note is masked like the name.
 - **The `/login` token expires while an added account runs.** Claude Code renews
   `~/.claude/.credentials.json` only when it uses that token. On 2026-12-01 the token had
   expired on 2026-11-29 and the `/login` row still showed 97 % "due" 3.5 h after its weekly

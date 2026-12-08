@@ -4,10 +4,11 @@ const fs = require('fs');
 const path = require('path');
 const accounts = require('./accounts');
 const { tokenFingerprint } = require('./usage');
-const { usageRow, usageRules, escapeHtml, CLAUDE_FILL, ANTIGRAVITY_FILL } = require('./usageView');
+const { usageRow, usageRules, infoText, escapeHtml, CLAUDE_FILL, ANTIGRAVITY_FILL } = require('./usageView');
 
 // The Accounts panel (opt-in: openEditorsTools.accounts.enabled). One row for
-// the /login account, one per added Claude account, each with its weekly bar.
+// the /login account, one per added Claude account, each with its weekly bar
+// and its Fable bar (scoped windows: accounts.windowsFromHeaders, claudeBars).
 // Use, Rename and Remove sit in a row's context menu; Add, the name blur and
 // Refresh in the panel title. Mechanism and measurements: accounts.js.
 //
@@ -30,6 +31,9 @@ const RATE_RETRY_MS = 15 * 60 * 1000;
 const SETUP_WAIT_MS = 10 * 60 * 1000;
 const SHELL_WAIT_MS = 8 * 1000;
 const AUTH_REFUSED = (status) => status === 401 || status === 403;
+// The model family whose own week every Claude account shows beside its
+// weekly bar (the scoped window of accounts.windowsFromHeaders).
+const PENDING_SCOPED = 'Fable';
 
 class AccountStore {
 	constructor(context) {
@@ -123,7 +127,13 @@ class AccountsViewProvider {
 		if (loginUsage && !loginUsage.error) {
 			// The last good bars stay on screen while the lookup fails. A window
 			// whose reset has passed since then is empty, for the limit notice too.
-			loginUsage = { ...loginUsage, windows: accounts.settleWindows(loginUsage.windows) };
+			// The Fable bar rides apart (usage.claudeBars); a value cached
+			// before 0.16.13 has no `scoped` and so does not say whether there is one.
+			loginUsage = {
+				...loginUsage,
+				windows: accounts.settleWindows((loginUsage.windows || []).concat(loginUsage.scoped || [])),
+				scopedKnown: Array.isArray(loginUsage.scoped),
+			};
 			// With an added account in use the /login token expires and stays
 			// expired (2026-12-01: a 2-day-old 97 % after the weekly reset), so the
 			// row says how old its figure is.
@@ -177,7 +187,9 @@ class AccountsViewProvider {
 		const asked = this.fetched.get(a.id);
 		const pick = [seen, asked && asked.windows ? asked : null].filter(Boolean).sort((x, y) => (y.at || 0) - (x.at || 0))[0];
 		this._maybeFetch(a);
-		if (pick) return { plan: '', windows: accounts.settleWindows(pick.windows), at: pick.at };
+		// Only the usage endpoint says that an account has no Fable bar; the
+		// router learns one from the first Fable reply.
+		if (pick) return { plan: '', windows: accounts.settleWindows((pick.windows || []).concat(pick.scoped || [])), at: pick.at, scopedKnown: pick === asked && Array.isArray(asked.scoped) };
 		const routerOn = vscode.workspace.getConfiguration('openEditorsTools').get('modelRouter.enabled', false);
 		if (asked && asked.refused && !routerOn) return { error: 'No weekly figure: Anthropic refuses the usage lookup for this token, and the model router (Agent View setting) is off.' };
 		return { error: 'Weekly use shows once this account has answered a chat.' };
@@ -195,7 +207,7 @@ class AccountsViewProvider {
 			if (!token) return;
 			const r = await accounts.usageOf(token);
 			if (r.windows) {
-				this.fetched.set(a.id, { windows: r.windows, at: r.at });
+				this.fetched.set(a.id, { windows: r.windows, scoped: r.scoped || [], at: r.at });
 				this.render();
 				return;
 			}
@@ -290,6 +302,10 @@ class AccountsViewProvider {
 		// A hidden name never reaches the page: its shape (length, @ and dots)
 		// is drawn blurred, so the real text cannot be read back from the pixels.
 		const who = (name) => (hidden ? `<span class="masked">${escapeHtml(maskName(name))}</span>` : escapeHtml(name));
+		// A note may quote a tool's output (Antigravity's CLI names its account):
+		// with names hidden, an address in it keeps its shape only.
+		const maskInfo = hidden ? (text) => String(text).replace(/[^\s@<>"']+@[^\s@<>"']+\.[^\s@<>"'.,;:)]+/g, (m) => maskName(m)) : null;
+		const noteOf = (usage) => { const t = infoText(usage); return t && maskInfo ? maskInfo(t) : t; };
 		const active = snap.rows.find((r) => r.active);
 		const spent = active && active.usage && !active.usage.error ? accounts.spentWindow(active.usage.windows) : null;
 		const notices = [];
@@ -311,14 +327,25 @@ class AccountsViewProvider {
 			// The head names the plan only. The account in use is the row with
 			// the Claude rule; Use, Rename and Remove sit in its context menu.
 			const plan = r.plan || (r.usage && !r.usage.error && r.usage.plan) || '';
-			const usage = r.usage && !r.usage.error ? { ...r.usage, plan } : r.usage;
-			let bars = usageRow(who(r.name), 'claude', usage, widths);
+			let usage = r.usage && !r.usage.error ? { ...r.usage, plan } : r.usage;
+			// Every Claude account has a Fable bar. Until its first figure is known
+			// the line stays empty. An added account's figure comes only with its
+			// Fable replies, so the clock says so; the /login figure comes with the
+			// next usage lookup within minutes and needs no note.
+			if (usage && !usage.error && Array.isArray(usage.windows) && usage.windows.length && !usage.scopedKnown && !usage.windows.some(([, w]) => w && w.scoped)) {
+				const note = usage.note || (r.kind === 'token' ? `The ${PENDING_SCOPED} bar fills once this account answers a ${PENDING_SCOPED} chat.` : null);
+				usage = { ...usage, windows: usage.windows.concat([[PENDING_SCOPED, { pending: true, scoped: true }]]), note };
+			}
+			// A note about the figures (their age, why none shows) sits in the
+			// clock's tooltip beside the name, not in a line under the bars.
+			let bars = usageRow(who(r.name), 'claude', usage, widths, { infoIcon: true, maskInfo });
 			if (!hidden) bars = bars.replace('<span class="uname">', () => `<span class="uname" title="${escapeHtml(r.name)}">`);
 			// An error row has no plan slot of its own.
 			if (plan && (!usage || usage.error)) bars = bars.replace('</span></div>', () => `</span><span class="sub">${escapeHtml(plan)}</span></div>`);
 			const menu = { webviewSection: 'account', accountId: r.id, accountKind: r.kind, accountActive: !!r.active, accountsBusy: busy, preventDefaultContextMenuItems: true };
 			const label = hidden ? `Account ${i + 1}` : r.name;
-			return `<section class="acct${r.active ? ' active' : ''}" data-id="${escapeHtml(r.id)}" tabindex="0" aria-label="${escapeHtml(label)}${r.active ? ', in use' : ''}${plan ? `, ${escapeHtml(plan)}` : ''}"${r.active ? ' aria-current="true"' : ''} data-vscode-context="${escapeHtml(JSON.stringify(menu))}">
+			const info = noteOf(usage);
+			return `<section class="acct${r.active ? ' active' : ''}" data-id="${escapeHtml(r.id)}" tabindex="0" aria-label="${escapeHtml(label)}${r.active ? ', in use' : ''}${plan ? `, ${escapeHtml(plan)}` : ''}${info ? `. ${escapeHtml(info)}` : ''}"${r.active ? ' aria-current="true"' : ''} data-vscode-context="${escapeHtml(JSON.stringify(menu))}">
 ${bars}
 </section>`;
 		}).join('\n');
@@ -327,12 +354,13 @@ ${bars}
 			const ag = snap.antigravity;
 			const plan = ag.plan || (ag.usage && !ag.usage.error && ag.usage.plan) || '';
 			const usage = ag.usage && !ag.usage.error ? { ...ag.usage, plan } : ag.usage;
-			let bars = usageRow(who(ag.name), 'antigravity', usage, widths);
+			let bars = usageRow(who(ag.name), 'antigravity', usage, widths, { infoIcon: true, maskInfo });
 			if (!hidden) bars = bars.replace('<span class="uname">', () => `<span class="uname" title="${escapeHtml(ag.name)}">`);
 			if (plan && usage && usage.error) bars = bars.replace('</span></div>', () => `</span><span class="sub">${escapeHtml(plan)}</span></div>`);
 			const menu = { webviewSection: 'antigravity', accountId: ag.id, accountKind: 'antigravity', preventDefaultContextMenuItems: true };
 			const label = hidden ? 'Antigravity' : ag.name;
-			agyRow = `\n<section class="acct agy-acct" data-id="${escapeHtml(ag.id)}" tabindex="0" aria-label="${escapeHtml(label)}${plan ? `, ${escapeHtml(plan)}` : ''}" data-vscode-context="${escapeHtml(JSON.stringify(menu))}">\n${bars}\n</section>`;
+			const info = noteOf(usage);
+			agyRow = `\n<section class="acct agy-acct" data-id="${escapeHtml(ag.id)}" tabindex="0" aria-label="${escapeHtml(label)}${plan ? `, ${escapeHtml(plan)}` : ''}${info ? `. ${escapeHtml(info)}` : ''}" data-vscode-context="${escapeHtml(JSON.stringify(menu))}">\n${bars}\n</section>`;
 		}
 		const widthRules = [...widths].map((w) => `.usage .w${w} { width: ${w}%; }`).join('\n\t');
 		const restoreFocus = this.focusId && (snap.rows.some((r) => r.id === this.focusId) || (snap.antigravity && snap.antigravity.id === this.focusId))

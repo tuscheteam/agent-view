@@ -95,7 +95,7 @@ class UsageViewProvider {
 		// dropped, every bar renders full width and reads as 100% used.
 		const widths = new Set();
 		const list = [
-			this._row('Claude', 'claude', claude, widths),
+			this._row('Claude', 'claude', accountBars(claude), widths),
 			this._row('Codex', 'codex', codex, widths),
 		];
 		if (antigravity && !antigravity.unavailable) {
@@ -182,28 +182,75 @@ function usageRules() {
 	/* White disappears on a light theme; fall back to the logo's own grey. */
 	body.vscode-light .usage .codex .fill { background: ${CODEX_FILL_LIGHT}; }
 	.usage .antigravity .fill { background: ${ANTIGRAVITY_FILL}; }
-	.usage .muted { color: var(--vscode-descriptionForeground); }`;
+	.usage .muted { color: var(--vscode-descriptionForeground); }
+	/* The clock right of an account name (Accounts panel): the note about its
+	   figures sits in the clock's tooltip instead of a line under the bars.
+	   The auto margin keeps the plan at the right edge. */
+	.usage .head .info {
+		flex: none;
+		align-self: center;
+		display: inline-flex;
+		margin-right: auto;
+		color: var(--vscode-descriptionForeground);
+	}
+	.usage .head .info svg { width: 14px; height: 14px; pointer-events: none; }`;
+}
+
+// Lucide "clock" (lucide-static 1.53.0, ISC licence).
+const CLOCK_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>';
+
+// The note a row's figures carry, or null: why there is no figure, or how old
+// the figure is and why it does not update.
+function infoText(usage) {
+	if (!usage) return null;
+	if (usage.error) return failureText(usage);
+	if (!usage.note) return null;
+	const age = usage.stale && usage.stale.since ? ago(usage.stale.since) : null;
+	return age && age !== 'just now' ? `Read ${age} ago. ${usage.note}` : usage.note;
+}
+
+function infoClock(text) {
+	return `<span class="info" role="img" aria-label="${escapeHtml(text)}" title="${escapeHtml(text)}">${CLOCK_SVG}</span>`;
 }
 
 // One product's (or account's) bars. widths collects the bar widths the
-// caller turns into .wN rules.
-function usageRow(name, cls, usage, widths) {
+// caller turns into .wN rules. opts.infoIcon (Accounts panel): the note goes
+// into a clock beside the name instead of a line of its own.
+function usageRow(name, cls, usage, widths, opts = {}) {
+	const raw = opts.infoIcon ? infoText(usage) : null;
+	// opts.maskInfo (names hidden): an address quoted in the note keeps its shape only.
+	const info = raw && opts.maskInfo ? opts.maskInfo(raw) : raw;
+	const clock = info ? infoClock(info) : '';
 	if (!usage) return `<div class="urow ${cls}"><div class="head"><span class="uname">${name}</span><span class="muted">checking…</span></div></div>`;
+	if (usage.error && opts.infoIcon) return `<div class="urow ${cls}"><div class="head"><span class="uname">${name}</span>${clock}</div></div>`;
 	if (usage.error) return `<div class="urow ${cls}"><div class="head"><span class="uname">${name}</span></div><div class="sub">${escapeHtml(failureText(usage))}</div></div>`;
 	if (!usage.windows.length) return `<div class="urow ${cls}"><div class="head"><span class="uname">${name}</span><span class="muted">no limits reported</span></div></div>`;
 
 	const now = Date.now();
 	const lines = usage.windows
 		.map(([label, w]) => {
+			// A window whose first figure is still to come (an account's Fable
+			// week before its first Fable reply): the label and an empty track.
+			if (w && w.pending) {
+				return `<div class="win" title="${escapeHtml(label)} window · no figure yet">
+	<span class="label">${escapeHtml(label)}</span>
+	<span class="track"></span>
+	<span class="pct"></span>
+	<span class="reset"></span>
+</div>`;
+			}
 			// Stale bars outlive their window: past its reset the window is
 			// empty, not "97 % due".
 			const over = !!w.resetsAt && w.resetsAt <= now;
 			const pct = over ? 0 : clamp(w.pct);
 			widths.add(pct);
 			const reset = !over && w.resetsAt ? formatReset(w.resetsAt) : '';
+			// A model's own week comes only with that model's replies, so its
+			// figure can be older than the weekly bar above it.
+			const seen = w.scoped && w.seenAt && now - w.seenAt > 60 * 60 * 1000 ? ` · read ${ago(w.seenAt)} ago` : '';
 			// title= gives a native tooltip, which spells out what the
 			// right-hand column means without spending a line on it.
-			const tip = over ? ` · reset ${ago(w.resetsAt)} ago` : `${reset ? ` · resets in ${reset}` : ''}`;
+			const tip = (over ? ` · reset ${ago(w.resetsAt)} ago` : `${reset ? ` · resets in ${reset}` : ''}`) + seen;
 			return `<div class="win" title="${escapeHtml(label)} window · ${pct}% used${escapeHtml(tip)}">
 	<span class="label">${escapeHtml(label)}</span>
 	<span class="track"><span class="fill w${pct}"></span></span>
@@ -217,13 +264,19 @@ function usageRow(name, cls, usage, widths) {
 	// the next try stay in the row tooltip, where they explain the numbers
 	// without reading as a defect on a healthy panel. A caller's note (the
 	// /login row while an added account runs, whose token cannot renew) gets
-	// a line with the figure's age.
-	const age = usage.note && usage.stale && usage.stale.since ? ago(usage.stale.since) : null;
-	const stale = usage.note ? `\n<div class="sub">${escapeHtml(age && age !== 'just now' ? `Read ${age} ago. ${usage.note}` : usage.note)}</div>` : '';
+	// a line with the figure's age, or the clock with opts.infoIcon.
+	const note = usage.note && !opts.infoIcon ? `\n<div class="sub">${escapeHtml(infoText(usage))}</div>` : '';
 	return `<div class="urow ${cls}">
-<div class="head"><span class="uname">${name}</span><span class="sub" title="${escapeHtml(usage.stale ? staleText(usage.stale) : usage.plan || '')}">${escapeHtml(usage.plan || '')}</span></div>
-${lines}${stale}
+<div class="head"><span class="uname">${name}</span>${clock}<span class="sub" title="${escapeHtml(usage.stale ? staleText(usage.stale) : usage.plan || '')}">${escapeHtml(usage.plan || '')}</span></div>
+${lines}${note}
 </div>`;
+}
+
+// The Usage panel's Claude row keeps the account-wide bars; a model's own bar
+// (Fable) shows in the Accounts panel only.
+function accountBars(usage) {
+	if (!usage || !Array.isArray(usage.windows) || !usage.windows.some(([, w]) => w && w.scoped)) return usage;
+	return { ...usage, windows: usage.windows.filter(([, w]) => !(w && w.scoped)) };
 }
 
 // "as of 12m · rate-limited, next try in 6m": the bars are the last good
@@ -270,4 +323,4 @@ function escapeHtml(text) {
 	return String(text).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 }
 
-module.exports = { UsageViewProvider, usageRow, usageRules, escapeHtml, CLAUDE_FILL, ANTIGRAVITY_FILL };
+module.exports = { UsageViewProvider, usageRow, usageRules, infoText, accountBars, escapeHtml, CLAUDE_FILL, ANTIGRAVITY_FILL };
