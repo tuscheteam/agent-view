@@ -33,6 +33,18 @@ const AGY_CLI_TIMEOUT_MS = 15000;
 const TRANSCRIPT_MAX_BYTES = 4 * 1024 * 1024;
 const UNREAD_SLACK_MS = 2000;
 const SUBAGENT_ACTIVE_MS = 120000;
+// A live hub that misses a reply is busy, not gone. On 2026-12-09, with one
+// or two chats running, ListConversations took 0.3 to 2.5 s against
+// HUB_TIMEOUT_MS. A miss used to read every chat as idle (green or white)
+// until a later file write woke the list again. Now the hub's last list
+// stands in for up to HUB_MISS_HOLD_MS after its last answer. Past that the
+// list comes from SQLite, whose run status counts while the hub is trusted
+// (refresh()): it answered within HUB_TRUST_MS or its last call timed out.
+const HUB_MISS_HOLD_MS = 60000;
+const HUB_TRUST_MS = 10 * 60000;
+// How long a chat that waits on its own background task (not_fully_idle)
+// stays blue after its last sign of life (_waitsOnTask).
+const TASK_QUIET_MS = 30 * 60000;
 
 function antigravityDir() {
 	return process.env.ANTIGRAVITY_HOME || path.join(os.homedir(), '.gemini', 'antigravity');
@@ -73,7 +85,7 @@ function findLiveHub(dir = antigravityDir(), pidAlive = isPidAlive) {
 			.sort((a, b) => b.mtimeMs - a.mtimeMs);
 	} catch (_) { /* no daemon dir yet */ }
 
-	for (const { full } of files) {
+	for (const { full, mtimeMs } of files) {
 		try {
 			const j = JSON.parse(fs.readFileSync(full, 'utf8'));
 			const pid = Number(j.pid);
@@ -82,7 +94,8 @@ function findLiveHub(dir = antigravityDir(), pidAlive = isPidAlive) {
 			if (!Number.isInteger(httpPort) || httpPort < 1 || httpPort > 65535) continue;
 			if (!token || /[\r\n]/.test(token)) continue;
 			if (!pidAlive(pid)) continue;
-			return { pid, httpPort, csrfToken: token, lsVersion: j.lsVersion || null, host: '127.0.0.1', file: full };
+			// startedAt: the hub writes its file when it starts.
+			return { pid, httpPort, csrfToken: token, lsVersion: j.lsVersion || null, host: '127.0.0.1', file: full, startedAt: mtimeMs };
 		} catch (_) { /* corrupt or mid-write */ }
 	}
 	return null;
@@ -388,10 +401,17 @@ class AntigravityIndex {
 		this.dir = options.dir || null;
 		this.findHub = options.findHub || ((d) => findLiveHub(d));
 		this.post = options.post || hubPost;
+		this.now = options.now || Date.now;
+		this.log = options.log || null;
 		this.byId = new Map();
 		this.subagentsByParent = new Map();
 		this.hub = null;
 		this.source = 'none';
+		// Hub list calls in a row that failed, the last one's error, and when
+		// the hub last answered.
+		this.hubMisses = 0;
+		this.hubError = null;
+		this.hubGoodAt = 0;
 		this._annCache = new Map();
 		this._transcriptCache = new Map();
 		this._watchRev = 0;
@@ -435,11 +455,47 @@ class AntigravityIndex {
 		const dbRows = dbRead.rows || new Map();
 		const hub = this.findHub(dir);
 		this.hub = hub;
+		// Trust and the hold belong to one hub process: a restarted
+		// Antigravity, or a hub file whose process id another program reused,
+		// starts over.
+		const hubKey = hub ? `${hub.file || ''}|${hub.pid || ''}|${hub.httpPort || ''}` : null;
+		if (hubKey !== this.hubKey) {
+			this.hubKey = hubKey;
+			this.hubMisses = 0;
+			this.hubGoodAt = 0;
+			this.hubError = null;
+			this._lastHubConvs = null;
+		}
 
 		let hubConvs = null;
 		if (hub) {
 			hubConvs = await this._listFromHub(hub);
 		}
+		const now = this.now();
+		let replayedAt = 0;
+		if (hubConvs) {
+			if (this.hubMisses && this.log) this.log(`antigravity: hub answered again after ${this.hubMisses} missed list call(s)`);
+			this.hubMisses = 0;
+			this.hubGoodAt = now;
+			this.hubError = null;
+			this._lastHubConvs = hubConvs;
+		} else if (hub) {
+			this.hubMisses++;
+			if (this.log && (this.hubMisses === 1 || this.hubMisses % 10 === 0)) this.log(`antigravity: hub list call failed (${this.hubError || 'no answer'}), ${this.hubMisses} in a row`);
+			// Busy, not gone: up to HUB_MISS_HOLD_MS after its last answer, the
+			// hub's last list stands in, rebuilt with fresh SQLite rows and
+			// transcripts (_buildEntry prefers a SQLite row written since).
+			if (this._lastHubConvs && now - this.hubGoodAt < HUB_MISS_HOLD_MS) {
+				hubConvs = this._lastHubConvs;
+				replayedAt = this.hubGoodAt;
+			}
+		}
+		// SQLite's run status counts while the hub is trusted: it answered
+		// within HUB_TRUST_MS, or its last call timed out (the port took the
+		// connection and the hub is slow; a closed port refuses at once).
+		// Without a trusted hub, a RUNNING row is left over from a run that
+		// Antigravity's exit cut off.
+		const hubTrusted = !!hub && (!!hubConvs || this.hubError === 'timeout' || (this.hubGoodAt > 0 && now - this.hubGoodAt < HUB_TRUST_MS));
 
 		// If neither the hub nor SQLite could be read while conversation_summaries.db
 		// exists (transient SQLITE_BUSY mid-checkpoint), keep the last good read
@@ -456,7 +512,7 @@ class AntigravityIndex {
 				const ann = c.annotations || {};
 				if (ann.archived) continue;
 				const db = dbRows.get(c.id) || null;
-				const entry = this._buildEntry(dir, c.id, c, db, true);
+				const entry = this._buildEntry(dir, c.id, c, db, true, replayedAt);
 				next.set(c.id, entry);
 			}
 		} else if (dbRead.rows && dbRead.rows.size) {
@@ -469,7 +525,7 @@ class AntigravityIndex {
 				const pb = readAnnotation(annFile, this._annCache);
 				if (pb && pb.archived) continue;
 				if (!db.title && !pb) continue;
-				const entry = this._buildEntry(dir, id, null, db, false);
+				const entry = this._buildEntry(dir, id, null, db, hubTrusted);
 				next.set(id, entry);
 			}
 		} else {
@@ -490,15 +546,14 @@ class AntigravityIndex {
 		}
 
 		// Collect child/subagent rows from SQLite when their parent is known.
-		// Only mark a subagent running when the hub actually responded.
-		const hubResponded = Boolean(hubConvs);
+		// Only mark a subagent running while the hub is trusted (see above).
 		if (dbRead.rows) {
 			for (const [id, db] of dbRows) {
 				const parentId = db.parent_conversation_id;
 				if (!parentId || !next.has(parentId)) continue;
 				const tr = readBrainTranscript(path.join(dir, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl'), this._transcriptCache);
 				const lastActivity = Math.max(parseTimestamp(db.last_modified_time), tr ? tr.lastStepAt : 0);
-				const running = hubResponded && db.status === 'CASCADE_RUN_STATUS_RUNNING' && !db.killed;
+				const running = hubTrusted && !db.killed && (db.status === 'CASCADE_RUN_STATUS_RUNNING' || this._waitsOnTask(dir, id, db, tr));
 				const sub = {
 					id,
 					name: db.agent_name || db.title || `agent ${id.slice(0, 8)}`,
@@ -528,11 +583,17 @@ class AntigravityIndex {
 			const req = { pageSize: 100, includeArchived: false };
 			if (pageToken) req.pageToken = pageToken;
 			const res = await this.post(hub, '/product.v1.ConversationService/ListConversations', req, { timeoutMs: HUB_TIMEOUT_MS });
-			if (!res.ok || !res.data || typeof res.data !== 'object') return page === 0 ? null : all;
+			if (!res || !res.ok || !res.data || typeof res.data !== 'object') {
+				this.hubError = (res && res.error) || 'no list in the answer';
+				return page === 0 ? null : all;
+			}
 			// Proto3 omits empty repeated fields, so {} on HTTP 200 means zero conversations.
 			const list = Array.isArray(res.data.conversations) ? res.data.conversations
 				: res.data.conversations === undefined ? [] : null;
-			if (!list) return page === 0 ? null : all;
+			if (!list) {
+				this.hubError = 'no list in the answer';
+				return page === 0 ? null : all;
+			}
 			for (const c of list) all.push(c);
 			if (!res.data.nextPageToken) break;
 			pageToken = res.data.nextPageToken;
@@ -540,7 +601,31 @@ class AntigravityIndex {
 		return all;
 	}
 
-	_buildEntry(dir, id, hubConv, db, hubAlive) {
+	// A chat that waits on its own background task is still working. On
+	// 2026-12-09 the agent started a deploy as a background task, replied
+	// "Ich deploye ...", and the run went idle with not_fully_idle = 1 until
+	// the task's result woke it again; every real finish that day cleared
+	// not_fully_idle together with the run. The flag counts only when the
+	// running hub wrote the row (after its hub file appeared) and the chat,
+	// its transcript or one of its task logs moved within TASK_QUIET_MS, so a
+	// row left over from a crash or a task that went quiet for good (a dev
+	// server) does not keep a chat blue.
+	_waitsOnTask(dir, id, db, tr) {
+		if (!db || Number(db.not_fully_idle) !== 1 || Number(db.killed) === 1) return false;
+		const rowAt = parseTimestamp(db.last_modified_time);
+		const hubSince = this.hub && this.hub.startedAt ? this.hub.startedAt : 0;
+		if (hubSince && rowAt && rowAt < hubSince) return false;
+		let newest = Math.max(rowAt, tr ? tr.lastStepAt : 0);
+		const tasks = path.join(dir, 'brain', id, '.system_generated', 'tasks');
+		try {
+			for (const name of fs.readdirSync(tasks)) {
+				try { newest = Math.max(newest, fs.statSync(path.join(tasks, name)).mtimeMs); } catch (_) { /* gone meanwhile */ }
+			}
+		} catch (_) { /* no task logs */ }
+		return this.now() - newest < TASK_QUIET_MS;
+	}
+
+	_buildEntry(dir, id, hubConv, db, hubAlive, replayedAt = 0) {
 		const annFile = path.join(dir, 'annotations', `${id}.pbtxt`);
 		const pb = readAnnotation(annFile, this._annCache) || { title: '', lastUserViewAt: 0, archived: false };
 		const trFile = path.join(dir, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl');
@@ -566,10 +651,15 @@ class AntigravityIndex {
 		// UpdateConversation, which bumps hub updateTime) never light up unread.
 		const lastReplyAt = (tr && tr.lastReplyAt) || hubUpdate || dbUpdate;
 
-		// Never report a chat as running when no live hub is reachable.
-		const runState = hubAlive
-			? (hState.runState || (db && db.status === 'CASCADE_RUN_STATUS_RUNNING' ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE'))
+		// A chat reads as running only while the hub is trusted (refresh()).
+		// A replayed hub list (replayedAt) is as old as its answer; a SQLite
+		// row written since knows better.
+		const hubRun = replayedAt && dbUpdate > replayedAt ? null : hState.runState;
+		const waitsOnTask = hubAlive && this._waitsOnTask(dir, id, db, tr);
+		let runState = hubAlive
+			? (hubRun || (db && db.status === 'CASCADE_RUN_STATUS_RUNNING' ? 'RUN_STATE_RUNNING' : 'RUN_STATE_IDLE'))
 			: 'RUN_STATE_IDLE';
+		if (waitsOnTask && runState === 'RUN_STATE_IDLE') runState = 'RUN_STATE_RUNNING';
 		const dbStatus = db ? String(db.status || '') : '';
 		const waitingQuestion = hubAlive && (dbStatus === 'CASCADE_RUN_STATUS_WAITING_FOR_USER' || !!(tr && tr.waitingQuestion));
 
@@ -597,6 +687,7 @@ class AntigravityIndex {
 			turns: tr ? tr.turns : 0,
 			totals: tr ? tr.totals : { input: 0, output: 0, cacheRead: 0 },
 			waitingQuestion,
+			waitsOnTask,
 		};
 	}
 

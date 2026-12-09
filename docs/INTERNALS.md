@@ -189,6 +189,34 @@ and green when `lastReplyAt` is newer than `last_user_view_time` (or after **Mar
 Clicking a row runs `antigravity.openConversation` with its conversation ID. Renaming also calls
 `ConversationService/UpdateConversation` so Antigravity's own sidebar updates.
 
+A hub that misses a list call is busy, not gone (0.16.14). On 2026-12-09, with one or two chats
+running, `ListConversations` took 0.3 to 2.5 s against a 2.5 s timeout. A one-second sample
+caught both running chats reading idle at the same moment while SQLite still said running, which
+fits a missed call; the output channel now logs each first miss, every tenth, and the recovery,
+so the next case shows in the log. A miss used to send the list to the SQLite fallback, which
+called every chat idle: a working chat turned green (its latest reply was newer than its last
+view) or white, the 10-second poll for running chats stopped, and the chat turned blue again
+only when a later database write woke the list.
+
+Now the hub's last list stands in for up to a minute after its last answer, rebuilt with fresh
+SQLite rows and transcripts; a SQLite row written after that answer decides the run state. Past
+the minute the list comes from SQLite and trusts its `CASCADE_RUN_STATUS_RUNNING` while the hub
+is trusted: it answered within the last ten minutes, or its last call timed out (a closed port
+refuses at once, a slow hub times out). The list, the trust and the minute belong to one hub
+file and process id; another hub starts over. A hub file whose process id another program reused
+is trusted only if that program takes the connection and never answers.
+
+A chat that waits on its own background task is still working (0.16.14). On 2026-12-09 the
+agent started a deploy as a background task ("Tool is running as a background task with task id
+..." in the transcript), replied "Ich deploye ...", and the run went idle in the hub and in SQLite
+while SQLite's `not_fully_idle` stayed 1. When the task ended, a `SYSTEM_MESSAGE` step woke the
+agent and the run went back to running. Antigravity cleared `not_fully_idle` together with the
+run on every real finish that day. A chat or subagent row with `not_fully_idle = 1` that is not
+`killed` therefore reads as running while the hub is trusted, with two limits: the row must be
+newer than the hub file (a row from before Antigravity started is left over from a crash), and
+the row, the transcript or a log under `brain/<id>/.system_generated/tasks/` must have moved in
+the last 30 minutes (a dev server left running does not keep its chat blue).
+
 ### Closed chats
 
 The live rows mirror open tabs, so closing a tab used to silently drop the chat from the panel —

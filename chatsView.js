@@ -4834,6 +4834,7 @@ function register(context) {
 		onChange: () => provider.refresh(),
 	});
 	provider.log = log;
+	provider.antigravity.log = log;
 	// One cache feeds the bars; it repaints them itself whenever a lookup lands.
 	const usage = new UsageCache(() => { usageView.render(); if (!usageView.isVisible()) leaderboardView.render(); accountsView.render(); }, log);
 	// Accounts panel (opt-in). While an added account is in use, the Claude
