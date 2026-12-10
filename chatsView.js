@@ -17,6 +17,7 @@ const accountsCore = require('./accounts');
 const { LeaderboardCache, DEFAULT_SUBAGENT_EXCLUDE, visibleRows } = require('./leaderboard');
 const { LeaderboardViewProvider, infoLines } = require('./leaderboardView');
 const { AntigravityIndex, AntigravityWorkspaceState, antigravityStateOf, antigravityDir } = require('./antigravity');
+const agentRequests = require('./agentRequests');
 
 // A CHATS tree of our own, because the built-in OPEN EDITORS rows cannot carry
 // extra information: Claude chats are createWebviewPanel("claudeVSCodePanel")
@@ -1203,6 +1204,10 @@ function liveSessionIds() {
 	// (a request or delegated work running), 'idle', or 'waiting' (a dialog or
 	// an input it needs, named in waitingFor), and when it was written.
 	ids.status = new Map();
+	// sessionId -> the name other chats address it by (ListAgents and
+	// SendMessage), from the newest record that names it.
+	ids.name = new Map();
+	const nameAt = new Map();
 	const fromVscode = new Set();
 	const dir = path.join(claudeConfigDir(), 'sessions');
 	let names;
@@ -1216,6 +1221,10 @@ function liveSessionIds() {
 			const known = ids.get(rec.sessionId);
 			ids.set(rec.sessionId, known === undefined ? started : Math.min(known, started));
 			if (rec.pid && !ids.pid.has(rec.sessionId)) ids.pid.set(rec.sessionId, Number(rec.pid));
+			if (typeof rec.name === 'string' && rec.name && !(nameAt.get(rec.sessionId) > started)) {
+				ids.name.set(rec.sessionId, rec.name);
+				nameAt.set(rec.sessionId, started);
+			}
 			const at = Number(rec.statusUpdatedAt) || 0;
 			const seenStatus = ids.status.get(rec.sessionId);
 			if (typeof rec.status === 'string' && at && (!seenStatus || at > seenStatus.at)) {
@@ -1255,6 +1264,206 @@ function liveSessionRecord(sessionId, includeDead = false) {
 	if (!pool.length) return null;
 	const best = pool.reduce((x, y) => (y.startedAt > x.startedAt ? y : x));
 	return { ...best, count: running.length || 1 };
+}
+
+// ── Naming a chat at its start ─────────────────────────────────────────────
+// Claude Code reads CLAUDE_CODE_SESSION_NAME when its process starts and
+// registers under that name, the name ListAgents shows and SendMessage takes
+// (read in 2.1.337, tried with a stream-json start on 2026-12-10). The VS Code
+// extension hands each new process the variables in
+// claudeCode.environmentVariables, read fresh at every start.
+const SESSION_NAME_ENV = 'CLAUDE_CODE_SESSION_NAME';
+const NEW_CHAT_WAIT_MS = 20000;
+// A chat this window started is taken once it has stood alone this long, so a
+// second chat started here at the same moment shows up and nothing is guessed.
+const OWN_SETTLE_MS = 800;
+
+function sessionRecords() {
+	const dir = path.join(claudeConfigDir(), 'sessions');
+	let names;
+	try { names = fs.readdirSync(dir); } catch (_) { return []; }
+	const out = [];
+	for (const name of names) {
+		if (!name.endsWith('.json')) continue;
+		try {
+			const rec = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+			if (!rec || !rec.sessionId) continue;
+			out.push({
+				pid: Number(rec.pid) || 0, sessionId: String(rec.sessionId), name: typeof rec.name === 'string' ? rec.name : null,
+				startedAt: Number(rec.startedAt) || 0, entrypoint: rec.entrypoint || null, cwd: typeof rec.cwd === 'string' ? rec.cwd : null,
+			});
+		} catch (_) { /* being written right now */ }
+	}
+	return out;
+}
+
+// Whether a process is a chat this window's Claude Code started: a process
+// named claude whose parent is this extension host (Claude Code spawns its
+// CLI from here; another window, a terminal or another tool gives another
+// parent). With notBefore, the process must also have started at or after
+// that time (Windows reports its creation time; elsewhere this part is
+// skipped). Null when the process could not be inspected.
+const FILETIME_EPOCH_MS = 11644473600000;
+async function ownClaudeProcess(pid, notBefore = 0) {
+	const f = await processTools.facts(pid);
+	if (!f) return null;
+	const image = path.basename(String(f.image)).replace(/\.exe$/i, '').toLowerCase();
+	if (image !== 'claude' || f.ppid !== process.pid) return false;
+	if (notBefore && f.start && Number(f.start) / 1e4 - FILETIME_EPOCH_MS < notBefore - 500) return false;
+	return true;
+}
+
+// Where a session's transcript lives, or would live.
+function transcriptPathFor(rec) {
+	const folder = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
+	const cwd = rec.cwd || (folder && folder.uri.fsPath);
+	if (!cwd) return null;
+	const dir = projectDirFor(cwd) || path.join(claudeConfigDir(), 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
+	return path.join(dir, `${rec.sessionId}.jsonl`);
+}
+
+const SAME_MOMENT_ERROR = 'another Claude chat started in this window at the same moment, and Agent View cannot tell which one it opened; check the Chats list and try again';
+
+// The registry record of the chat that just opened: a session that was not
+// there before, from the VS Code extension, without a transcript yet (a chat
+// opened again has one), run by a process this window started after the open.
+// Chats other windows start in the meantime are never taken, whatever name
+// they carry. When this window shows a second new chat at the same moment
+// (two records, or othersOpened() says another tab came), nothing is guessed:
+// that throws. Claude Code gives the plain name to whichever chat registers
+// first, so the name tells nothing here.
+async function waitForNewSession(beforeIds, name, startedAt, { waitMs = NEW_CHAT_WAIT_MS, isOwn = ownClaudeProcess, othersOpened = () => false } = {}) {
+	const deadline = Date.now() + waitMs;
+	const verdict = new Map(); // pid: undefined while asked, then true, false or null
+	let pick = null;
+	let pickSince = 0;
+	while (Date.now() < deadline) {
+		const fresh = sessionRecords().filter((r) => {
+			if (beforeIds.has(r.sessionId) || (r.entrypoint && r.entrypoint !== 'claude-vscode') || r.startedAt < startedAt - 2000) return false;
+			const file = transcriptPathFor(r);
+			return !(file && fs.existsSync(file));
+		});
+		for (const r of fresh) {
+			if (verdict.has(r.pid) && verdict.get(r.pid) !== null) continue;
+			verdict.set(r.pid, undefined);
+			Promise.resolve().then(() => isOwn(r.pid, startedAt)).then(
+				(v) => verdict.set(r.pid, v === null && !processTools.alive(r.pid) ? false : v),
+				() => verdict.set(r.pid, null));
+		}
+		const own = fresh.filter((r) => verdict.get(r.pid) === true);
+		const asking = fresh.some((r) => verdict.get(r.pid) === undefined);
+		if (own.length > 1 || othersOpened()) throw new Error(SAME_MOMENT_ERROR);
+		if (own.length === 1 && !asking) {
+			if (!pick || pick.sessionId !== own[0].sessionId) { pick = own[0]; pickSince = Date.now(); }
+			else if (Date.now() - pickSince >= OWN_SETTLE_MS) return own[0];
+		} else if (!own.length) pick = null;
+		await sleep(200);
+	}
+	return null;
+}
+
+// Every chat Agent View starts by hand (a button, a row, the side panel)
+// opens through here. It waits while another window starts a chat for an
+// agent, whose name sits in the shared setting meanwhile, and then holds the
+// start lock itself until its own process is up (at most HAND_HOLD_MS), so no
+// window puts a name into the setting while this chat starts. A lock that
+// stays taken for 30 s is ignored: the chat opens anyway.
+const HAND_HOLD_MS = 6000;
+async function openClaudeChatByHand(...args) {
+	const lockFile = agentRequests.launchLockFileIn(claudeConfigDir());
+	let release = null;
+	if (process.env.AGENT_VIEW_AGENT_REQUESTS !== 'off') {
+		const busy = agentRequests.launchLockHolder(lockFile);
+		const taking = agentRequests.acquireLaunchLock(lockFile, 30000).catch(() => null);
+		if (busy && typeof vscode.window.setStatusBarMessage === 'function') {
+			vscode.window.setStatusBarMessage('Agent View: waiting for a chat an agent is opening', taking);
+		}
+		release = await taking;
+	}
+	const beforeIds = new Set(sessionRecords().map((r) => r.sessionId));
+	const startedAt = Date.now();
+	try {
+		return await vscode.commands.executeCommand('claude-vscode.editor.open', ...args);
+	} finally {
+		if (release) {
+			(async () => {
+				const until = Date.now() + HAND_HOLD_MS;
+				const asked = new Set();
+				let up = false;
+				while (!up && Date.now() < until) {
+					for (const r of sessionRecords()) {
+						if (beforeIds.has(r.sessionId) || asked.has(r.pid)) continue;
+						asked.add(r.pid);
+						if (await ownClaudeProcess(r.pid, startedAt).catch(() => null)) { up = true; break; }
+					}
+					if (!up) await sleep(250);
+				}
+			})().catch(() => {}).finally(release);
+		}
+	}
+}
+
+const envEntries = () => {
+	const cfg = vscode.workspace.getConfiguration('claudeCode');
+	const cur = ((typeof cfg.inspect === 'function' ? cfg.inspect('environmentVariables') : null) || {}).globalValue;
+	return { cfg, cur: Array.isArray(cur) ? cur : null };
+};
+const hasSessionNameEnv = () => {
+	const { cur } = envEntries();
+	return !!cur && cur.some((e) => e && e.name === SESSION_NAME_ENV);
+};
+
+// Every entry this extension may have put into claudeCode.environmentVariables
+// comes out again; nobody sets one session name for every chat on purpose.
+async function dropSessionNameEnv() {
+	const { cfg, cur } = envEntries();
+	if (!cur || !cur.some((e) => e && e.name === SESSION_NAME_ENV)) return false;
+	const rest = cur.filter((e) => !(e && e.name === SESSION_NAME_ENV));
+	await cfg.update('environmentVariables', rest.length ? rest : undefined, vscode.ConfigurationTarget.Global);
+	return true;
+}
+
+// The name is in the setting only while the one new process starts: Claude
+// Code reads it at that moment, and every later chat must start without it.
+// A failed removal (settings.json unsaved or broken at that moment) is tried
+// again; the cleanup in register() catches whatever still stays.
+async function withSessionNameEnv(name, fn, log = null) {
+	const { cfg, cur } = envEntries();
+	const base = cur ? cur.filter((e) => !(e && e.name === SESSION_NAME_ENV)) : [];
+	await cfg.update('environmentVariables', [...base, { name: SESSION_NAME_ENV, value: name }], vscode.ConfigurationTarget.Global);
+	try {
+		return await fn();
+	} finally {
+		for (let i = 0; ; i++) {
+			try { await dropSessionNameEnv(); break; } catch (err) {
+				if (i >= 4) { if (log) log(`agent chat: could not take the session name out of claudeCode.environmentVariables: ${err.message}`); break; }
+				await sleep(500);
+			}
+		}
+	}
+}
+
+// A name nobody is starting a chat under: a window that ended mid-start left
+// it, or another program wrote the setting back with it. Left alone while any
+// window holds the start lock (agentRequests.js).
+async function healSessionNameEnv(lockFile) {
+	if (!hasSessionNameEnv()) return false;
+	if (lockFile && agentRequests.launchLockHolder(lockFile)) return false;
+	return dropSessionNameEnv();
+}
+
+// The title goes into the transcript before the chat's first message. Claude
+// Code reads it when it first writes the transcript, reports it to the tab and
+// skips its own generated title (tried 2026-12-10: the record came back with
+// session_title_changed and no ai-title followed).
+function writeTitleBeforeFirstMessage(rec, name) {
+	const file = transcriptPathFor(rec);
+	if (!file) return null;
+	try {
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		fs.appendFileSync(file, `${JSON.stringify({ type: 'custom-title', customTitle: name, sessionId: rec.sessionId })}\n`);
+		return file;
+	} catch (_) { return null; }
 }
 
 // Ending one Claude process. Claude Code keeps a channel on every session its
@@ -2372,7 +2581,7 @@ async function showFreshChatInSidePanel() {
 	const flip = cfg().get('preferredLocation') !== 'sidebar';
 	if (flip) await cfg().update('preferredLocation', 'sidebar', vscode.ConfigurationTarget.Global);
 	try {
-		await vscode.commands.executeCommand('claude-vscode.editor.open', undefined, undefined, undefined, undefined, undefined,
+		await openClaudeChatByHand(undefined, undefined, undefined, undefined, undefined,
 			{ programmatic: 'honor-preferred-location' });
 		if (claudeState.sidePanelSession) claudeState.sidePanelSession = null;
 		return true;
@@ -2387,6 +2596,12 @@ async function showFreshChatInSidePanel() {
 // A tab in this window shows the session: its label carries the session's
 // title. Read live from the tab strip, not from the last render.
 let lastTabOwners = new Map();
+// Tabs Agent View opened for a session it already knows: a chat an agent asked
+// for gets its session id from the registry before its first message, and its
+// tab keeps Claude Code's default label until that message arrives. Without
+// this the tab would show as an empty chat and the titled transcript as a
+// closed one. A tab that took another label or another session drops out.
+const boundTabs = new Map();
 function activeClaudeTab() {
 	const groups = vscode.window.tabGroups.all;
 	const g = groups.findIndex((x) => x.isActive);
@@ -2424,7 +2639,7 @@ async function openClaudeInMiddleTab(sessionId, { keepInSide = false } = {}) {
 	const settle = async (done, rounds) => { for (let i = 0; i < rounds && !done(); i++) await sleep(250); };
 	const tabCame = () => claudeTabs().length > tabsBefore || tabShowsSession(sessionId);
 	try {
-		await vscode.commands.executeCommand('claude-vscode.editor.open', sessionId);
+		await openClaudeChatByHand(sessionId);
 	} catch (err) {
 		vscode.window.showErrorMessage(`Could not open the chat in the middle — ${err.message}`);
 		return 'error';
@@ -3695,9 +3910,21 @@ class ChatsProvider {
 			const i = pool.findIndex((e) => e.sessionId === sid);
 			if (i !== -1) pool.splice(i, 1);
 		};
-		const resolved = claudeTabs().map((t) => {
+		const openNow = claudeTabs();
+		for (const tab of [...boundTabs.keys()]) if (!openNow.some((t) => t.tab === tab)) boundTabs.delete(tab);
+		const resolved = openNow.map((t) => {
 			const key = titleKey(t.tab.label);
 			const isDefault = DEFAULT_TAB_LABEL.test(key);
+			const bound = boundTabs.get(t.tab);
+			if (bound && !claimed.has(bound)) {
+				const entry = this.index.entryFor(bound);
+				if (entry && (isDefault || entryCarries(entry, key))) {
+					claimed.add(bound);
+					dropSaved(bound);
+					return { t, key, isDefault, data: entry, saved: bound };
+				}
+				if (entry) boundTabs.delete(t.tab);
+			}
 			const carried = takeSaved(key, (sid) => entryCarries(this.index.entryFor(sid), key));
 			if (carried) {
 				claimed.add(carried);
@@ -4057,7 +4284,17 @@ class ChatsProvider {
 		if (archiveFold && !archivedChats.shown) {
 			keyed.forEach((k, i) => { if (archivedChats.has(k.key) && items[i].tab) tabTargets.push([items[i].tab, archiveFold]); });
 		}
-		return { items: [...sectionItems, ...rootChats], rows, tabTargets };
+		// The list as it stands, for agents that ask Agent View for it.
+		const listing = keyed.map((k, i) => ({ key: k.key, row: rows[i], label: k.item.label, archived: archivedChats.has(k.key) }));
+		return { items: [...sectionItems, ...rootChats], rows, tabTargets, listing };
+	}
+
+	// The list as it stands now, for an agent's request. Built afresh, because
+	// a hidden Chats view renders nothing and the list it showed last can be
+	// old; the tree on screen stays as it is.
+	async currentListing() {
+		const built = await this._buildRoot();
+		return built.listing || [];
 	}
 
 	// A new root list: VS Code replaces every row.
@@ -4078,6 +4315,7 @@ class ChatsProvider {
 	// the tree holds. resolve() maps a freshly built row to the row on screen.
 	_applyTables(built, resolve) {
 		const { rows } = built;
+		this.listing = built.listing || [];
 		this.rememberModels(rows);
 		this.itemByTab = new Map(built.tabTargets.map(([tab, item]) => [tab, resolve(item)]));
 		// For the right-click placement commands: which tab holds a session,
@@ -5169,6 +5407,7 @@ function register(context) {
 		sectionLaunchChain = run.catch(() => {});
 		return run;
 	};
+	const launchLock = agentRequests.launchLockFileIn(claudeConfigDir());
 	const startClaudeInSection = (sectionId) => serializeLaunch(async () => {
 		if (!vscode.extensions.getExtension('Anthropic.claude-code')) {
 			vscode.window.showWarningMessage('This needs the Claude Code extension, which is not installed.');
@@ -5179,7 +5418,7 @@ function register(context) {
 		const column = claudeColumn();
 		if (column !== null) await focusGroup(column);
 		try {
-			await vscode.commands.executeCommand('claude-vscode.editor.open');
+			await openClaudeChatByHand();
 		} catch (err) {
 			vscode.window.showErrorMessage(`Could not open a new Claude chat: ${err.message}`);
 			return;
@@ -5269,7 +5508,244 @@ function register(context) {
 		provider.refresh();
 	};
 
+	// One rename for every row: a chat here, a Codex thread, an Antigravity
+	// chat, a chat on a host. The row shows the new name at once; the store
+	// behind it is best effort, so an offline host or a missing transcript
+	// never blocks.
+	const applyRename = ({ key, remote, data }, trimmed) => {
+		if (remote) {
+			remoteNames.set(remote.host, remote.sessionId, trimmed || null);
+			if (trimmed && remote.rel && provider.remote) {
+				provider.remote.run(remote.host, renameCommand(remote.rel, trimmed, remote.sessionId))
+					.then((out) => { if (out === null) log(`remote ${remote.host}: could not save the new name there`); })
+					.catch(() => {});
+			}
+			return;
+		}
+		chatNames.set(key, trimmed || null);
+		// A local Claude chat is renamed where Claude Code keeps the name: one
+		// custom-title record in its transcript, the same record its own
+		// rename writes.
+		if (trimmed && data && data.file) {
+			try {
+				fs.appendFileSync(data.file, `${JSON.stringify({ type: 'custom-title', customTitle: trimmed, sessionId: data.sessionId })}\n`);
+			} catch (_) { /* read-only transcript: the row name still holds */ }
+		}
+		// An Antigravity chat is also renamed through the live hub so
+		// Antigravity's own sidebar updates too.
+		if (trimmed && key.startsWith('antigravity:')) {
+			provider.antigravity.renameConversation(key.slice('antigravity:'.length), trimmed).catch(() => {});
+		}
+	};
+
+	// ── Requests from agents (tools/chats.mjs) ──────────────────────────────
+	// A chat that steers other chats lists, opens, names and files chats
+	// through Agent View, so the names it uses are the names in this list.
+	const LISTED_KINDS = new Set(['claude', 'claude-closed', 'codex', 'codex-live', 'codex-closed', 'antigravity', 'remote']);
+	const labelText = (label) => String(typeof label === 'string' ? label : (label && label.label) || '');
+	const sectionName = (id) => { const sec = id && sectionStore.byId(id); return sec ? sec.name : null; };
+	// Built afresh for each request: a hidden Chats view renders nothing, so
+	// the list it showed last can be old.
+	const listed = async () => (await provider.currentListing()).filter((x) => x.key && x.row && LISTED_KINDS.has(x.row.kind));
+	const kindOf = (row) => (row.kind.startsWith('claude') ? 'claude' : row.kind.startsWith('codex') ? 'codex' : row.kind);
+	const describeChat = (x, live, fromSid) => {
+		const row = x.row;
+		const id = rowIdOf(row);
+		const kind = kindOf(row);
+		const running = kind === 'claude' && id && live.has(id);
+		let state = row.state || 'idle';
+		if (row.kind === 'claude-closed') state = row.live ? 'open in another window or panel' : 'closed';
+		return {
+			name: labelText(x.label), kind, id, section: sectionName(sectionStore.sectionOf(x.key)), state,
+			address: running ? (live.name.get(id) || null) : null,
+			archived: !!x.archived, self: !!fromSid && id === fromSid,
+		};
+	};
+	// A chat by its id (or an id start of eight characters or more), its shown
+	// name (a tab label Claude Code shortened matches the full title), or its
+	// address. A string that is one chat's name and another chat's address is
+	// refused: a chat renamed while it ran keeps its old address.
+	const findChat = async (query) => {
+		const q = String(query || '').trim();
+		const ql = titleKey(q);
+		const all = await listed();
+		const live = liveSessionIds();
+		const one = (hits) => (hits.length === 1 ? hits[0] : null);
+		const listOf = (hits) => hits.map((x) => `${labelText(x.label)} (${rowIdOf(x.row)})`).join(', ');
+		const byId = all.filter((x) => { const id = rowIdOf(x.row); return !!id && (id === q || (q.length >= 8 && id.startsWith(q))); });
+		const exact = all.filter((x) => titleKey(labelText(x.label)) === ql);
+		const byName = exact.length ? exact : all.filter((x) => titleMatches(titleKey(labelText(x.label)), q));
+		const byAddress = all.filter((x) => { const id = rowIdOf(x.row); return !!id && titleKey(live.name.get(id) || '') === ql; });
+		if (one(byId)) return byId[0];
+		if (one(byName) && one(byAddress) && byName[0] !== byAddress[0]) {
+			throw new Error(`"${q}" is the name of one chat and the address of another: ${listOf([byName[0], byAddress[0]])}; name one by its id`);
+		}
+		const hit = one(byName) || one(byAddress);
+		if (hit) return hit;
+		const many = [byId, byName, byAddress].find((h) => h.length > 1);
+		if (many) throw new Error(`"${q}" matches several chats; name one by its id: ${listOf(many)}`);
+		throw new Error(`no chat called "${q}" in the list`);
+	};
+	// undefined: the asking chat's section; null: no section; a name: that one.
+	const sectionFor = (value, fromSid) => {
+		if (value === null) return null;
+		if (value === undefined) return fromSid ? sectionStore.sectionOf(`claude:${fromSid}`) : null;
+		const want = String(value).trim().toLowerCase();
+		const sec = sectionStore.state.sections.find((s) => s.name.trim().toLowerCase() === want);
+		if (!sec) throw new Error(`no section called "${value}"; the sections are: ${sectionStore.state.sections.map((s) => s.name).join(', ') || 'none'}`);
+		return sec.id;
+	};
+
+	// A new Claude chat for an agent, opened exactly like the New Claude Chat
+	// button: a tab in the Claude column. Claude Code's vscode:// link opens
+	// its full-editor view instead (another header, a black page). The name
+	// reaches the chat twice. CLAUDE_CODE_SESSION_NAME, which Claude Code reads
+	// at process start, gives the name other chats address it by; Agent View
+	// sets it in claudeCode.environmentVariables for this one start only. A
+	// custom-title record written before the first message gives the tab and
+	// the transcript the same name: Claude Code reads it when it first writes
+	// the transcript and reports it to the tab.
+	// A request the tool may have given up on is not carried out: the tool
+	// waits at most five minutes in all.
+	const NEW_REQUEST_MAX_AGE_MS = 4 * 60 * 1000;
+	const newChatForAgent = (args, fromSid, askedAt) => serializeLaunch(async () => {
+		if (!vscode.extensions.getExtension('Anthropic.claude-code')) throw new Error('the Claude Code extension is not installed in this window');
+		const name = String((args && args.name) || '').replace(/\s+/g, ' ').trim();
+		if (!name) throw new Error('a new chat needs a name');
+		if (name.length > 80) throw new Error('a chat name has at most 80 characters');
+		const sectionId = sectionFor(args.section, fromSid);
+		const release = await agentRequests.acquireLaunchLock(launchLock);
+		let rec = null;
+		let tab = null;
+		let prevTab = null;
+		try {
+			if (askedAt && Date.now() - askedAt > NEW_REQUEST_MAX_AGE_MS) throw new Error('the request waited too long for other chats to open; ask again');
+			const beforeIds = new Set(sessionRecords().map((r) => r.sessionId));
+			const beforeTabs = new Set(claudeTabs().map((t) => t.tab));
+			const groups = vscode.window.tabGroups.all;
+			const prevGroup = groups.findIndex((g) => g.isActive);
+			prevTab = prevGroup === -1 ? null : groups[prevGroup].activeTab;
+			const startedAt = Date.now();
+			// The tab this open produced. Any other new Claude tab in this
+			// window during the start means a second chat started at the same
+			// moment, and nothing is guessed.
+			let ourTab = null;
+			await withSessionNameEnv(name, async () => {
+				const column = claudeColumn();
+				if (column !== null) await focusGroup(column);
+				await vscode.commands.executeCommand('claude-vscode.editor.open');
+				ourTab = await waitNewTab(claudeTabs, beforeTabs);
+				rec = await waitForNewSession(beforeIds, name, startedAt, {
+					othersOpened: () => claudeTabs().some((t) => !beforeTabs.has(t.tab) && t.tab !== ourTab),
+				});
+			}, log);
+			tab = ourTab ? claudeTabs().find((t) => t.tab === ourTab) || null : null;
+			if (!rec) {
+				// The tab's process, if it ever starts, read the name: the tab
+				// goes, so the next try does not meet a chat that took the name.
+				// Only the tab this open produced, and only while it is empty.
+				const waited = `${Math.round(NEW_CHAT_WAIT_MS / 1000)} seconds`;
+				if (tab && /^claude code$/i.test(titleKey(tab.tab.label)) && vscode.window.tabGroups.close) {
+					await Promise.resolve(vscode.window.tabGroups.close(tab.tab)).catch(() => {});
+					log(`agent chat: closed the tab opened for "${name}": no Claude process registered within ${waited}`);
+					throw new Error(`a Claude tab opened, but no Claude process registered within ${waited}; the tab was closed again`);
+				}
+				throw new Error(tab ? `a Claude tab opened, but no Claude process registered within ${waited}` : `no Claude tab and no Claude process came within ${waited}`);
+			}
+		} finally {
+			release();
+		}
+		writeTitleBeforeFirstMessage(rec, name);
+		const key = `claude:${rec.sessionId}`;
+		chatNames.set(key, name);
+		if (sectionId) sectionStore.assign(key, sectionId);
+		if (tab) boundTabs.set(tab.tab, rec.sessionId);
+		// The asker keeps the screen: the tab Tom had in front comes back.
+		if (prevTab) {
+			const g = vscode.window.tabGroups.all.findIndex((x) => x.tabs.includes(prevTab));
+			const i = g === -1 ? -1 : vscode.window.tabGroups.all[g].tabs.indexOf(prevTab);
+			if (i !== -1) await activateTab(g, i).catch(() => {});
+		}
+		log(`agent chat: opened "${name}" as ${rec.sessionId}${sectionId ? ` in ${sectionName(sectionId)}` : ''}, address "${rec.name || '?'}"`);
+		provider.refresh();
+		return { sessionId: rec.sessionId, name, address: rec.name || null, section: sectionName(sectionId) };
+	});
+
+	const handleAgentRequest = async (req) => {
+		const fromSid = req.from && req.from.sessionId ? String(req.from.sessionId) : null;
+		const args = req.args || {};
+		if (req.op === 'list') {
+			const chats = await listed();
+			const live = liveSessionIds();
+			return {
+				sections: sectionStore.state.sections.map((s) => s.name),
+				chats: chats.map((x) => describeChat(x, live, fromSid)),
+			};
+		}
+		if (req.op === 'new') return newChatForAgent(args, fromSid, Number(req.at) || 0);
+		if (req.op === 'rename') {
+			const name = String(args.name || '').replace(/\s+/g, ' ').trim();
+			if (!name) throw new Error('rename needs a new name');
+			const x = await findChat(args.chat);
+			const from = labelText(x.label);
+			const row = x.row;
+			applyRename({
+				key: x.key,
+				remote: row.kind === 'remote' ? row.data : null,
+				data: row.kind === 'claude' || row.kind === 'claude-closed' ? row.data : null,
+			}, name);
+			provider.refresh();
+			return { from, name };
+		}
+		if (req.op === 'move') {
+			const x = await findChat(args.chat);
+			const sectionId = args.section === null ? null : sectionFor(String(args.section || ''), fromSid);
+			sectionStore.assign(x.key, sectionId);
+			provider.refresh();
+			return { name: labelText(x.label), section: sectionName(sectionId) };
+		}
+		throw new Error(`unknown request "${req.op}"`);
+	};
+	const requests = new agentRequests.AgentRequests({
+		dir: agentRequests.requestsDirIn(claudeConfigDir()),
+		holds: (sid) => [...lastTabOwners.values()].includes(sid) || claudeState.sidePanelSession === sid,
+		// The tabs above answer only after a render, and a hidden view does not
+		// render: the process check answers either way.
+		isOwn: async (req) => (await claudeProcessOwner(String(req.from.sessionId))).owner === 'own',
+		workspacePaths: () => (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath),
+		handle: handleAgentRequest,
+		log,
+	});
+	// A session name nobody starts a chat under comes out of the setting: at
+	// start, whenever the setting changes, and once a minute (a window that
+	// ended mid-start changes nothing in the others).
+	let healing = false;
+	const heal = (why) => {
+		if (healing || !hasSessionNameEnv()) return;
+		healing = true;
+		healSessionNameEnv(launchLock)
+			.then((healed) => { if (healed) log(`agent chat: removed a session name left in claudeCode.environmentVariables (${why})`); })
+			.catch((err) => log(`agent chat: could not clear a leftover session name: ${err.message}`))
+			.finally(() => { healing = false; });
+	};
+	// Off only for tests that read the real Claude folder.
+	const answerAgents = process.env.AGENT_VIEW_AGENT_REQUESTS !== 'off';
+	let healTimer = null;
+	if (answerAgents) {
+		heal('start');
+		healTimer = setInterval(() => heal('check'), 60000);
+		if (healTimer.unref) healTimer.unref();
+		if (typeof vscode.workspace.onDidChangeConfiguration === 'function') {
+			context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
+				if (e.affectsConfiguration('claudeCode.environmentVariables')) setTimeout(() => heal('setting changed'), 1500);
+			}));
+		}
+		if (!agentRequests.installTool(path.join(__dirname, 'tools', 'chats.mjs'), claudeConfigDir())) log('agent chat: could not install the chats tool');
+		requests.start();
+	}
+
 	context.subscriptions.push(
+		{ dispose: () => { requests.dispose(); if (healTimer) clearInterval(healTimer); } },
 		output,
 		watchCredentials(onCredentials),
 		{ dispose: () => credentialsDebounce && clearTimeout(credentialsDebounce) },
@@ -5473,7 +5949,7 @@ function register(context) {
 						else { const other = all.findIndex((g, i) => i !== before.groupIndex); if (other !== -1) await focusGroup(other); }
 						before = activeClaudeTab();
 					}
-					await vscode.commands.executeCommand('claude-vscode.editor.open', sid);
+					await openClaudeChatByHand(sid);
 					const after = activeClaudeTab();
 					// Only a tab the open focused, carrying the chat's title. When
 					// Claude Code revealed its own side panel instead, the active
@@ -5540,36 +6016,11 @@ function register(context) {
 			const key = item && item.rowKey;
 			if (!key) return;
 			const remote = item.remoteRow;
-			const data = item.chatData;
 			const current = (remote ? remoteNames.get(remote.host, remote.sessionId) : chatNames.get(key))
 				|| (item.label && String(item.label)) || '';
 			const name = await vscode.window.showInputBox({ prompt: 'Name for this chat', value: current });
 			if (name === undefined) return;
-			const trimmed = name.trim();
-			if (remote) {
-				remoteNames.set(remote.host, remote.sessionId, trimmed || null);
-				if (trimmed && remote.rel && provider.remote) {
-					provider.remote.run(remote.host, renameCommand(remote.rel, trimmed, remote.sessionId))
-						.then((out) => { if (out === null) log(`remote ${remote.host}: could not save the new name there`); })
-						.catch(() => {});
-				}
-			} else {
-				chatNames.set(key, trimmed || null);
-				// A local Claude chat is renamed where Claude Code keeps the
-				// name: one custom-title record in its transcript, the same
-				// record its own rename writes.
-				if (trimmed && data && data.file) {
-					try {
-						fs.appendFileSync(data.file, `${JSON.stringify({ type: 'custom-title', customTitle: trimmed, sessionId: data.sessionId })}
-`);
-					} catch (_) { /* read-only transcript: the row name still holds */ }
-				}
-				// An Antigravity chat is also renamed through the live hub so
-				// Antigravity's own sidebar updates too.
-				if (trimmed && key.startsWith('antigravity:')) {
-					provider.antigravity.renameConversation(key.slice('antigravity:'.length), trimmed).catch(() => {});
-				}
-			}
+			applyRename({ key, remote, data: item.chatData }, name.trim());
 			provider.refresh();
 		}),
 
@@ -5712,7 +6163,7 @@ function register(context) {
 			const column = claudeColumn();
 			if (column !== null) await focusGroup(column);
 			try {
-				await vscode.commands.executeCommand('claude-vscode.editor.open');
+				await openClaudeChatByHand();
 			} catch (err) {
 				vscode.window.showErrorMessage(`Could not open a new Claude chat — ${err.message}`);
 			}
@@ -5781,7 +6232,7 @@ function register(context) {
 		}),
 		vscode.commands.registerCommand('openEditorsTools.reopenClaudeSession', async (sessionId) => {
 			try {
-				await vscode.commands.executeCommand('claude-vscode.editor.open', sessionId);
+				await openClaudeChatByHand(sessionId);
 			} catch (err) {
 				vscode.window.showErrorMessage(`Could not reopen session ${sessionId} — ${err.message}`);
 				return;
@@ -5965,6 +6416,7 @@ module.exports = {
 		stateOf, withBackground, userRecordEffect, DECORATION, PARSE_STATE_VERSION, liveSessionIds, CodexIndex, codexConversationId,
 		liveSessionRecord, endClaudeProcess, claudeProcessOwner, processTools, sideColumnSessions, sideColumnIndex, claudeColumn, loadSideColumn, codexViewColumn, newCodexInTab, claudeState, ClaudeCodeState, titleMatches,
 		chatRowKey, placementTarget, sectionStore, pendingSections, PendingSectionQueue, SECTIONS_KEY, remoteNames, chatNames, archivedChats, RemoteChats, shellQuote, renameCommand,
+		boundTabs, sessionRecords, waitForNewSession, withSessionNameEnv, dropSessionNameEnv, healSessionNameEnv, hasSessionNameEnv, ownClaudeProcess, openClaudeChatByHand, SESSION_NAME_ENV,
 		serializeState, hydrateState, freshParseState,
 		backgroundLaunch, finishedTaskIds, liveBackgroundTasks, formatSpan, BG_TASK_MAX_AGE_MS,
 		shellTaskRunning, shellTaskEnded, taskOutputFile, taskDirsFor, taskDirs, processList, hasLiveDescendants,

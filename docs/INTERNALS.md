@@ -414,6 +414,87 @@ the list jumped back to that chat at once, even with its section closed.
 - **Trade-off.** When the open chat's row gains or loses child rows, VS Code builds it anew and its
   selection mark is gone until the next tab switch. Marking it again would scroll the list.
 
+### Chats an agent opens (0.16.15)
+
+Complaint from 2026-12-10: the PLANVEC MASTER chat opened chats that looked different (a black page
+and another header), carried names the master could not match to Tom's, and landed outside the
+section Tom worked in.
+- **Why they looked different.** The master opened chats with the link
+  `vscode://anthropic.claude-code/open?prompt=…`. Claude Code's link handler creates its panel with
+  the full-editor flag, which is the black view with the other header, and only prefills the prompt.
+  `claude-vscode.editor.open` without arguments opens the normal tab that **New Claude Chat** opens.
+- **Why the names differed.** Chats reach each other (ListAgents, SendMessage) through the name in
+  the peer registry, `~/.claude/sessions/<pid>.json`. A chat started without a name gets a derived
+  one such as `coding-2d`. Agent View's names live in its own `chatNames` store and never reach the
+  registry. Claude Code renames through the SDK's `rename_session` request, which another extension
+  cannot send.
+- **Name at start.** The CLI takes `CLAUDE_CODE_SESSION_NAME` from its environment as the registry
+  name (source `user`). The extension builds each new process's environment from
+  `claudeCode.environmentVariables` at launch (`resolveBinaryFor` reads the setting on every call).
+  `withSessionNameEnv()` adds the entry to the global value, opens the tab, waits for the new
+  registry record and removes the entry in `finally`, with retries when settings.json cannot be
+  written at that moment.
+- **One start at a time, across windows.** The setting is shared by every window, so a start holds
+  `~/.claude/agent-view/launch.lock` from before the entry goes in until after it comes out. The
+  lock is created exclusively and holds the owner's pid and time; a lock whose owner is dead, or
+  that is older than 60 s, is moved aside and removed. Every chat Agent View starts by hand (the
+  section **+** button, **New Claude Chat**, a closed chat opened again, the side panel) goes through
+  `openClaudeChatByHand()`: it waits while another window holds the lock, because a chat started
+  then would take the name, and then holds the lock itself until its own process is up (at most
+  6 s), so no window puts a name into the setting while it starts.
+- **A name left behind.** A window that ended mid-start, or a settings write from the model router
+  built from an older read, can leave the entry in the setting; every later chat in every window
+  would then start under that name. `healSessionNameEnv()` removes it at activation, a moment after
+  each change of the setting and once a minute, but never while any window holds the lock.
+- **Title before the first message.** A new chat has no transcript until its first message.
+  `writeTitleBeforeFirstMessage()` appends a `custom-title` line to the transcript path the session
+  will use. The CLI adopts it when it first writes the transcript, sends `session_title_changed`
+  (the tab label follows) and skips its own generated title.
+- **Finding the new process.** `waitForNewSession()` takes a new `claude-vscode` registry record
+  only when its session has no transcript yet (a chat opened again has one), and its process is
+  `claude`, a direct child of this extension host and created after the open (`ownClaudeProcess()`;
+  on 2026-12-10 every running chat on Tom's machine had the extension host as its parent). A chat
+  another window starts during the wait is never taken, whatever its name. The record is accepted
+  after it has stood alone for 0.8 s. When a second new chat shows up in this window meanwhile (a
+  second record, or a second new Claude tab beside the one the open produced), the request fails
+  and nothing is written: Claude Code gives the plain name to whichever chat registers first, so
+  the name cannot tell the two apart. When no process registers within 20 s, the tab the open
+  produced is closed while it still has the default label, so a late process cannot keep the name.
+- **Tab binding.** The rows match tabs to sessions by title, and a new tab is titled "Claude Code"
+  until its first message. `boundTabs` ties the tab opened here to its session until its label
+  changes to something else, so the row shows the chat's name once and the tab counts as open.
+- **Request inbox.** `tools/chats.mjs` is copied to `~/.claude/agent-view/chats.mjs` when its text
+  changes. It writes `<id>.json` into `~/.claude/agent-view/requests/` with the requester's session
+  id, cwd and pid, then polls for `<id>.result.json`. Every window watches the folder
+  (`agentRequests.js`). A window claims a request at once when its tabs hold the requesting chat or
+  its Claude Code runs that chat's process (a process check, so a hidden view does not matter); a
+  window open on the requester's folder after 5 s, one open on a folder above it half a second
+  later per level, so the closest window wins; any window after 9 s. The delays leave room for a
+  process check that starts PowerShell cold.
+- **Claiming.** A claim is `<id>.claim`, created exclusively. A rename does not work here: on
+  Windows two processes that opened a file before either renamed it both succeed, and a test with
+  two processes saw one request carried out twice. The window touches the claim file every 2 s while
+  it works, and the tool keeps waiting while the file is fresh (up to 5 minutes). A request no window
+  took within 20 s is given up: the tool creates the claim file itself, so no window opens the chat
+  after the tool reported a failure. A window whose claim succeeds but finds the request file
+  already gone (another window finished it and removed its claim) skips it. A `new` request older
+  than 4 minutes when its turn comes is refused. Requests, answers and stray files older than
+  10 minutes are removed.
+- **Answers from the live list.** `list`, `rename` and `move` build the list afresh
+  (`provider.currentListing()`), because a hidden Chats view does not render. `--chat` matches an id
+  or an id start of at least 8 characters, then a shown name (a tab label Claude Code shortened
+  matches the full title), then an address. A string that is one chat's name and another chat's
+  address is refused.
+- **Section.** Without `--section` the new chat goes to the requester's section; a name is matched
+  without regard to case; a missing section is refused with the list of sections.
+- **Limits.** A rename of a running chat changes Agent View's name and the transcript title, but not
+  the registry name, so the chat keeps its old address until it is reopened; `list` prints both. A
+  chat started with Claude Code's own buttons in another window during the second or two of a start
+  takes the name, and the chat Agent View opened gets an address with a suffix; the answer names
+  that address.
+- **Tests.** Tests that read the real Claude folder set `AGENT_VIEW_AGENT_REQUESTS=off`, so they
+  neither install the tool there nor answer a real master chat's requests.
+
 ## Most-recent-first ordering
 
 `openEditorsTools.recentFirst` (default `false`) slides the editor you just activated to

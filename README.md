@@ -60,6 +60,36 @@ stops loading its child rows, or when it cannot select the open chat, and
 rebuilds the tree. Running chats keep running, and no window reload is needed.
 **Rebuild Chats View** in the view's `...` menu does the same by hand.
 
+## Chats an agent opens
+
+A Claude chat that steers other chats (a master chat) can open, name and file
+chats the same way you do. Agent View installs a small tool for it at
+`~/.claude/agent-view/chats.mjs`:
+
+```
+node ~/.claude/agent-view/chats.mjs list
+node ~/.claude/agent-view/chats.mjs new --name "REVIEW STUDIO" [--section "CAD ENGINE" | --no-section]
+node ~/.claude/agent-view/chats.mjs rename --chat "<name or session id>" --name "<new name>"
+node ~/.claude/agent-view/chats.mjs move --chat "<name or session id>" (--section "<section>" | --no-section)
+```
+
+- **new** opens a normal Claude tab, the same one **New Claude Chat** opens,
+  under the given name. The chat lands in the master chat's own section unless
+  `--section` names another one or `--no-section` puts it in the history. The
+  tab you were on stays in front. The new chat waits for its first message; the
+  answer names the address the master sends it to with SendMessage.
+- **list** shows the chats by section with the names you see, and next to each
+  the address other chats reach it under.
+- **rename** and **move** do what **Rename Chat…** and **Move to Section…** do.
+
+The tool talks to the Agent View of an open VS Code window, so it answers only
+while one runs. A chat opened by a `vscode://anthropic.claude-code/open` link
+still opens in Claude Code's full-editor view, with the black page and the
+other header; the tool exists to replace that link.
+
+A chat renamed while it runs keeps its old address until it is opened again;
+**list** shows both.
+
 ## Chats on another machine
 
 Long jobs belong on a server. With `openEditorsTools.remoteHosts` set to ssh
