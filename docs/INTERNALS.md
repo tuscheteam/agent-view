@@ -547,7 +547,14 @@ because each archived chat costs one Claude run.
 - **List.** `open-items.json` holds every item with its chat, section, workspace and state. An item
   belongs to the workspace it was archived in, because section ids do. An item with scope `*` shows in
   every workspace: `tools/project-docs-tidy/tidy.mjs` files its weekly pull request that way, with a
-  note under `notes/` as the file a click opens. A second run for the same
+  note under `notes/` as the file a click opens. Such an item also comes once as a notification
+  (0.16.19): `notifyToolItems` runs at start, after each change of the list and when a window comes
+  to the front. Only the window in front claims an item, by creating `notes/<id>.notified` with `wx`,
+  so of several open windows only one shows it. Its button opens the item's `context` when that is an
+  https link, else the note. Once the item is closed or gone the mark is deleted (after 10 seconds, and
+  never while the list does not parse), so an item that opens again comes again. Tests that read the
+  real transcripts set `AGENT_VIEW_ARCHIVE_DIR` to a temporary folder, so they write no mark into the
+  real list. A second run for the same
   chat replaces what was open and leaves closed items closed. `log.jsonl` has one line per chat:
   what was found, where the digest is, what the run cost.
 - **Tree.** A section's first child is "N open items", closed until opened, with one row per item.

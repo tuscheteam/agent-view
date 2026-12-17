@@ -63,7 +63,9 @@ const CLOSED_KEEP_MS = 180 * 24 * 3600 * 1000;
 const LOG_KEEP_LINES = 20000;
 
 function pathsIn(claudeDir) {
-	const root = path.join(claudeDir, 'agent-view', 'archive');
+	// Tests that read the real transcripts point this at a temporary folder,
+	// so they never write into the real list or start the real worker.
+	const root = process.env.AGENT_VIEW_ARCHIVE_DIR || path.join(claudeDir, 'agent-view', 'archive');
 	return {
 		root,
 		queue: path.join(root, 'queue'),

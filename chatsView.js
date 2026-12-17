@@ -3494,6 +3494,50 @@ function openItemText(it) {
 	].filter(Boolean).join('\n');
 }
 
+// An item a tool filed for every workspace (scope "*": the weekly tidy's pull
+// request, or its failure) also comes as a notification, once. The first window
+// that sees it creates notes/<id>.notified exclusively, so every other window
+// stays quiet. The mark goes when the item is no longer open, so an item that
+// opens again (a pull request left open for two weeks) comes again.
+function notifyToolItems() {
+	const p = archiveItems.pathsIn(claudeConfigDir());
+	// The list is read here, not through openItems: a list that is there but
+	// unreadable reads as empty there, and that must not wipe every mark (each
+	// open item would then come a second time).
+	let items = [];
+	try { items = JSON.parse(fs.readFileSync(p.items, 'utf8')).items; } catch (err) { if (!err || err.code !== 'ENOENT') return; }
+	if (!Array.isArray(items)) return;
+	// Only the window in front claims an item, so the message lands where the
+	// user looks. A window that comes to the front later takes what is left.
+	const focused = !!(vscode.window.state && vscode.window.state.focused);
+	const open = new Set();
+	for (const it of items) {
+		if (!it || !it.id || !it.text || it.status !== 'open' || it.scope !== '*') continue;
+		open.add(`${archiveItems.fileNameOf(it.id)}.notified`);
+		if (!focused) continue;
+		const mark = path.join(p.notes, `${archiveItems.fileNameOf(it.id)}.notified`);
+		try {
+			fs.mkdirSync(p.notes, { recursive: true });
+			fs.writeFileSync(mark, String(Date.now()), { flag: 'wx' });
+		} catch (_) { continue; }
+		const url = /^https:\/\/\S+$/.test(String(it.context || '')) ? it.context : null;
+		const action = url ? (/\/pull\/\d+/.test(url) ? 'Open Pull Request' : 'Open Link') : 'Show Details';
+		Promise.resolve(vscode.window.showInformationMessage(it.text, action)).then((pick) => {
+			if (pick !== action) return;
+			if (url) return vscode.env.openExternal(vscode.Uri.parse(url));
+			if (it.digest && fs.existsSync(it.digest)) return vscode.window.showTextDocument(vscode.Uri.file(it.digest), { preview: true });
+		}).catch(() => {});
+	}
+	let names = [];
+	try { names = fs.readdirSync(p.notes); } catch (_) { return; }
+	for (const name of names) {
+		if (!name.endsWith('.notified') || open.has(name)) continue;
+		const mark = path.join(p.notes, name);
+		// A fresh mark may come from a window that read a newer list than this one.
+		try { if (Date.now() - fs.statSync(mark).mtimeMs > 10000) fs.unlinkSync(mark); } catch (_) { /* gone */ }
+	}
+}
+
 // The key a chat keeps across renders and restarts. A session id is stable;
 // a tab's position is not, so the key never comes from the tab.
 function chatRowKey(row) {
@@ -5707,7 +5751,11 @@ function register(context) {
 			openItemsWatcher = fs.watch(root, (_ev, name) => {
 				if (!name || !String(name).startsWith('open-items.json')) return;
 				if (openItemsTimer) clearTimeout(openItemsTimer);
-				openItemsTimer = setTimeout(() => { openItemsTimer = null; provider.refresh(); }, 500);
+				openItemsTimer = setTimeout(() => {
+					openItemsTimer = null;
+					provider.refresh();
+					try { notifyToolItems(); } catch (err) { log(`archive: notification failed: ${err && err.message ? err.message : err}`); }
+				}, 500);
 			});
 			if (openItemsWatcher && typeof openItemsWatcher.on === 'function') openItemsWatcher.on('error', () => { /* the next render still reads the list */ });
 			watchers.push(openItemsWatcher);
@@ -5737,11 +5785,22 @@ function register(context) {
 	};
 	// A list from an earlier session shows at once; a queue left by a window
 	// that closed is picked up, and so is a chat that waits for a second try.
-	if (collectOpenItemsOn() || fs.existsSync(archiveItems.pathsIn(claudeConfigDir()).items)) watchOpenItems();
+	if (collectOpenItemsOn() || fs.existsSync(archiveItems.pathsIn(claudeConfigDir()).items)) {
+		watchOpenItems();
+		// What a tool filed while no window was open comes now.
+		try { notifyToolItems(); } catch (err) { log(`archive: notification failed: ${err && err.message ? err.message : err}`); }
+	}
 	// Whatever the setting says now: a chat in the queue was put there by the
 	// user (startWorker does nothing while the queue is empty).
 	startArchiveWorker();
-	const archiveTick = setInterval(startArchiveWorker, 5 * 60000);
+	const archiveTick = setInterval(() => {
+		startArchiveWorker();
+		// A list that a tool created after this window started gets watched now.
+		if (!openItemsWatcher && fs.existsSync(archiveItems.pathsIn(claudeConfigDir()).items)) {
+			watchOpenItems();
+			try { notifyToolItems(); } catch (err) { log(`archive: notification failed: ${err && err.message ? err.message : err}`); }
+		}
+	}, 5 * 60000);
 	const kindOf = (row) => (row.kind.startsWith('claude') ? 'claude' : row.kind.startsWith('codex') ? 'codex' : row.kind);
 	const describeChat = (x, live, fromSid) => {
 		const row = x.row;
@@ -6667,6 +6726,11 @@ function register(context) {
 		// instant — the 1.5s transcript debounce is for file writes, not clicks.
 		vscode.window.tabGroups.onDidChangeTabs(() => provider.refresh()),
 		vscode.window.onDidChangeWindowState(() => provider.refresh()),
+		// A tool's item that came while this window was in the back comes now.
+		vscode.window.onDidChangeWindowState((e) => {
+			if (!e || !e.focused || !openItemsWatcher) return;
+			try { notifyToolItems(); } catch (err) { log(`archive: notification failed: ${err && err.message ? err.message : err}`); }
+		}),
 		{ dispose: () => { pendingSections.clear(); if (pending) clearTimeout(pending); clearInterval(sweep); clearInterval(agySweep); clearInterval(usageTick); clearInterval(renderLog); clearInterval(archiveTick); if (openItemsTimer) clearTimeout(openItemsTimer); if (provider._parkTimer) clearTimeout(provider._parkTimer); leaderboard.dispose(); provider.stopSpinner(); watchers.forEach((w) => w.close()); accountWatchers.forEach((w) => w.close()); if (accountsDebounce) clearTimeout(accountsDebounce); } }
 	);
 	return { log };
@@ -6680,7 +6744,7 @@ module.exports = {
 		readTranscript, currentModelOf, claudeDefaultModel, pickerModelIds, codexInWindow, projectDirFor, ratesFor, usageContribution, isRoutedModel, formatAge, formatTokens, formatCost,
 		stateOf, withBackground, userRecordEffect, DECORATION, PARSE_STATE_VERSION, liveSessionIds, CodexIndex, codexConversationId,
 		liveSessionRecord, endClaudeProcess, claudeProcessOwner, processTools, sideColumnSessions, sideColumnIndex, claudeColumn, loadSideColumn, codexViewColumn, newCodexInTab, claudeState, ClaudeCodeState, titleMatches,
-		chatRowKey, placementTarget, sectionStore, pendingSections, PendingSectionQueue, SECTIONS_KEY, remoteNames, chatNames, archivedChats, openItems, archiveScope, openItemText, RemoteChats, shellQuote, renameCommand,
+		chatRowKey, placementTarget, sectionStore, pendingSections, PendingSectionQueue, SECTIONS_KEY, remoteNames, chatNames, archivedChats, openItems, archiveScope, openItemText, notifyToolItems, RemoteChats, shellQuote, renameCommand,
 		boundTabs, sessionRecords, waitForNewSession, withSessionNameEnv, dropSessionNameEnv, healSessionNameEnv, hasSessionNameEnv, ownClaudeProcess, openClaudeChatByHand, SESSION_NAME_ENV,
 		serializeState, hydrateState, freshParseState,
 		backgroundLaunch, finishedTaskIds, liveBackgroundTasks, formatSpan, BG_TASK_MAX_AGE_MS,

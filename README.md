@@ -63,7 +63,9 @@ its chat has an open item. The run uses your Claude account, has read-only tools
 only the workspace folders and the project's notes, and writes nothing into
 your project. A chat you take back out of the archive takes its items with
 it. **Collect Open Items from Archived Chats…** in the command palette does
-the same for chats you archived earlier.
+the same for chats you archived earlier. An item that a tool files for every
+workspace, such as the weekly tidy of the project files, also comes once as a
+VS Code notification; when it carries a pull request link, its button opens it.
 
 **New Section** in the view's title bar creates one. Right-click a section to
 rename or delete it; deleting a section puts its chats back in the history and
