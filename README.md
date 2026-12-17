@@ -47,7 +47,23 @@ stays where it was, so a list without sections looks exactly as before.
 Chat** to keep it. An archived chat also comes back by itself when you type a
 message in it (a Codex thread: when it is used again), or when you open it
 from **Open Claude Session** or the Codex thread picker. Task notifications and
-compaction summaries do not count as a message.
+compaction summaries do not count as a message. **Archive All Chats in
+Section** (right-click a section) archives every chat there that is not still
+working, after one question.
+
+**Open items (optional, off by default).** Claude Code deletes a transcript
+after 30 days, archived or not, so a question the agent asked and nobody
+answered goes with it. With `openEditorsTools.archive.collectOpenItems` on,
+each chat you archive is read once in the background. Agent View keeps a
+digest of it (your messages in full, the agent's shortened, tool calls as one
+line) and asks Claude which questions and follow-ups are still open. They
+appear as an "N open items" row at the top of the chat's section. Click an
+item to read the digest of its chat; tick it off, dismiss it, or copy it into
+a new chat. The run uses your Claude account, has read-only tools that reach
+only the workspace folders and the project's notes, and writes nothing into
+your project. A chat you take back out of the archive takes its items with
+it. **Collect Open Items from Archived Chats…** in the command palette does
+the same for chats you archived earlier.
 
 **New Section** in the view's title bar creates one. Right-click a section to
 rename or delete it; deleting a section puts its chats back in the history and
@@ -524,6 +540,8 @@ running there.
 | --- | --- | --- |
 | `openEditorsTools.codexClosedDays` | `30` | Codex chats quiet for this many days collapse into one "older Codex chats hidden" row (click it to show all). `0` lists every Codex chat |
 | `openEditorsTools.remoteHosts` | `[]` | ssh hosts whose Claude Code chats join this list. Read once a minute in the background; a click opens `claude --resume` there |
+| `openEditorsTools.archive.collectOpenItems` | `false` | Read each archived chat once in the background, keep a digest of it and list its unanswered questions and follow-ups under its section. One headless Claude run per archived chat |
+| `openEditorsTools.archive.openItemsModel` | `opus` | Model for that run, as `claude --model` takes it |
 | `openEditorsTools.closedChatHours` | `720` | How long closed Claude chats stay listed. 720 hours (30 days) matches how long Claude Code keeps a transcript. `0` hides them |
 | `openEditorsTools.recentFirst` | `false` | Move the editor you just activated to the top of its group |
 | `openEditorsTools.codexOpenTarget` | `auto` | Where a Codex row opens: `sidebar` panel, `editor` tab, or `auto` |
@@ -542,6 +560,12 @@ running there.
 | `openEditorsTools.modelRouter.forceSubagentModel` | `false` | Force every subagent onto that model, ignoring a named model |
 | `openEditorsTools.modelRouter.port` | `47861` | Local router port |
 | `openEditorsTools.modelRouter.serverToolModel` | `claude-sonnet-5` | Claude model that runs web search for OpenRouter chats |
+| `openEditorsTools.externalFiles.enabled` | `false` | Close local file tabs as soon as they open (e.g. from chat links) and hand them to their external OS app. Chat tabs, terminals, diffs, VS Code settings and Remote-SSH files stay in VS Code |
+| `openEditorsTools.externalFiles.copyPath` | `true` | Copy the local file path to the clipboard whenever a file is redirected externally |
+| `openEditorsTools.externalFiles.codeAction` | `editor` | How to handle code, config and script files (`.py`, `.js`, `.ts`, `.json`, `.ps1`, `.sh`, etc.): `editor` (Notepad / TextEdit so scripts are never executed), `reveal` (file manager), or `stay` (keep in VS Code) |
+| `openEditorsTools.externalFiles.codeEditor` | `""` | Custom executable (or macOS app name) for `codeAction: "editor"` |
+| `openEditorsTools.externalFiles.apps` | `{}` | Per-extension overrides (executable path, or `default`, `editor`, `reveal`, `vscode`) |
+| `openEditorsTools.externalFiles.excludeFiles` | VS Code user settings & `*.code-workspace` | Basenames or globs that always stay inside VS Code |
 
 ## Privacy
 
@@ -573,6 +597,10 @@ Everything runs locally. Concretely, the extension:
   `https://api.anthropic.com/api/oauth/profile` and `/api/oauth/usage` for its name and usage.
   The model router stores the rate-limit figures of replies per token fingerprint (never the
   token) in `~/.agent-view/account-usage.json`;
+- with open items on: writes a digest of each archived chat to `~/.claude/agent-view/archive/digests`
+  and sends that digest to Claude in one headless `claude -p` run on your own account. A chat on a
+  remote host is read over your ssh login first. The list of open items and a log line per chat stay
+  in the same folder;
 - sends nothing anywhere else.
 
 ## Trademarks

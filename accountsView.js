@@ -830,4 +830,4 @@ function claudeExecutable() {
 	return 'claude';
 }
 
-module.exports = { AccountsViewProvider, AccountStore, setupTokenCommand, pickToken, maskName, NAMES_HIDDEN_CONTEXT };
+module.exports = { AccountsViewProvider, AccountStore, setupTokenCommand, pickToken, maskName, NAMES_HIDDEN_CONTEXT, claudeExecutable };

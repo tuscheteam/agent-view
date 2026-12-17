@@ -2,6 +2,7 @@ const vscode = require('vscode');
 const chatsView = require('./chatsView');
 const modelRouter = require('./modelRouter');
 const claudePatch = require('./claudePatch');
+const externalFiles = require('./externalFiles');
 
 // Buttons live in the OPEN EDITORS pane header (MenuId.ViewTitle, scoped by the
 // `view` context key each ViewPane sets to its own id). The per-row right-click
@@ -35,6 +36,17 @@ function activate(context) {
 		vscode.commands.registerCommand('openEditorsTools.unpin', forward('workbench.action.unpinEditor'))
 	);
 
+	let log = (line) => console.log(`[agent-view] ${line}`);
+	const logLine = (line) => log(line);
+
+	// Optional redirect of local file tabs to external OS apps (opt-in).
+	// Registered before bumpActiveEditorToTop so tabs we are closing right away
+	// are never reordered first.
+	let externalFilesHandle = null;
+	try { externalFilesHandle = externalFiles.register(context, logLine); } catch (err) {
+		console.error('[agent-view] externalFiles failed to start', err);
+	}
+
 	// Most-recently-used ordering. VS Code has none: explorer.openEditors.sortOrder
 	// only offers editorOrder / alphabetical / fullPath, and unpinning changes
 	// nothing here — pinned editors are merely forced to the front of the group.
@@ -48,6 +60,7 @@ function activate(context) {
 		const tab = group && group.activeTab;
 		// Pinned tabs keep their own hand-sorted block at the top — leave them be.
 		if (!tab || tab.isPinned) return;
+		if (externalFilesHandle && externalFilesHandle.isClosing(tab)) return;
 
 		const index = group.tabs.indexOf(tab);
 		if (index <= 0) return;
@@ -74,7 +87,6 @@ function activate(context) {
 
 	// The CHATS tree — per-chat last activity, context size and API-equivalent
 	// cost, read out of Claude Code's own session transcripts.
-	let log = (line) => console.log(`[agent-view] ${line}`);
 	try { ({ log } = chatsView.register(context)); } catch (err) {
 		// Not rethrown: a failed activation gets no deactivate(), and the
 		// router below needs its shutdown to remove the environment entry.

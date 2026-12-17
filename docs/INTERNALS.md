@@ -495,6 +495,62 @@ section Tom worked in.
 - **Tests.** Tests that read the real Claude folder set `AGENT_VIEW_AGENT_REQUESTS=off`, so they
   neither install the tool there nor answer a real master chat's requests.
 
+### What archived chats leave open (0.16.17)
+
+Chats piled up in the sections because archiving one felt like losing its context. Five archived
+chats were measured against the repository and Claude's notes: nearly every decision and finding was
+recorded there already. What existed only in the chats were questions the agent had asked and nobody
+answered, and work set for later. Claude Code deletes a transcript after `cleanupPeriodDays` (30
+unless set) whether the chat is archived or not, so those items had a deadline nobody saw.
+
+`archiveItems.js` keeps them. It is off unless `openEditorsTools.archive.collectOpenItems` is on,
+because each archived chat costs one Claude run.
+
+- **Queue.** `Archive Chat` and `Archive All Chats in Section` write one job file per chat into
+  `~/.claude/agent-view/archive/queue`: the row key, the transcript (a local file, or host and path
+  for a remote chat), the section, and the workspace. Files, as with agent requests: every window
+  shares them, and a window that closes loses nothing.
+- **Worker.** One process drains the queue: the editor's own binary run as Node
+  (`ELECTRON_RUN_AS_NODE`), detached and hidden, so a long transcript never holds up the window.
+  `worker.lock` is created exclusively, holds the worker's process id and a random token, and is
+  touched every 20 s. A second worker that finds it exits. A lock nobody touched for three minutes
+  is taken over only when its process is gone as well, because a worker that parses a transcript of
+  several hundred megabytes, or a machine that slept, misses beats and still runs. After two hours
+  the process id is no longer believed. Before each chat the worker checks that the token in the
+  file is its own and stops when it is not; it deletes the lock only while it owns it. A window
+  starts the worker on archive, at startup and every five minutes while the queue holds a chat that
+  is due, whatever the setting says by then. One run reads no chat twice. A chat that leaves the
+  archive is taken off the queue and its open items leave the list.
+- **Digest.** The transcript is streamed and reduced to the user's messages in full, the agent's
+  text shortened and tool calls as one line. Tool output, subagent transcripts and what the harness
+  injects stay out. A question dialog keeps its question and the chosen answer, because an
+  unanswered one is exactly what the run looks for. Claude, Codex and Antigravity transcripts each
+  have a reader. The digest is written to `digests/` and stays after the transcript is gone.
+- **Extract.** One `claude -p` run with the digest on standard input: `--tools Read,Grep,Glob`,
+  `--setting-sources user` (the account in use, no project settings), `--settings` with
+  `disableAllHooks` (no hooks at all), `--strict-mcp-config`, `--no-session-persistence` and
+  `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`. It starts in an empty folder (`run/`) and may read the
+  workspace folders and the project's notes to drop what was settled since.
+  `--permission-mode manual` keeps the read tools inside those folders even when the user's own
+  default is auto mode: a headless run cannot ask, so a read anywhere else is refused (checked live:
+  a file in an added folder was read, one beside it was refused). It lists at most six items. A
+  failed run leaves the chat queued, waits 30 minutes and gives up after three tries. A usage limit
+  stops the whole run instead: every queued chat waits an hour and none loses a try. A remote
+  transcript comes over ssh with compression and a 15 minute limit.
+- **Shown as text.** Item texts come out of a transcript, so the tooltip adds them with
+  `appendText`: a link or a command in them stays letters. The click passes the item alone, since a
+  row that points back at its group cannot be compared when the tree is patched.
+- **List.** `open-items.json` holds every item with its chat, section, workspace and state. An item
+  belongs to the workspace it was archived in, because section ids do. A second run for the same
+  chat replaces what was open and leaves closed items closed. `log.jsonl` has one line per chat:
+  what was found, where the digest is, what the run cost.
+- **Tree.** A section's first child is "N open items", closed until opened, with one row per item.
+  It is not a chat row: the spinner skips it, a drop on it does nothing, and it has no row key.
+- **Not done on purpose.** The run writes no file in the project and no memory note. A wrong fact
+  written automatically does more harm than a missing one, and the measurement showed the facts
+  were there already.
+- **Tests.** `tests/archiveitemstest.js`; Claude and ssh are stand-in processes.
+
 ## Most-recent-first ordering
 
 `openEditorsTools.recentFirst` (default `false`) slides the editor you just activated to

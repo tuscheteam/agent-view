@@ -12,12 +12,13 @@ const { writePins, fingerprintOfText } = require('./modelPins');
 const restyle = require('./restyle');
 const claudeFix = require('./claudeFix');
 const { UsageViewProvider } = require('./usageView');
-const { AccountsViewProvider, NAMES_HIDDEN_CONTEXT } = require('./accountsView');
+const { AccountsViewProvider, NAMES_HIDDEN_CONTEXT, claudeExecutable } = require('./accountsView');
 const accountsCore = require('./accounts');
 const { LeaderboardCache, DEFAULT_SUBAGENT_EXCLUDE, visibleRows } = require('./leaderboard');
 const { LeaderboardViewProvider, infoLines } = require('./leaderboardView');
 const { AntigravityIndex, AntigravityWorkspaceState, antigravityStateOf, antigravityDir } = require('./antigravity');
 const agentRequests = require('./agentRequests');
+const archiveItems = require('./archiveItems');
 
 // A CHATS tree of our own, because the built-in OPEN EDITORS rows cannot carry
 // extra information: Claude chats are createWebviewPanel("claudeVSCodePanel")
@@ -2170,6 +2171,8 @@ class CodexIndex {
 					lastActivity: Number(row.updated_at_ms) || 0,
 					archived: !!row.archived,
 					pinned: !!row.is_pinned,
+					// For the digest of an archived thread (archiveItems.js).
+					rolloutPath: row.rollout_path || null,
 				};
 				// updated_at_ms stalls the moment work goes to the cloud; the
 				// rollout file keeps moving for local work. Take the newest of
@@ -3423,6 +3426,9 @@ const archivedChats = {
 		delete this.at[key];
 		this.legacy.delete(key);
 		this.save();
+		// Back in the list: the chat is not read for open items, and the ones
+		// it left are in the chat itself again.
+		try { if (archiveItems.forgetChat(claudeConfigDir(), key)) openItems.cache = { mtimeMs: -1, size: -1, items: [] }; } catch (_) { /* the list keeps them */ }
 		return true;
 	},
 	save() {
@@ -3432,6 +3438,59 @@ const archivedChats = {
 		Promise.resolve(store.update(ARCHIVED_AT_KEY, this.at)).catch(() => {});
 	},
 };
+
+// What archived chats left open (archiveItems.js): questions nobody answered
+// and work set for later. The worker writes the list, every window reads it,
+// and the tree shows the open ones under the section their chat was filed in.
+// A list belongs to a workspace, because section ids do: another workspace's
+// items never show here.
+const openItems = {
+	cache: { mtimeMs: -1, size: -1, items: [] },
+	file() { return archiveItems.pathsIn(claudeConfigDir()).items; },
+	all() {
+		let stat;
+		try { stat = fs.statSync(this.file()); } catch (_) { this.cache = { mtimeMs: -1, size: -1, items: [] }; return []; }
+		if (stat.mtimeMs !== this.cache.mtimeMs || stat.size !== this.cache.size) {
+			this.cache = { mtimeMs: stat.mtimeMs, size: stat.size, items: archiveItems.readItems(this.file()).items };
+		}
+		return this.cache.items;
+	},
+	// Section id -> open items, oldest first. null holds the items of chats
+	// that sat in no section, or whose section is gone.
+	bySection(scope, sectionExists) {
+		const out = new Map();
+		for (const it of this.all()) {
+			if (it.status !== 'open' || (it.scope || null) !== (scope || null)) continue;
+			const id = it.sectionId && sectionExists(it.sectionId) ? it.sectionId : null;
+			if (!out.has(id)) out.set(id, []);
+			out.get(id).push(it);
+		}
+		for (const list of out.values()) list.sort((a, b) => (a.addedAt || 0) - (b.addedAt || 0));
+		return out;
+	},
+	setStatus(id, status) {
+		const ok = archiveItems.setItemStatus(this.file(), id, status);
+		this.cache = { mtimeMs: -1, size: -1, items: [] };
+		return ok;
+	},
+};
+
+// The workspace an open item belongs to: the workspace file, or the folder.
+function archiveScope() {
+	const ws = vscode.workspace;
+	if (ws.workspaceFile) return String(ws.workspaceFile.toString ? ws.workspaceFile.toString() : ws.workspaceFile).toLowerCase();
+	const folder = ws.workspaceFolders && ws.workspaceFolders[0];
+	return folder && folder.uri && folder.uri.fsPath ? String(folder.uri.fsPath).toLowerCase() : null;
+}
+
+// One open item as text for the clipboard: enough for a new chat to pick it up.
+function openItemText(it) {
+	return [
+		`${it.kind === 'question' ? 'Open question' : 'Open task'} from the archived chat "${it.chat || it.key}"${it.date ? ` (${it.date})` : ''}: ${it.text}`,
+		it.context ? `Context: ${it.context}` : null,
+		it.digest ? `Digest of that chat: ${it.digest}` : null,
+	].filter(Boolean).join('\n');
+}
 
 // The key a chat keeps across renders and restarts. A session id is stable;
 // a tab's position is not, so the key never comes from the tab.
@@ -3600,6 +3659,8 @@ class ChatsProvider {
 		// Chat rows whose child list the user closed, by row key (see
 		// PARENT_ID_SUFFIX); register() keeps it from the tree's events.
 		this.collapsedRows = new Set();
+		// "N open items" rows the user opened, by row id; they start closed.
+		this.openGroupsExpanded = new Set();
 		// Counted for the 10-minute line in the Agent View log.
 		this.renderStats = { root: 0, inPlace: 0, repainted: 0 };
 		// Labels of tabs the scan could not classify, as last logged — the
@@ -3694,6 +3755,8 @@ class ChatsProvider {
 		const visit = (item) => {
 			// A section holds chat rows, not subagents: visit the rows inside it.
 			if (item.contextValue === 'chatSection') { for (const child of item.subagentItems || []) visit(child); return; }
+			// Open items are a list, not work in progress: nothing spins there.
+			if (item.contextValue === 'openItems') return;
 			for (const child of item.subagentItems || []) {
 				// A stalled task keeps its pause mark and does not spin.
 				if (child.stalled) continue;
@@ -3719,6 +3782,7 @@ class ChatsProvider {
 		const parents = [];
 		const visit = (item) => {
 			if (item.contextValue === 'chatSection') { for (const child of item.subagentItems || []) visit(child); return; }
+			if (item.contextValue === 'openItems') return;
 			if (item.subagentItems && item.subagentItems.length) parents.push(item);
 		};
 		for (const item of this.items) visit(item);
@@ -4256,23 +4320,30 @@ class ChatsProvider {
 		if (!archivedCount) archivedChats.shown = false;
 		const visible = archivedChats.shown ? keyed : keyed.filter((k) => !archivedChats.has(k.key));
 		const placed = new Set();
+		// What archived chats left open sits first in its section, so a section
+		// whose chats are all archived still shows what they left behind.
+		const openBySection = openItems.bySection(archiveScope(), (id) => !!sectionStore.byId(id));
 		const sectionItems = sections.sections.map((sec) => {
 			const children = visible.filter((k) => k.key && sections.assign[k.key] === sec.id).map((k) => { placed.add(k.key); return k.item; });
+			const group = this._openItemsGroup(openBySection.get(sec.id), sec.id);
+			const kids = group ? [group, ...children] : children;
 			const open = sectionStore.isCollapsed(sec.id) ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.Expanded;
-			const node = new vscode.TreeItem(sec.name, children.length ? open : vscode.TreeItemCollapsibleState.None);
+			const node = new vscode.TreeItem(sec.name, kids.length ? open : vscode.TreeItemCollapsibleState.None);
 			node.id = `section:${sec.id}`;
 			node.contextValue = 'chatSection';
 			node.iconPath = new vscode.ThemeIcon('folder');
-			node.description = children.length ? String(children.length) : 'empty';
-			node.tooltip = `${sec.name}: ${children.length} chat(s). Click + or right-click to start a new chat here, or drag a chat onto this section.`;
+			node.description = [children.length ? String(children.length) : 'empty', group ? `${group.openItems.length} open` : null].filter(Boolean).join(' · ');
+			node.tooltip = `${sec.name}: ${children.length} chat(s)${group ? `, ${group.openItems.length} open item(s) from archived chats` : ''}. Click + or right-click to start a new chat here, or drag a chat onto this section.`;
 			// reveal() walks upward from a chat, so a filed chat names its section.
-			for (const child of children) child.parentItem = node;
-			node.subagentItems = children;
-			node.expandable = children.length > 0;
+			for (const child of kids) child.parentItem = node;
+			node.subagentItems = kids;
+			node.expandable = kids.length > 0;
 			node.sectionId = sec.id;
 			return node;
 		});
 		const rootChats = visible.filter((k) => !(k.key && placed.has(k.key))).map((k) => k.item);
+		const looseOpen = this._openItemsGroup(openBySection.get(null), null);
+		if (looseOpen) rootChats.push(looseOpen);
 		if (archivedCount) rootChats.push(this._archivedFoldItem(archivedCount, archivedChats.shown));
 		// The row each tab points at; a later entry for the same tab wins.
 		const tabTargets = items.filter((x) => x.tab).map((x) => [x.tab, x.item]);
@@ -4556,6 +4627,43 @@ class ChatsProvider {
 		].filter(Boolean).join(' · ');
 		item.tooltip = `${data.title} — running in the Codex sidebar. Click to open it.`;
 		return item;
+	}
+
+	// "N open items" with one row per item below it. Closed until the user
+	// opens it: the chats of a section come first.
+	_openItemsGroup(list, sectionId) {
+		if (!list || !list.length) return null;
+		const n = list.length;
+		const id = `open-items:${sectionId || 'list'}`;
+		const group = new vscode.TreeItem(`${n} open item${n === 1 ? '' : 's'}`,
+			this.openGroupsExpanded.has(id) ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.Collapsed);
+		group.id = id;
+		group.iconPath = new vscode.ThemeIcon('checklist');
+		group.contextValue = 'openItems';
+		group.tooltip = 'Questions nobody answered and work left for later, collected from the chats archived here. Tick one off when it is settled.';
+		group.openItems = list;
+		group.subagentItems = list.map((it) => {
+			const row = new vscode.TreeItem(it.text, vscode.TreeItemCollapsibleState.None);
+			row.id = `open-item:${it.id}`;
+			row.iconPath = new vscode.ThemeIcon(it.kind === 'question' ? 'question' : 'circle-large-outline');
+			row.contextValue = 'openItem';
+			row.description = [it.chat, it.date].filter(Boolean).join(' · ');
+			const md = new vscode.MarkdownString();
+			// The texts come out of a transcript: as plain text, never as markdown,
+			// so a link or a command in them stays letters.
+			md.appendMarkdown(`**${it.kind === 'question' ? 'Open question' : 'Open task'}**\n\n`);
+			md.appendText(`${it.text}\n\n`);
+			if (it.context) md.appendText(`${it.context}\n\n`);
+			md.appendText(`From the archived chat "${it.chat || it.key}"${it.date ? `, ${it.date}` : ''}. Click to read the digest of that chat.`);
+			row.tooltip = md;
+			row.openItem = it;
+			row.parentItem = group;
+			// Not the row itself: it points back at its group, and a command
+			// argument is compared by its JSON when the tree is patched.
+			row.command = { command: 'openEditorsTools.openItemDigest', title: 'Open Chat Digest', arguments: [{ openItem: it }] };
+			return row;
+		});
+		return group;
 	}
 
 	// The way back to archived chats: the title-bar toggle alone was easy to
@@ -5163,6 +5271,7 @@ function register(context) {
 				view.onDidCollapseElement((e) => {
 					if (!e || !e.element) return;
 					if (e.element.id) collapsedIds.add(e.element.id);
+					if (e.element.contextValue === 'openItems') { provider.openGroupsExpanded.delete(e.element.id); return; }
 					// The open chat may sit in the section just closed: its row
 					// becomes the target while it is still on screen, so marking
 					// it scrolls nothing.
@@ -5172,6 +5281,7 @@ function register(context) {
 				view.onDidExpandElement((e) => {
 					if (!e || !e.element) return;
 					if (e.element.id) collapsedIds.delete(e.element.id);
+					if (e.element.contextValue === 'openItems') { provider.openGroupsExpanded.add(e.element.id); return; }
 					if (!e.element.sectionId) provider.collapsedRows.delete(e.element.rowKey || e.element.id);
 					// The open chat may sit in the section just opened: mark it.
 					if (e.element.sectionId && sectionStore.setCollapsed(e.element.sectionId, false)) setTimeout(() => syncSelection(), 0);
@@ -5547,6 +5657,89 @@ function register(context) {
 	// Built afresh for each request: a hidden Chats view renders nothing, so
 	// the list it showed last can be old.
 	const listed = async () => (await provider.currentListing()).filter((x) => x.key && x.row && LISTED_KINDS.has(x.row.kind));
+
+	// ── What archived chats left open (archiveItems.js) ─────────────────────
+	// Off unless the user turns it on: each archived chat costs one headless
+	// Claude run.
+	const collectOpenItemsOn = () => vscode.workspace.getConfiguration('openEditorsTools').get('archive.collectOpenItems', false) === true;
+	// What the worker needs to read one chat: where its transcript is, and the
+	// folders Claude may look into to see what was settled since.
+	const archiveJobOf = (x) => {
+		const row = x && x.row;
+		if (!row || !x.key) return null;
+		const sectionId = sectionStore.sectionOf(x.key) || null;
+		const folders = (vscode.workspace.workspaceFolders || []).map((f) => f && f.uri && f.uri.fsPath).filter(Boolean).slice(0, 3);
+		const at = archivedChats.archivedAt(x.key);
+		const job = {
+			key: x.key, name: labelText(x.label), sectionId, section: sectionName(sectionId), scope: archiveScope(),
+			archivedAt: Number.isFinite(at) ? at : Date.now(), readDirs: folders,
+		};
+		const data = row.data || {};
+		if (row.kind === 'claude' || row.kind === 'claude-closed') {
+			if (!data.file) return null;
+			// Claude's notes for the project sit beside its transcripts.
+			return { ...job, kind: 'claude', file: data.file, readDirs: [...folders, path.join(path.dirname(data.file), 'memory')] };
+		}
+		if (row.kind === 'remote') return data.host && data.rel ? { ...job, kind: 'remote', host: data.host, rel: data.rel } : null;
+		if (row.kind === 'antigravity') {
+			return row.conversationId ? { ...job, kind: 'antigravity', file: path.join(antigravityDir(), 'brain', row.conversationId, '.system_generated', 'logs', 'transcript.jsonl') } : null;
+		}
+		if (String(row.kind).startsWith('codex')) return data.rolloutPath ? { ...job, kind: 'codex', file: data.rolloutPath } : null;
+		return null;
+	};
+	const startArchiveWorker = () => {
+		try {
+			const model = vscode.workspace.getConfiguration('openEditorsTools').get('archive.openItemsModel', 'opus') || 'opus';
+			if (archiveItems.startWorker({ claudeDir: claudeConfigDir(), exe: claudeExecutable(), model })) log('archive: worker started');
+		} catch (err) { log(`archive: could not start the worker: ${err && err.message ? err.message : err}`); }
+	};
+	// The worker writes the list of open items; this window repaints when it
+	// changes. The folder is watched, because the list is replaced by a rename.
+	let openItemsWatcher = null;
+	let openItemsTimer = null;
+	const watchOpenItems = () => {
+		if (openItemsWatcher) return;
+		const root = archiveItems.pathsIn(claudeConfigDir()).root;
+		try {
+			fs.mkdirSync(root, { recursive: true });
+			openItemsWatcher = fs.watch(root, (_ev, name) => {
+				if (!name || !String(name).startsWith('open-items.json')) return;
+				if (openItemsTimer) clearTimeout(openItemsTimer);
+				openItemsTimer = setTimeout(() => { openItemsTimer = null; provider.refresh(); }, 500);
+			});
+			if (openItemsWatcher && typeof openItemsWatcher.on === 'function') openItemsWatcher.on('error', () => { /* the next render still reads the list */ });
+			watchers.push(openItemsWatcher);
+		} catch (_) { openItemsWatcher = null; }
+	};
+	// Queues chats for the worker and starts it. Returns how many were queued:
+	// a chat whose transcript is unknown here cannot be read.
+	const queueForOpenItems = (entries) => {
+		let n = 0;
+		for (const x of entries) {
+			try {
+				const job = archiveJobOf(x);
+				if (job && archiveItems.enqueue(claudeConfigDir(), job)) n++;
+			} catch (err) { log(`archive: could not queue ${x && x.key}: ${err && err.message ? err.message : err}`); }
+		}
+		if (n) { watchOpenItems(); startArchiveWorker(); }
+		return n;
+	};
+	const closeOpenItem = (item, status) => {
+		const it = item && item.openItem;
+		if (it && openItems.setStatus(it.id, status)) provider.refresh();
+	};
+	const copyText = async (text) => {
+		if (!vscode.env.clipboard) return;
+		await vscode.env.clipboard.writeText(text);
+		if (typeof vscode.window.setStatusBarMessage === 'function') vscode.window.setStatusBarMessage('Agent View: copied', 2000);
+	};
+	// A list from an earlier session shows at once; a queue left by a window
+	// that closed is picked up, and so is a chat that waits for a second try.
+	if (collectOpenItemsOn() || fs.existsSync(archiveItems.pathsIn(claudeConfigDir()).items)) watchOpenItems();
+	// Whatever the setting says now: a chat in the queue was put there by the
+	// user (startWorker does nothing while the queue is empty).
+	startArchiveWorker();
+	const archiveTick = setInterval(startArchiveWorker, 5 * 60000);
 	const kindOf = (row) => (row.kind.startsWith('claude') ? 'claude' : row.kind.startsWith('codex') ? 'codex' : row.kind);
 	const describeChat = (x, live, fromSid) => {
 		const row = x.row;
@@ -6048,7 +6241,77 @@ function register(context) {
 			const key = item && item.rowKey;
 			if (!key) return;
 			archivedChats.add(key);
+			if (collectOpenItemsOn()) queueForOpenItems((provider.listing || []).filter((x) => x.key === key));
 			provider.refresh();
+		}),
+
+		// Every idle chat of a section at once. A chat that is still working, or
+		// that waits for an answer, stays: archiving it would hide work in
+		// progress.
+		vscode.commands.registerCommand('openEditorsTools.archiveSection', async (item) => {
+			const sectionId = sectionIdOf(item);
+			if (!sectionId) return;
+			const name = sectionName(sectionId);
+			const inSection = (await provider.currentListing()).filter((x) => x.key && !x.archived && sectionStore.sectionOf(x.key) === sectionId);
+			const busy = inSection.filter((x) => x.row && (x.row.state === 'running' || x.row.state === 'question'));
+			const idle = inSection.filter((x) => !busy.includes(x));
+			if (!idle.length) {
+				vscode.window.showInformationMessage(busy.length ? `Every chat in ${name} is still working.` : `${name} holds no chat to archive.`);
+				return;
+			}
+			const go = 'Archive';
+			const detail = [
+				busy.length ? `${busy.length} chat${busy.length === 1 ? ' that is' : 's that are'} still working will stay in the list.` : null,
+				collectOpenItemsOn() ? 'Their open questions and follow-ups are collected in the background.' : null,
+			].filter(Boolean).join(' ');
+			const answer = await vscode.window.showWarningMessage(`Archive ${idle.length} chat${idle.length === 1 ? '' : 's'} in ${name}?`, { modal: true, detail: detail || undefined }, go);
+			if (answer !== go) return;
+			for (const x of idle) archivedChats.add(x.key);
+			if (collectOpenItemsOn()) queueForOpenItems(idle);
+			log(`archive: ${idle.length} chat(s) of section ${sectionId} archived`);
+			provider.refresh();
+		}),
+
+		vscode.commands.registerCommand('openEditorsTools.openItemDone', (item) => closeOpenItem(item, 'done')),
+		vscode.commands.registerCommand('openEditorsTools.openItemDismiss', (item) => closeOpenItem(item, 'dismissed')),
+		vscode.commands.registerCommand('openEditorsTools.openItemCopy', async (item) => {
+			if (item && item.openItem) await copyText(openItemText(item.openItem));
+		}),
+		vscode.commands.registerCommand('openEditorsTools.copyOpenItems', async (item) => {
+			const list = item && item.openItems;
+			if (list && list.length) await copyText(list.map(openItemText).join('\n\n'));
+		}),
+		vscode.commands.registerCommand('openEditorsTools.openItemDigest', async (item) => {
+			const it = item && item.openItem;
+			if (!it) return;
+			if (!it.digest || !fs.existsSync(it.digest)) {
+				vscode.window.showWarningMessage('The digest of that chat is no longer on this machine.');
+				return;
+			}
+			await vscode.window.showTextDocument(vscode.Uri.file(it.digest), { preview: true });
+		}),
+
+		// Chats that were archived before the setting was on, or while it was
+		// off. Each one costs a Claude run, so the user picks how far back.
+		vscode.commands.registerCommand('openEditorsTools.collectOpenItems', async () => {
+			const handled = archiveItems.handledKeys(claudeConfigDir());
+			const waiting = new Set(archiveItems.queued(claudeConfigDir()).map((job) => job.key));
+			const todo = (await provider.currentListing()).filter((x) => x.key && x.archived && !handled.has(x.key) && !waiting.has(x.key) && archiveJobOf(x));
+			if (!todo.length) {
+				vscode.window.showInformationMessage(waiting.size ? `${waiting.size} archived chat(s) are being read already.` : 'Every archived chat whose transcript is still there has been read.');
+				return;
+			}
+			const within = (ms) => todo.filter((x) => Date.now() - archivedChats.archivedAt(x.key) < ms);
+			const count = (list) => `${list.length} chat${list.length === 1 ? '' : 's'}`;
+			const options = [
+				{ label: 'Archived in the last 24 hours', list: within(24 * 3600000) },
+				{ label: 'Archived in the last 7 days', list: within(7 * 24 * 3600000) },
+				{ label: 'All archived chats', list: todo },
+			].filter((o) => o.list.length).map((o) => ({ ...o, description: count(o.list) }));
+			const pick = await vscode.window.showQuickPick(options, { placeHolder: 'Collect open questions and follow-ups from which archived chats? Each chat is one Claude run.' });
+			if (!pick) return;
+			const n = queueForOpenItems(pick.list);
+			vscode.window.showInformationMessage(`Reading ${n} archived chat${n === 1 ? '' : 's'} in the background. What they left open appears under their sections.`);
 		}),
 
 		vscode.commands.registerCommand('openEditorsTools.unarchiveChat', async (item) => {
@@ -6402,7 +6665,7 @@ function register(context) {
 		// instant — the 1.5s transcript debounce is for file writes, not clicks.
 		vscode.window.tabGroups.onDidChangeTabs(() => provider.refresh()),
 		vscode.window.onDidChangeWindowState(() => provider.refresh()),
-		{ dispose: () => { pendingSections.clear(); if (pending) clearTimeout(pending); clearInterval(sweep); clearInterval(agySweep); clearInterval(usageTick); clearInterval(renderLog); if (provider._parkTimer) clearTimeout(provider._parkTimer); leaderboard.dispose(); provider.stopSpinner(); watchers.forEach((w) => w.close()); accountWatchers.forEach((w) => w.close()); if (accountsDebounce) clearTimeout(accountsDebounce); } }
+		{ dispose: () => { pendingSections.clear(); if (pending) clearTimeout(pending); clearInterval(sweep); clearInterval(agySweep); clearInterval(usageTick); clearInterval(renderLog); clearInterval(archiveTick); if (openItemsTimer) clearTimeout(openItemsTimer); if (provider._parkTimer) clearTimeout(provider._parkTimer); leaderboard.dispose(); provider.stopSpinner(); watchers.forEach((w) => w.close()); accountWatchers.forEach((w) => w.close()); if (accountsDebounce) clearTimeout(accountsDebounce); } }
 	);
 	return { log };
 }
@@ -6415,7 +6678,7 @@ module.exports = {
 		readTranscript, currentModelOf, claudeDefaultModel, pickerModelIds, codexInWindow, projectDirFor, ratesFor, usageContribution, isRoutedModel, formatAge, formatTokens, formatCost,
 		stateOf, withBackground, userRecordEffect, DECORATION, PARSE_STATE_VERSION, liveSessionIds, CodexIndex, codexConversationId,
 		liveSessionRecord, endClaudeProcess, claudeProcessOwner, processTools, sideColumnSessions, sideColumnIndex, claudeColumn, loadSideColumn, codexViewColumn, newCodexInTab, claudeState, ClaudeCodeState, titleMatches,
-		chatRowKey, placementTarget, sectionStore, pendingSections, PendingSectionQueue, SECTIONS_KEY, remoteNames, chatNames, archivedChats, RemoteChats, shellQuote, renameCommand,
+		chatRowKey, placementTarget, sectionStore, pendingSections, PendingSectionQueue, SECTIONS_KEY, remoteNames, chatNames, archivedChats, openItems, archiveScope, openItemText, RemoteChats, shellQuote, renameCommand,
 		boundTabs, sessionRecords, waitForNewSession, withSessionNameEnv, dropSessionNameEnv, healSessionNameEnv, hasSessionNameEnv, ownClaudeProcess, openClaudeChatByHand, SESSION_NAME_ENV,
 		serializeState, hydrateState, freshParseState,
 		backgroundLaunch, finishedTaskIds, liveBackgroundTasks, formatSpan, BG_TASK_MAX_AGE_MS,

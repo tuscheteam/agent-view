@@ -3,7 +3,7 @@
   "displayName": "Agent View",
   "description": "One panel for every Claude Code, Codex and Antigravity chat: live status, context, cost, running subagents and account usage.",
   "publisher": "tuscheteam",
-  "version": "0.16.15",
+  "version": "0.16.17",
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -194,11 +194,81 @@
           "description": "ssh hosts whose Claude Code chats join this list. A host needs the claude command on PATH and a key-based ssh login. Transcripts are read over ssh once a minute; clicking a row opens a resume session there in a terminal.",
           "scope": "application"
         },
+        "openEditorsTools.archive.collectOpenItems": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "When a chat is archived, keep a digest of it and collect the questions nobody answered and the work left for later. They appear as **N open items** under the chat's section. Each archived chat costs one headless Claude run on your account, with read-only tools. Digests and the list stay on this machine under `~/.claude/agent-view/archive`.",
+          "scope": "application"
+        },
+        "openEditorsTools.archive.openItemsModel": {
+          "type": "string",
+          "default": "opus",
+          "markdownDescription": "Model for the run that collects open items from an archived chat: an alias or a model id that `claude --model` accepts.",
+          "scope": "application"
+        },
         "openEditorsTools.accounts.enabled": {
           "type": "boolean",
           "default": false,
           "scope": "application",
           "markdownDescription": "Show the **Accounts** panel: switch every Claude Code chat between several Claude subscriptions (for example a second Ultra account when the first one has used its week) without `/login`. Off by default: with one Claude account there is nothing to switch. **Add account** runs `claude setup-token`; the tokens of added accounts stay in VS Code’s credential store, and the one in use is also written to `~/.claude/settings.json` (`env.CLAUDE_CODE_OAUTH_TOKEN`), where Claude Code reads it."
+        },
+        "openEditorsTools.externalFiles.enabled": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "markdownDescription": "Open local files in their external OS apps instead of VS Code editor tabs. When a file tab opens (e.g. from a link in Claude Code, Codex or Antigravity), Agent View closes the tab immediately and hands the file to your OS default app (or a plain text editor for code/script files so scripts are never executed). Chat tabs, terminals, diffs, VS Code settings and Remote-SSH files stay in VS Code."
+        },
+        "openEditorsTools.externalFiles.copyPath": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Copy the local file path to the clipboard whenever a file is redirected to an external app."
+        },
+        "openEditorsTools.externalFiles.codeAction": {
+          "type": "string",
+          "enum": [
+            "editor",
+            "reveal",
+            "stay"
+          ],
+          "default": "editor",
+          "scope": "application",
+          "enumDescriptions": [
+            "Open code, config and script files in a plain text editor (Notepad on Windows, TextEdit on macOS) so scripts are never executed",
+            "Highlight code and script files in the OS file manager (Explorer / Finder)",
+            "Keep code and script files open inside VS Code"
+          ],
+          "description": "How to handle code, config and script files (.py, .js, .ts, .json, .yaml, .ps1, .sh, etc.) when Open Files Externally is enabled. Binary executables (.exe, .msi, .dll, etc.) are always revealed in the file manager."
+        },
+        "openEditorsTools.externalFiles.codeEditor": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Optional executable (or macOS app name) for code/script files when codeAction is 'editor'. Leave empty to use notepad.exe on Windows, TextEdit on macOS, or xdg-open on Linux."
+        },
+        "openEditorsTools.externalFiles.apps": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "scope": "application",
+          "markdownDescription": "Per-extension overrides for Open Files Externally, e.g. `{\".htm\": \"C:\\\\Program Files\\\\Google\\\\Chrome\\\\Application\\\\chrome.exe\"}`. Values may be an executable path (or macOS app name) or one of the keywords `default`, `editor`, `reveal`, `vscode`."
+        },
+        "openEditorsTools.externalFiles.excludeFiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "**/Code/User/settings.json",
+            "**/Code/User/keybindings.json",
+            "**/Code - Insiders/User/settings.json",
+            "**/Code - Insiders/User/keybindings.json",
+            "*.code-workspace"
+          ],
+          "scope": "application",
+          "description": "File basenames or glob patterns that always stay inside VS Code when Open Files Externally is enabled."
         }
       }
     },
@@ -516,6 +586,44 @@
         "icon": "$(archive)"
       },
       {
+        "command": "openEditorsTools.archiveSection",
+        "title": "Archive All Chats in Section",
+        "category": "Agent View"
+      },
+      {
+        "command": "openEditorsTools.collectOpenItems",
+        "title": "Collect Open Items from Archived Chats…",
+        "category": "Agent View"
+      },
+      {
+        "command": "openEditorsTools.openItemDone",
+        "title": "Mark Done",
+        "category": "Agent View",
+        "icon": "$(check)"
+      },
+      {
+        "command": "openEditorsTools.openItemDismiss",
+        "title": "Dismiss",
+        "category": "Agent View"
+      },
+      {
+        "command": "openEditorsTools.openItemCopy",
+        "title": "Copy",
+        "category": "Agent View",
+        "icon": "$(copy)"
+      },
+      {
+        "command": "openEditorsTools.openItemDigest",
+        "title": "Open Chat Digest",
+        "category": "Agent View"
+      },
+      {
+        "command": "openEditorsTools.copyOpenItems",
+        "title": "Copy All Open Items",
+        "category": "Agent View",
+        "icon": "$(copy)"
+      },
+      {
         "command": "openEditorsTools.removeFromSection",
         "title": "Remove from Section",
         "category": "Agent View"
@@ -567,6 +675,16 @@
         "category": "Agent View",
         "icon": "$(eye)",
         "enablement": "config.openEditorsTools.accounts.enabled"
+      },
+      {
+        "command": "openEditorsTools.toggleExternalFiles",
+        "title": "Open Files Externally: Turn On / Off",
+        "category": "Agent View"
+      },
+      {
+        "command": "openEditorsTools.openLastFileInVSCode",
+        "title": "Reopen Last External File in VS Code",
+        "category": "Agent View"
       }
     ],
     "viewsContainers": {
@@ -711,6 +829,30 @@
         {
           "command": "openEditorsTools.showAccountNames",
           "when": "config.openEditorsTools.accounts.enabled && openEditorsTools.accountNamesHidden"
+        },
+        {
+          "command": "openEditorsTools.archiveSection",
+          "when": "false"
+        },
+        {
+          "command": "openEditorsTools.openItemDone",
+          "when": "false"
+        },
+        {
+          "command": "openEditorsTools.openItemDismiss",
+          "when": "false"
+        },
+        {
+          "command": "openEditorsTools.openItemCopy",
+          "when": "false"
+        },
+        {
+          "command": "openEditorsTools.openItemDigest",
+          "when": "false"
+        },
+        {
+          "command": "openEditorsTools.copyOpenItems",
+          "when": "false"
         }
       ],
       "webview/context": [
@@ -805,6 +947,51 @@
           "command": "openEditorsTools.deleteSection",
           "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection)$/",
           "group": "section@2"
+        },
+        {
+          "command": "openEditorsTools.archiveSection",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection)$/",
+          "group": "section@3"
+        },
+        {
+          "command": "openEditorsTools.openItemDone",
+          "when": "view == openEditorsTools.chats && viewItem == openItem",
+          "group": "inline@1"
+        },
+        {
+          "command": "openEditorsTools.openItemCopy",
+          "when": "view == openEditorsTools.chats && viewItem == openItem",
+          "group": "inline@2"
+        },
+        {
+          "command": "openEditorsTools.openItemDone",
+          "when": "view == openEditorsTools.chats && viewItem == openItem",
+          "group": "item@1"
+        },
+        {
+          "command": "openEditorsTools.openItemDismiss",
+          "when": "view == openEditorsTools.chats && viewItem == openItem",
+          "group": "item@2"
+        },
+        {
+          "command": "openEditorsTools.openItemCopy",
+          "when": "view == openEditorsTools.chats && viewItem == openItem",
+          "group": "more@1"
+        },
+        {
+          "command": "openEditorsTools.openItemDigest",
+          "when": "view == openEditorsTools.chats && viewItem == openItem",
+          "group": "more@2"
+        },
+        {
+          "command": "openEditorsTools.copyOpenItems",
+          "when": "view == openEditorsTools.chats && viewItem == openItems",
+          "group": "inline@1"
+        },
+        {
+          "command": "openEditorsTools.copyOpenItems",
+          "when": "view == openEditorsTools.chats && viewItem == openItems",
+          "group": "item@1"
         }
       ],
       "view/title": [
