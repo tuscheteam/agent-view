@@ -54,12 +54,12 @@ working, after one question.
 **Open items (optional, off by default).** Claude Code deletes a transcript
 after 30 days, archived or not, so a question the agent asked and nobody
 answered goes with it. With `openEditorsTools.archive.collectOpenItems` on,
-each chat you archive is read once in the background. Agent View keeps a
-digest of it (your messages in full, the agent's shortened, tool calls as one
-line) and asks Claude which questions and follow-ups are still open. They
-appear as an "N open items" row at the top of the chat's section. Click an
-item to read the digest of its chat; tick it off, dismiss it, or copy it into
-a new chat. The run uses your Claude account, has read-only tools that reach
+each chat you archive is read once in the background: Claude lists which
+questions and follow-ups are still open. They appear as an "N open items" row
+at the top of the chat's section. Click an item to read a digest of its chat
+(your messages in full, the agent's shortened, tool calls as one line); tick
+it off, dismiss it, or copy it into a new chat. The digest is kept only while
+its chat has an open item. The run uses your Claude account, has read-only tools that reach
 only the workspace folders and the project's notes, and writes nothing into
 your project. A chat you take back out of the archive takes its items with
 it. **Collect Open Items from Archived Chats…** in the command palette does
@@ -597,8 +597,9 @@ Everything runs locally. Concretely, the extension:
   `https://api.anthropic.com/api/oauth/profile` and `/api/oauth/usage` for its name and usage.
   The model router stores the rate-limit figures of replies per token fingerprint (never the
   token) in `~/.agent-view/account-usage.json`;
-- with open items on: writes a digest of each archived chat to `~/.claude/agent-view/archive/digests`
-  and sends that digest to Claude in one headless `claude -p` run on your own account. A chat on a
+- with open items on: sends a digest of each archived chat to Claude in one headless `claude -p` run
+  on your own account, and keeps the digest in `~/.claude/agent-view/archive/digests` while the chat
+  has an open item. A chat on a
   remote host is read over your ssh login first. The list of open items and a log line per chat stay
   in the same folder;
 - sends nothing anywhere else.

@@ -525,7 +525,11 @@ because each archived chat costs one Claude run.
   text shortened and tool calls as one line. Tool output, subagent transcripts and what the harness
   injects stay out. A question dialog keeps its question and the chosen answer, because an
   unanswered one is exactly what the run looks for. Claude, Codex and Antigravity transcripts each
-  have a reader. The digest is written to `digests/` and stays after the transcript is gone.
+  have a reader. The digest goes to `digests/` only when the run found something open, and it is
+  deleted once the chat's last item is ticked off or dismissed, or the chat leaves the archive
+  (0.16.18). Kept for every chat, digests would pile up by the thousand with nobody reading them.
+  The worker also removes, under its lock, every digest no open item points to, which clears the
+  ones earlier versions kept. A delete never leaves the archive folder, whatever the list names.
 - **Extract.** One `claude -p` run with the digest on standard input: `--tools Read,Grep,Glob`,
   `--setting-sources user` (the account in use, no project settings), `--settings` with
   `disableAllHooks` (no hooks at all), `--strict-mcp-config`, `--no-session-persistence` and
@@ -541,7 +545,9 @@ because each archived chat costs one Claude run.
   `appendText`: a link or a command in them stays letters. The click passes the item alone, since a
   row that points back at its group cannot be compared when the tree is patched.
 - **List.** `open-items.json` holds every item with its chat, section, workspace and state. An item
-  belongs to the workspace it was archived in, because section ids do. A second run for the same
+  belongs to the workspace it was archived in, because section ids do. An item with scope `*` shows in
+  every workspace: `tools/project-docs-tidy/tidy.mjs` files its weekly pull request that way, with a
+  note under `notes/` as the file a click opens. A second run for the same
   chat replaces what was open and leaves closed items closed. `log.jsonl` has one line per chat:
   what was found, where the digest is, what the run cost.
 - **Tree.** A section's first child is "N open items", closed until opened, with one row per item.

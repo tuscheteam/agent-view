@@ -3456,11 +3456,13 @@ const openItems = {
 		return this.cache.items;
 	},
 	// Section id -> open items, oldest first. null holds the items of chats
-	// that sat in no section, or whose section is gone.
+	// that sat in no section, or whose section is gone. An item with scope "*"
+	// (filed by a tool, not a chat: the weekly tidy of the project files)
+	// shows in every workspace.
 	bySection(scope, sectionExists) {
 		const out = new Map();
 		for (const it of this.all()) {
-			if (it.status !== 'open' || (it.scope || null) !== (scope || null)) continue;
+			if (it.status !== 'open' || (it.scope !== '*' && (it.scope || null) !== (scope || null))) continue;
 			const id = it.sectionId && sectionExists(it.sectionId) ? it.sectionId : null;
 			if (!out.has(id)) out.set(id, []);
 			out.get(id).push(it);

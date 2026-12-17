@@ -5,17 +5,19 @@
 // repository by then; what is not are the questions nobody answered and the
 // work promised for later. With openEditorsTools.archive.collectOpenItems on,
 // an archived chat is put on a queue here. A worker process then
-//   1. writes a digest of the transcript (the user's messages in full, the
-//      agent's messages shortened, tool calls as one line) into a folder no
-//      cleanup touches, and
-//   2. asks Claude once, headless and with read-only tools, which questions
-//      and follow-ups are still open, and files them under the chat's section.
+//   1. asks Claude once, headless and with read-only tools, which questions
+//      and follow-ups are still open, and files them under the chat's section,
+//   2. keeps a digest of the transcript (the user's messages in full, the
+//      agent's messages shortened, tool calls as one line) while one of those
+//      items is open, so a click on the item shows where it came from.
 // It writes nothing into the repository and no memory note.
 //
 // Everything is files under <claude dir>/agent-view/archive, so every window
 // reads the same list and a window that closes loses nothing:
 //   queue/<key>.json   chats waiting for the worker
-//   digests/<key>.txt  one digest per archived chat
+//   digests/<key>.txt  the digest of a chat with an open item
+//   notes/             what other tools file as an item (the weekly tidy of
+//                      the project files), removed with its item
 //   open-items.json    the items, with their state (open, done, dismissed)
 //   log.jsonl          one line per chat the worker handled
 //   worker.lock        held by the one worker that runs
@@ -66,6 +68,7 @@ function pathsIn(claudeDir) {
 		root,
 		queue: path.join(root, 'queue'),
 		digests: path.join(root, 'digests'),
+		notes: path.join(root, 'notes'),
 		tmp: path.join(root, 'tmp'),
 		// The empty folder a Claude run starts in: nothing to load, nothing to read.
 		runDir: path.join(root, 'run'),
@@ -339,6 +342,36 @@ function itemId(key, text) {
 // A second extract of a chat (it was used again and archived again) replaces
 // what the first one left open. An item the user closed stays closed.
 function mergeChatItems(file, job, extracted, extra = {}, now = Date.now()) {
+	return withItemsLock(file, () => mergeLocked(file, job, extracted, extra, now));
+}
+
+// The worker, every window and tools/project-docs-tidy change this list. Each
+// change reads it, edits it and writes it back, so two at the same moment would
+// lose one. A short lock file puts them in a row; one left by a process that
+// died is broken after ten seconds, and after three seconds of waiting the
+// change goes ahead without it, so a window never hangs.
+function withItemsLock(file, fn) {
+	const lock = `${file}.lock`;
+	fs.mkdirSync(path.dirname(lock), { recursive: true });
+	let held = false;
+	for (let i = 0; i < 120 && !held; i++) {
+		try {
+			fs.closeSync(fs.openSync(lock, 'wx'));
+			held = true;
+		} catch (err) {
+			if (!err || err.code !== 'EEXIST') break;
+			try {
+				if (Date.now() - fs.statSync(lock).mtimeMs > 10000) { fs.unlinkSync(lock); continue; }
+			} catch (_) { continue; }
+			sleepSync(25);
+		}
+	}
+	try { return fn(); } finally {
+		if (held) { try { fs.unlinkSync(lock); } catch (_) { /* broken as stale */ } }
+	}
+}
+
+function mergeLocked(file, job, extracted, extra, now) {
 	const state = readItems(file);
 	const fresh = [];
 	const seen = new Set();
@@ -369,13 +402,57 @@ function dropOpenItems(file, key) {
 }
 
 function setItemStatus(file, id, status, now = Date.now()) {
-	const state = readItems(file);
-	const item = state.items.find((it) => it.id === id);
+	const item = withItemsLock(file, () => {
+		const state = readItems(file);
+		const found = state.items.find((it) => it.id === id);
+		if (!found) return null;
+		found.status = status;
+		if (status === 'open') delete found.closedAt; else found.closedAt = now;
+		writeItems(file, state, now);
+		return found;
+	});
 	if (!item) return false;
-	item.status = status;
-	if (status === 'open') delete item.closedAt; else item.closedAt = now;
-	writeItems(file, state, now);
+	if (status !== 'open') { try { dropDigestIfUnused(file, item.key); } catch (_) { /* the next worker run sweeps it */ } }
 	return true;
+}
+
+// A digest exists for the open items of its chat: a click on an item opens it.
+// Once the chat has no open item left, its digest goes, so the archive holds
+// only what someone still has to act on. Only files inside the archive folder
+// are deleted, whatever the list names.
+function dropDigestIfUnused(file, key) {
+	const items = readItems(file).items.filter((it) => it.key === key);
+	if (items.some((it) => it.status === 'open')) return false;
+	const root = path.resolve(path.dirname(file));
+	const files = new Set([path.join(root, 'digests', `${fileNameOf(key)}.txt`), ...items.map((it) => it.digest).filter(Boolean)].map((f) => path.resolve(f)));
+	let gone = false;
+	for (const f of files) {
+		if (!f.startsWith(root + path.sep)) continue;
+		try { fs.unlinkSync(f); gone = true; } catch (_) { /* not there */ }
+	}
+	return gone;
+}
+
+// Digests no open item points to: those of chats read before 0.16.18, which
+// kept a digest for every chat, and any a crash left behind. Runs under the
+// worker's lock, so no digest of a chat in progress is touched.
+function pruneDigests(claudeDir) {
+	const p = pathsIn(claudeDir);
+	// A list that is there but unreadable reads as empty: that must not wipe
+	// the digests of every open item.
+	if (fs.existsSync(p.items)) {
+		try { if (!Array.isArray(JSON.parse(fs.readFileSync(p.items, 'utf8')).items)) return 0; } catch (_) { return 0; }
+	}
+	const keep = new Set(readItems(p.items).items.filter((it) => it.status === 'open' && it.digest).map((it) => path.resolve(it.digest)));
+	let names = [];
+	try { names = fs.readdirSync(p.digests); } catch (_) { return 0; }
+	let n = 0;
+	for (const name of names) {
+		const f = path.resolve(p.digests, name);
+		if (keep.has(f)) continue;
+		try { fs.unlinkSync(f); n++; } catch (_) { /* gone already */ }
+	}
+	return n;
 }
 
 // ── The queue ───────────────────────────────────────────────────────────
@@ -396,7 +473,10 @@ function forgetChat(claudeDir, key) {
 	if (!key) return false;
 	const p = pathsIn(claudeDir);
 	try { fs.unlinkSync(path.join(p.queue, `${fileNameOf(key)}.json`)); } catch (_) { /* was not queued */ }
-	try { return dropOpenItems(p.items, key); } catch (_) { return false; }
+	let changed = false;
+	try { changed = dropOpenItems(p.items, key); } catch (_) { /* the list keeps them */ }
+	try { dropDigestIfUnused(p.items, key); } catch (_) { /* the next worker run sweeps it */ }
+	return changed;
 }
 
 // True while the queue still holds the entry the worker took: not taken out,
@@ -657,13 +737,11 @@ async function handleJob(job, { claudeDir, exe, model, spawnImpl, sshSpawnImpl, 
 	try {
 		if (!file || !fs.existsSync(file)) return { ...base, status: 'no-transcript' };
 		const read = await readParts(file, job.kind === 'remote' ? 'claude' : job.kind);
-		const header = digestHeader(job, read);
-		const digestFile = path.join(p.digests, `${fileNameOf(job.key)}.txt`);
-		writeTextAtomic(digestFile, `${header}${fitDigest(read.parts, MAX_DIGEST_CHARS)}\n`);
-		const kept = { ...base, digest: digestFile, turns: read.userTurns };
+		const kept = { ...base, turns: read.userTurns };
 		// A chat the user never wrote in asked for nothing and was promised nothing.
 		if (!read.userTurns) {
-			mergeChatItems(p.items, job, [], { digest: digestFile }, now());
+			mergeChatItems(p.items, job, [], {}, now());
+			dropDigestIfUnused(p.items, job.key);
 			return { ...kept, status: 'skipped', items: 0 };
 		}
 		// A chat that ran on a host names a folder there, not one on this machine.
@@ -672,11 +750,17 @@ async function handleJob(job, { claudeDir, exe, model, spawnImpl, sshSpawnImpl, 
 		const prompt = buildPrompt({ digest: fitDigest(read.parts, MAX_PROMPT_CHARS), readDirs: readDirs.filter((d) => fs.existsSync(d)), today: dayOf(now()), lastDay: dayOf(read.lastAt) });
 		const result = await extract({ exe, model, prompt, readDirs, cwd: p.runDir, spawnImpl });
 		if (!result.ok) return { ...kept, status: 'failed', error: result.error };
-		const added = mergeChatItems(p.items, job, result.answer.items, { digest: digestFile }, now());
-		if (result.answer.summary) {
-			try { writeTextAtomic(digestFile, `${header}summary: ${result.answer.summary}\n\n${fitDigest(read.parts, MAX_DIGEST_CHARS)}\n`); } catch (_) { /* the digest without the summary line stays */ }
+		// The digest is written only for a chat that left something open, and
+		// before the items, so an item never points to a file not there yet.
+		const digestFile = path.join(p.digests, `${fileNameOf(job.key)}.txt`);
+		if (result.answer.items.length) {
+			const summary = result.answer.summary ? `summary: ${result.answer.summary}\n\n` : '';
+			writeTextAtomic(digestFile, `${digestHeader(job, read)}${summary}${fitDigest(read.parts, MAX_DIGEST_CHARS)}\n`);
 		}
-		return { ...kept, status: 'ok', items: added, summary: result.answer.summary, model: model || 'opus', costUsd: result.costUsd, ms: Date.now() - started };
+		const added = mergeChatItems(p.items, job, result.answer.items, { digest: digestFile }, now());
+		// Every item it found was closed before: nothing to keep the digest for.
+		const keptDigest = !dropDigestIfUnused(p.items, job.key) && fs.existsSync(digestFile);
+		return { ...kept, digest: keptDigest ? digestFile : null, status: 'ok', items: added, summary: result.answer.summary, model: model || 'opus', costUsd: result.costUsd, ms: Date.now() - started };
 	} finally {
 		if (fetched) { try { fs.unlinkSync(fetched); } catch (_) { /* already gone */ } }
 	}
@@ -688,6 +772,7 @@ async function runWorker({ claudeDir, exe, model, spawnImpl, sshSpawnImpl, log =
 	const p = pathsIn(claudeDir);
 	const token = takeLock(p.lock, now());
 	if (!token) return { ran: false, handled: [] };
+	try { const n = pruneDigests(claudeDir); if (n) log(`archive: ${n} digest(s) without an open item removed`); } catch (_) { /* tried again next run */ }
 	// Touches the lock while the worker runs. A missed beat costs nothing: the
 	// lock is taken over only when this process is gone.
 	const beat = setInterval(() => { try { const t = new Date(); fs.utimesSync(p.lock, t, t); } catch (_) { /* seen before the next chat */ } }, LOCK_BEAT_MS);
@@ -711,7 +796,9 @@ async function runWorker({ claudeDir, exe, model, spawnImpl, sshSpawnImpl, log =
 			// queue file is no longer this run's to change.
 			const mine = stillQueued(job);
 			const { queueFile, ...rest } = job;
-			if (!mine && !fs.existsSync(queueFile)) { try { dropOpenItems(p.items, job.key); } catch (_) { /* the list keeps them until the chat is archived again */ } }
+			if (!mine && !fs.existsSync(queueFile)) {
+				try { dropOpenItems(p.items, job.key); dropDigestIfUnused(p.items, job.key); } catch (_) { /* the list keeps them until the chat is archived again */ }
+			}
 			if (row.status === 'failed' && LIMIT_ERROR.test(String(row.error || ''))) {
 				// The account is at a limit: every queued chat waits, none loses a try.
 				const until = now() + LIMIT_WAIT_MS;
@@ -776,5 +863,6 @@ module.exports = {
 	pathsIn, fileNameOf, enqueue, forgetChat, queued, handledKeys, workerAlive, startWorker, runWorker,
 	readItems, mergeChatItems, setItemStatus, itemId,
 	readParts, fitDigest, renderParts, buildPrompt, parseAnswer, extract,
-	_internal: { takeLock, releaseLock, lockState, handleJob, cleanUserText, LEVELS, MAX_ITEMS_PER_CHAT, LOCK_STALE_MS, LOCK_MAX_AGE_MS, RETRY_AFTER_MS, LIMIT_WAIT_MS, MAX_TRIES },
+	writeTextAtomic,
+	_internal: { takeLock, releaseLock, lockState, handleJob, pruneDigests, dropDigestIfUnused, cleanUserText, LEVELS, MAX_ITEMS_PER_CHAT, LOCK_STALE_MS, LOCK_MAX_AGE_MS, RETRY_AFTER_MS, LIMIT_WAIT_MS, MAX_TRIES },
 };
