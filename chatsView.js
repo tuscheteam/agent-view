@@ -3218,9 +3218,26 @@ const sectionStore = {
 		const raw = this.context && this.context.workspaceState ? this.context.workspaceState.get(SECTIONS_KEY) : undefined;
 		const state = raw && typeof raw === 'object' ? raw : {};
 		const sections = Array.isArray(state.sections)
-			? state.sections.filter((x) => x && x.id && x.name).map((x) => ({ id: String(x.id), name: String(x.name) }))
+			? state.sections.filter((x) => x && x.id && x.name).map((x) => ({ id: String(x.id), name: String(x.name), parent: x.parent ? String(x.parent) : null }))
 			: [];
 		const ids = new Set(sections.map((x) => x.id));
+		// A section inside one that is gone, inside itself, or in a ring of
+		// sections inside each other would be reached from the top by nothing
+		// and vanish with its chats: it comes back at the top level instead.
+		const parentOf = new Map(sections.map((x) => [x.id, x.parent]));
+		for (const sec of sections) {
+			if (sec.parent && !ids.has(sec.parent)) { sec.parent = null; parentOf.set(sec.id, null); }
+		}
+		// A ring is broken at the first of its sections in the order; a
+		// section that only hangs off a ring keeps its parent.
+		for (const sec of sections) {
+			const seen = new Set([sec.id]);
+			for (let up = parentOf.get(sec.id); up; up = parentOf.get(up)) {
+				if (up === sec.id) { sec.parent = null; parentOf.set(sec.id, null); break; }
+				if (seen.has(up)) break;
+				seen.add(up);
+			}
+		}
 		const assign = {};
 		for (const [key, id] of Object.entries(state.assign || {})) {
 			// A chat pointing at a section that no longer exists goes back to the
@@ -3249,11 +3266,13 @@ const sectionStore = {
 		if (!store) return;
 		Promise.resolve(store.update(SECTIONS_KEY, this.state)).catch(() => {});
 	},
-	newSection(name) {
+	// parentId puts the new section inside another one, last among its
+	// sections; without one it goes to the top level, last.
+	newSection(name, parentId = null) {
 		// A stamp alone collides: two sections made in the same millisecond got
 		// one id, and a drop then moved the wrong one — or none at all.
 		const id = `s${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-		this.state.sections.push({ id, name });
+		this.state.sections.push({ id, name, parent: parentId && this.byId(parentId) ? parentId : null });
 		this.save();
 		return id;
 	},
@@ -3264,32 +3283,109 @@ const sectionStore = {
 		this.save();
 		return true;
 	},
+	// The sections inside it move up one level, into its own parent, with
+	// their chats; its own chats go back to the list.
 	remove(id) {
+		const gone = this.byId(id);
+		if (!gone) return;
+		for (const sec of this.state.sections) if (sec.parent === id) sec.parent = gone.parent || null;
 		this.state.sections = this.state.sections.filter((x) => x.id !== id);
 		for (const [key, val] of Object.entries(this.state.assign)) if (val === id) delete this.state.assign[key];
 		if (Array.isArray(this.state.collapsed)) this.state.collapsed = this.state.collapsed.filter((x) => x !== id);
 		this.save();
 	},
+	// Takes beforeId's place in the order, beside it in the same parent.
 	move(id, beforeId) {
 		const from = this.state.sections.findIndex((x) => x.id === id);
 		const to = this.state.sections.findIndex((x) => x.id === beforeId);
-		if (from === -1 || to === -1 || from === to) return false;
+		if (from === -1 || to === -1 || from === to || this.isWithin(beforeId, id)) return false;
+		const target = this.state.sections[to];
 		const [sec] = this.state.sections.splice(from, 1);
+		sec.parent = target.parent || null;
 		this.state.sections.splice(to, 0, sec);
 		this.save();
 		return true;
 	},
-	// The last place in the order: a section dropped on the chat list below
-	// the sections goes to the bottom.
+	// The last place at the top level: a section dropped on the chat list
+	// below the sections goes there, out of any section it was in.
 	moveToEnd(id) {
 		const from = this.state.sections.findIndex((x) => x.id === id);
-		if (from === -1 || from === this.state.sections.length - 1) return false;
-		const [sec] = this.state.sections.splice(from, 1);
+		if (from === -1) return false;
+		const sec = this.state.sections[from];
+		if (!sec.parent && from === this.state.sections.length - 1) return false;
+		this.state.sections.splice(from, 1);
+		sec.parent = null;
 		this.state.sections.push(sec);
 		this.save();
 		return true;
 	},
+	// Puts a section inside another one, last among its sections. Never into
+	// itself or a section inside it: that ring would hide them all.
+	nest(id, parentId) {
+		const from = this.state.sections.findIndex((x) => x.id === id);
+		if (from === -1 || !this.byId(parentId) || this.isWithin(parentId, id)) return false;
+		const sec = this.state.sections[from];
+		if (sec.parent === parentId) return false;
+		this.state.sections.splice(from, 1);
+		sec.parent = parentId;
+		this.state.sections.push(sec);
+		this.save();
+		return true;
+	},
+	// One step up or down among the sections of the same parent.
+	shift(id, step) {
+		const sec = this.byId(id);
+		if (!sec) return false;
+		const siblings = this.childrenOf(sec.parent || null);
+		const at = siblings.indexOf(sec);
+		const other = siblings[at + step];
+		if (!other) return false;
+		const i = this.state.sections.indexOf(sec);
+		const j = this.state.sections.indexOf(other);
+		this.state.sections[i] = other;
+		this.state.sections[j] = sec;
+		this.save();
+		return true;
+	},
 	byId(id) { return this.state.sections.find((x) => x.id === id) || null; },
+	// The sections directly inside parentId (null: the top level), in order.
+	childrenOf(parentId) { return this.state.sections.filter((x) => (x.parent || null) === (parentId || null)); },
+	// True when id is ancestorId or lies somewhere inside it.
+	isWithin(id, ancestorId) {
+		const seen = new Set();
+		for (let at = id; at && !seen.has(at); at = (this.byId(at) || {}).parent) {
+			if (at === ancestorId) return true;
+			seen.add(at);
+		}
+		return false;
+	},
+	// The section and every section inside it, at any depth.
+	familyOf(id) { return this.state.sections.filter((x) => this.isWithin(x.id, id)).map((x) => x.id); },
+	// "SIDEPROJECTS / ZENCNC": the names from the top level down.
+	pathOf(id) {
+		const names = [];
+		const seen = new Set();
+		for (let sec = this.byId(id); sec && !seen.has(sec.id); sec = sec.parent ? this.byId(sec.parent) : null) {
+			names.unshift(sec.name);
+			seen.add(sec.id);
+		}
+		return names.join(' / ');
+	},
+	// Every section, parents before the sections inside them, with its depth.
+	inTreeOrder() {
+		const out = [];
+		const seen = new Set();
+		const walk = (parentId, depth) => {
+			for (const sec of this.childrenOf(parentId)) {
+				if (seen.has(sec.id)) continue;
+				seen.add(sec.id);
+				out.push({ sec, depth });
+				walk(sec.id, depth + 1);
+			}
+		};
+		walk(null, 0);
+		return out;
+	},
 	assign(key, id) {
 		if (!key) return;
 		if (!id) delete this.state.assign[key];
@@ -3801,7 +3897,7 @@ class ChatsProvider {
 		const leaves = [];
 		const visit = (item) => {
 			// A section holds chat rows, not subagents: visit the rows inside it.
-			if (item.contextValue === 'chatSection') { for (const child of item.subagentItems || []) visit(child); return; }
+			if (item.sectionId) { for (const child of item.subagentItems || []) visit(child); return; }
 			// Open items are a list, not work in progress: nothing spins there.
 			if (item.contextValue === 'openItems') return;
 			for (const child of item.subagentItems || []) {
@@ -3828,7 +3924,7 @@ class ChatsProvider {
 		// timer for a list that has nothing to animate.
 		const parents = [];
 		const visit = (item) => {
-			if (item.contextValue === 'chatSection') { for (const child of item.subagentItems || []) visit(child); return; }
+			if (item.sectionId) { for (const child of item.subagentItems || []) visit(child); return; }
 			if (item.contextValue === 'openItems') return;
 			if (item.subagentItems && item.subagentItems.length) parents.push(item);
 		};
@@ -3876,13 +3972,16 @@ class ChatsProvider {
 		// inside one counts as that section, so the whole block is a target and
 		// not only the one header line; a chat row at the root is "back to the
 		// list".
+		// Any row inside a section (a chat, an open item, a subagent) counts as
+		// that section; empty space below the list counts as the list.
 		const sectionOfTarget = (target) => {
-			if (!target) return null;
-			if (target.sectionId) return { id: target.sectionId, node: target };
-			const parent = target.parentItem;
-			if (parent && parent.sectionId) return { id: parent.sectionId, node: parent };
-			if (target.rowKey) return { id: null, node: null };
-			return null;
+			if (!target) return { id: null, node: null };
+			for (let at = target, n = 0; at && n < 50; at = at.parentItem, n++) {
+				if (at.sectionId) return { id: at.sectionId, node: at };
+			}
+			// A row below the sections (a chat, the loose open items, the
+			// archived chats) is the list too.
+			return { id: null, node: null };
 		};
 		return {
 			dragMimeTypes: [mime, ownMime],
@@ -3910,22 +4009,36 @@ class ChatsProvider {
 				if (!dragged.length) { log('drop: nothing on the transfer'); return; }
 				let changed = false;
 				const done = [];
+				const draggedSections = new Set(dragged.filter((i) => i && i.sectionId).map((i) => i.sectionId));
 				for (const item of dragged) {
 					if (!item) continue;
-					// A section dropped on a section takes that place in the order;
-					// on the chat list below the sections it goes to the bottom.
-					// The chats filed in it stay where they are.
+					// A section dropped on a section goes inside it, last; on the
+					// chat list below the sections it goes back to the top level,
+					// last. Its chats and its own sections go with it. Move Up and
+					// Move Down in its menu change the order.
 					if (item.sectionId) {
-						if (item.sectionId === dest.id) continue;
+						const sec = sectionStore.byId(item.sectionId);
+						if (!sec) continue;
+						// Dragged along with a section it sits in: it moves with that one.
+						let up = sec.parent;
+						for (let n = 0; up && n < 50 && !draggedSections.has(up); n++) up = (sectionStore.byId(up) || {}).parent;
+						if (up) continue;
+						if (dest.id && sectionStore.isWithin(dest.id, item.sectionId)) {
+							if (dest.id !== item.sectionId) done.push(`section ${item.sectionId} refused: ${dest.id} lies inside it`);
+							continue;
+						}
 						if (dest.id) {
-							if (sectionStore.move(item.sectionId, dest.id)) { changed = true; done.push(`section ${item.sectionId} before ${dest.id}`); }
+							if (sectionStore.nest(item.sectionId, dest.id)) { changed = true; done.push(`section ${item.sectionId} into ${dest.id}`); }
 						} else if (sectionStore.moveToEnd(item.sectionId)) {
 							changed = true;
-							done.push(`section ${item.sectionId} to the end`);
+							done.push(`section ${item.sectionId} to the top level`);
 						}
 						continue;
 					}
 					if (!item.rowKey) continue;
+					// Dragged along with its section: it moves with that one.
+					const home = sectionStore.sectionOf(item.rowKey);
+					if (home && [...draggedSections].some((s) => sectionStore.isWithin(home, s))) continue;
 					// A chat already where it was dropped is a no-op, not a refresh.
 					if (sectionStore.state.assign[item.rowKey] === dest.id || (!dest.id && !sectionStore.state.assign[item.rowKey])) continue;
 					sectionStore.assign(item.rowKey, dest.id);
@@ -4370,24 +4483,38 @@ class ChatsProvider {
 		// What archived chats left open sits first in its section, so a section
 		// whose chats are all archived still shows what they left behind.
 		const openBySection = openItems.bySection(archiveScope(), (id) => !!sectionStore.byId(id));
-		const sectionItems = sections.sections.map((sec) => {
+		// A section holds, in this order, what its archived chats left open,
+		// the sections inside it, and its chats. Only the top level goes to the
+		// root; every other section sits in its parent once.
+		const built = new Set();
+		const buildSection = (sec) => {
+			built.add(sec.id);
 			const children = visible.filter((k) => k.key && sections.assign[k.key] === sec.id).map((k) => { placed.add(k.key); return k.item; });
 			const group = this._openItemsGroup(openBySection.get(sec.id), sec.id);
-			const kids = group ? [group, ...children] : children;
+			const inner = sectionStore.childrenOf(sec.id).filter((s) => !built.has(s.id)).map(buildSection);
+			const kids = [...(group ? [group] : []), ...inner, ...children];
 			const open = sectionStore.isCollapsed(sec.id) ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.Expanded;
 			const node = new vscode.TreeItem(sec.name, kids.length ? open : vscode.TreeItemCollapsibleState.None);
 			node.id = `section:${sec.id}`;
-			node.contextValue = 'chatSection';
+			node.contextValue = sec.parent ? 'chatSectionInner' : 'chatSection';
 			node.iconPath = new vscode.ThemeIcon('folder');
-			node.description = [children.length ? String(children.length) : 'empty', group ? `${group.openItems.length} open` : null].filter(Boolean).join(' · ');
-			node.tooltip = `${sec.name}: ${children.length} chat(s)${group ? `, ${group.openItems.length} open item(s) from archived chats` : ''}. Click + or right-click to start a new chat here, or drag a chat onto this section.`;
+			// Its own chats and open items; a section with sections inside also
+			// says how many, and what all of them together left open.
+			const ownOpen = group ? group.openItems.length : 0;
+			const allOpen = ownOpen + inner.reduce((n, s) => n + s.openTotal, 0);
+			const chatsText = children.length ? String(children.length) : inner.length ? null : 'empty';
+			const innerText = inner.length ? `${inner.length} section${inner.length === 1 ? '' : 's'}` : null;
+			node.description = [chatsText, innerText, allOpen ? `${allOpen} open` : null].filter(Boolean).join(' · ');
+			node.tooltip = `${sectionStore.pathOf(sec.id)}: ${children.length} chat(s)${inner.length ? `, ${inner.length} section(s) inside` : ''}${allOpen ? `, ${allOpen} open item(s) from archived chats${inner.length ? ' in it and its sections' : ''}` : ''}. Click + or right-click to start a new chat here, or drag a chat or a section onto this section.`;
 			// reveal() walks upward from a chat, so a filed chat names its section.
 			for (const child of kids) child.parentItem = node;
 			node.subagentItems = kids;
 			node.expandable = kids.length > 0;
 			node.sectionId = sec.id;
+			node.openTotal = allOpen;
 			return node;
-		});
+		};
+		const sectionItems = sectionStore.childrenOf(null).map(buildSection);
 		const rootChats = visible.filter((k) => !(k.key && placed.has(k.key))).map((k) => k.item);
 		const looseOpen = this._openItemsGroup(openBySection.get(null), null);
 		if (looseOpen) rootChats.push(looseOpen);
@@ -5407,9 +5534,13 @@ function register(context) {
 		const chat = active && provider.itemByTab.get(active);
 		if (!chat) return;
 		// reveal() opens every row above the target. A chat in a section the
-		// user closed marks its section row instead, so the section stays shut.
-		const section = chat.parentItem && chat.parentItem.sectionId ? chat.parentItem : null;
-		const item = section && sectionStore.isCollapsed(section.sectionId) ? section : chat;
+		// user closed marks that section row instead, so it stays shut: the
+		// outermost closed one, when the sections around the chat are nested.
+		let section = null;
+		for (let at = chat.parentItem, n = 0; at && n < 50; at = at.parentItem, n++) {
+			if (at.sectionId && sectionStore.isCollapsed(at.sectionId)) section = at;
+		}
+		const item = section || chat;
 		const key = item === chat ? `row:${chat.rowKey || String(chat.id).replace(PARENT_ID_SUFFIX, '')}` : `section:${section.sectionId}`;
 		if (lastRevealedKey === key) return;
 		lastRevealedKey = key;
@@ -5700,7 +5831,8 @@ function register(context) {
 	// chats through Agent View, so the names it uses are the names in this list.
 	const LISTED_KINDS = new Set(['claude', 'claude-closed', 'codex', 'codex-live', 'codex-closed', 'antigravity', 'remote']);
 	const labelText = (label) => String(typeof label === 'string' ? label : (label && label.label) || '');
-	const sectionName = (id) => { const sec = id && sectionStore.byId(id); return sec ? sec.name : null; };
+	// A section inside another one is named by its path: "SIDEPROJECTS / ZENCNC".
+	const sectionName = (id) => (id && sectionStore.byId(id) ? sectionStore.pathOf(id) : null);
 	// Built afresh for each request: a hidden Chats view renders nothing, so
 	// the list it showed last can be old.
 	const listed = async () => (await provider.currentListing()).filter((x) => x.key && x.row && LISTED_KINDS.has(x.row.kind));
@@ -5844,7 +5976,7 @@ function register(context) {
 		let state = row.state || 'idle';
 		if (row.kind === 'claude-closed') state = row.live ? 'open in another window or panel' : 'closed';
 		return {
-			name: labelText(x.label), kind, id, section: sectionName(sectionStore.sectionOf(x.key)), state,
+			name: labelText(x.label), kind, id, section: sectionName(sectionStore.sectionOf(x.key)), sectionId: sectionStore.sectionOf(x.key) || null, state,
 			address: running ? (live.name.get(id) || null) : null,
 			archived: !!x.archived, self: !!fromSid && id === fromSid,
 		};
@@ -5880,13 +6012,40 @@ function register(context) {
 		throw new Error(`no chat called "${q}" in the list`);
 	};
 	// undefined: the asking chat's section; null: no section; a name: that one.
+	// A section inside another is named by its path ("SIDEPROJECTS/ZENCNC") or,
+	// when no other section has the same name, by its own name.
 	const sectionFor = (value, fromSid) => {
 		if (value === null) return null;
 		if (value === undefined) return fromSid ? sectionStore.sectionOf(`claude:${fromSid}`) : null;
-		const want = String(value).trim().toLowerCase();
-		const sec = sectionStore.state.sections.find((s) => s.name.trim().toLowerCase() === want);
-		if (!sec) throw new Error(`no section called "${value}"; the sections are: ${sectionStore.state.sections.map((s) => s.name).join(', ') || 'none'}`);
-		return sec.id;
+		return sectionByName(value);
+	};
+	const pathKey = (text) => String(text || '').split('/').map((p) => p.replace(/\s+/g, ' ').trim().toLowerCase()).filter(Boolean).join('/');
+	// A name the path lookup can use: no "/", and no second section of the
+	// same name beside it.
+	const sectionNameProblem = (value, parentId, exceptId = null) => {
+		const name = String(value || '').replace(/\s+/g, ' ').trim();
+		if (name.includes('/')) return 'A section name cannot hold "/": it separates the sections in a path.';
+		const twin = sectionStore.childrenOf(parentId).find((s) => s.id !== exceptId && s.name.toLowerCase() === name.toLowerCase());
+		return twin ? `${parentId ? sectionName(parentId) : 'The top level'} holds a section called "${twin.name}" already.` : null;
+	};
+	const refuseSectionName = (name, parentId, exceptId = null) => {
+		const problem = sectionNameProblem(name, parentId, exceptId);
+		if (problem) vscode.window.showWarningMessage(problem);
+		return !!problem;
+	};
+	const sectionByName = (value) => {
+		const want = pathKey(value);
+		const all = sectionStore.inTreeOrder().map((x) => x.sec);
+		const byPath = all.filter((s) => pathKey(sectionStore.pathOf(s.id)) === want);
+		const hits = byPath.length ? byPath : all.filter((s) => pathKey(s.name) === want);
+		if (hits.length === 1) return hits[0].id;
+		// Sections a click named alike side by side: no path tells them
+		// apart, so the first in the order wins, as before sections nested.
+		if (byPath.length > 1) return byPath[0].id;
+		const byId = all.find((s) => s.id === String(value).trim());
+		if (byId) return byId.id;
+		if (hits.length > 1) throw new Error(`several sections are called "${value}": ${hits.map((s) => sectionStore.pathOf(s.id)).join(', ')}; name one by its path`);
+		throw new Error(`no section called "${value}"; the sections are: ${all.map((s) => sectionStore.pathOf(s.id)).join(', ') || 'none'}`);
 	};
 
 	// A new Claude chat for an agent, opened exactly like the New Claude Chat
@@ -6229,7 +6388,7 @@ function register(context) {
 		const until = it.status === 'open' ? archiveItems.holdUntil(it, now) : 0;
 		return {
 			id: it.id, status: it.status, kind: it.kind === 'question' ? 'question' : 'task', text: it.text, context: it.context || null,
-			date: it.date || null, chat: it.chat || it.key, section: it.section || null,
+			date: it.date || null, chat: it.chat || it.key, section: (it.sectionId && sectionName(it.sectionId)) || it.section || null,
 			heldUntil: until ? new Date(until).toISOString().slice(0, 10) : null,
 			closedAt: it.closedAt || null, closedBy: it.closedBy || null, closedWhy: it.closedWhy || null,
 			...(it.noAutoClose ? { reopened: true } : {}),
@@ -6323,10 +6482,63 @@ function register(context) {
 		if (req.op === 'list') {
 			const chats = await listed();
 			const live = liveSessionIds();
+			const order = sectionStore.inTreeOrder();
 			return {
-				sections: sectionStore.state.sections.map((s) => s.name),
+				// Paths, parents first; a list without nested sections reads as before.
+				sections: order.map(({ sec }) => sectionStore.pathOf(sec.id)),
+				tree: order.map(({ sec, depth }) => ({ id: sec.id, name: sec.name, path: sectionStore.pathOf(sec.id), parent: sec.parent || null, depth })),
 				chats: chats.map((x) => describeChat(x, live, fromSid)),
 			};
+		}
+		// Sections for an agent: make one (inside another with parent), move
+		// one into another or to the top level, rename one, or delete one that
+		// holds no chat of the list any more.
+		if (req.op === 'section') {
+			const clean = (text) => String(text || '').replace(/\s+/g, ' ').trim();
+			const sameNameIn = (parentId, name, except = null) => sectionStore.childrenOf(parentId).find((s) => s.id !== except && s.name.toLowerCase() === name.toLowerCase());
+			const done = (id, extra = {}) => { provider.refresh(); return { action: args.action, section: sectionName(id), ...extra }; };
+			if (args.action === 'new') {
+				const name = clean(args.name);
+				if (!name || name.includes('/')) throw new Error('a section needs a name without "/"');
+				const parentId = args.parent ? sectionByName(args.parent) : null;
+				if (sameNameIn(parentId, name)) throw new Error(`${parentId ? sectionName(parentId) : 'the top level'} holds a section called "${name}" already`);
+				const id = sectionStore.newSection(name, parentId);
+				log(`agent chat: new section ${sectionName(id)}`);
+				return done(id);
+			}
+			const id = sectionByName(args.section);
+			const sec = sectionStore.byId(id);
+			if (args.action === 'move') {
+				const parentId = args.parent ? sectionByName(args.parent) : null;
+				if (!args.parent && !args.top) throw new Error('section move needs --parent or --top');
+				if (parentId && sectionStore.isWithin(parentId, id)) throw new Error(`${sectionName(parentId)} lies inside ${sectionName(id)}; a section cannot go into itself or a section inside it`);
+				if ((sec.parent || null) === parentId) return done(id, { already: true });
+				if (sameNameIn(parentId, sec.name, id)) throw new Error(`${parentId ? sectionName(parentId) : 'the top level'} holds a section called "${sec.name}" already`);
+				const from = sectionName(id);
+				if (parentId) sectionStore.nest(id, parentId); else sectionStore.moveToEnd(id);
+				log(`agent chat: moved the section ${from} to ${sectionName(id)}`);
+				return done(id, { from });
+			}
+			if (args.action === 'rename') {
+				const name = clean(args.name);
+				if (!name || name.includes('/')) throw new Error('a section needs a name without "/"');
+				if (sameNameIn(sec.parent || null, name, id)) throw new Error(`${sec.parent ? sectionName(sec.parent) : 'the top level'} holds a section called "${name}" already`);
+				const from = sectionName(id);
+				sectionStore.rename(id, name);
+				return done(id, { from });
+			}
+			if (args.action === 'delete') {
+				const inIt = (await provider.currentListing()).filter((x) => x.key && sectionStore.sectionOf(x.key) === id);
+				const live = inIt.filter((x) => !x.archived);
+				if (live.length) throw new Error(`${sectionName(id)} still holds ${live.map((x) => `"${labelText(x.label)}"`).join(', ')}; archive or move ${live.length === 1 ? 'that chat' : 'those chats'} first`);
+				const name = sectionName(id);
+				const inner = sectionStore.childrenOf(id).length;
+				sectionStore.remove(id);
+				provider.refresh();
+				log(`agent chat: deleted the section ${name} (${inIt.length} archived chat(s), ${inner} section(s) inside)`);
+				return { action: 'delete', section: name, archived: inIt.length, inner };
+			}
+			throw new Error(`unknown section command "${args.action}"`);
 		}
 		if (req.op === 'new') return newChatForAgent(args, fromSid, Number(req.at) || 0);
 		if (req.op === 'rename') {
@@ -6750,7 +6962,9 @@ function register(context) {
 			const sectionId = sectionIdOf(item);
 			if (!sectionId) return;
 			const name = sectionName(sectionId);
-			const inSection = (await provider.currentListing()).filter((x) => x.key && !x.archived && sectionStore.sectionOf(x.key) === sectionId);
+			// The sections inside it count too: Archive All empties the whole folder.
+			const family = new Set(sectionStore.familyOf(sectionId));
+			const inSection = (await provider.currentListing()).filter((x) => x.key && !x.archived && family.has(sectionStore.sectionOf(x.key)));
 			const live = liveSessionIds();
 			const busy = inSection.filter((x) => workingState(x.row, live));
 			const idle = inSection.filter((x) => !busy.includes(x));
@@ -6763,7 +6977,7 @@ function register(context) {
 				busy.length ? `${busy.length} chat${busy.length === 1 ? ' that is' : 's that are'} still working will stay in the list.` : null,
 				collectOpenItemsOn() ? 'Their open questions and follow-ups are collected in the background.' : null,
 			].filter(Boolean).join(' ');
-			const answer = await vscode.window.showWarningMessage(`Archive ${idle.length} chat${idle.length === 1 ? '' : 's'} in ${name}?`, { modal: true, detail: detail || undefined }, go);
+			const answer = await vscode.window.showWarningMessage(`Archive ${idle.length} chat${idle.length === 1 ? '' : 's'} in ${name}${family.size > 1 ? ' and the sections inside it' : ''}?`, { modal: true, detail: detail || undefined }, go);
 			if (answer !== go) return;
 			archiveChats(idle.map((x) => x.key), idle);
 			log(`archive: ${idle.length} chat(s) of section ${sectionId} archived`);
@@ -6874,26 +7088,68 @@ function register(context) {
 		}),
 
 		vscode.commands.registerCommand('openEditorsTools.newSection', async () => {
-			const name = await vscode.window.showInputBox({ prompt: 'Section name', placeHolder: 'e.g. DHL, Slopes, Research' });
+			const name = await vscode.window.showInputBox({ prompt: 'Section name', placeHolder: 'e.g. DHL, Slopes, Research', validateInput: (v) => sectionNameProblem(v, null) });
 			const trimmed = (name || '').trim();
-			if (!trimmed) return;
+			if (!trimmed || refuseSectionName(trimmed, null)) return;
 			sectionStore.newSection(trimmed);
 			provider.refresh();
+		}),
+
+		// A section inside the one right-clicked, last among its sections.
+		vscode.commands.registerCommand('openEditorsTools.newSectionInside', async (item) => {
+			const parentId = sectionIdOf(item);
+			if (!parentId) return;
+			const name = await vscode.window.showInputBox({ prompt: `Section inside ${sectionName(parentId)}`, placeHolder: 'e.g. ZENCNC, Leads, Research', validateInput: (v) => sectionNameProblem(v, parentId) });
+			const trimmed = (name || '').trim();
+			if (!trimmed || refuseSectionName(trimmed, parentId)) return;
+			sectionStore.newSection(trimmed, parentId);
+			provider.refresh();
+		}),
+
+		// The keyboard route to what dragging a section does: into another
+		// section, or back to the top level. A section never goes into itself
+		// or a section inside it.
+		vscode.commands.registerCommand('openEditorsTools.moveSectionTo', async (item) => {
+			const id = sectionIdOf(item);
+			if (!id) return;
+			const sec = sectionStore.byId(id);
+			const options = sectionStore.inTreeOrder()
+				.filter(({ sec: s }) => !sectionStore.isWithin(s.id, id) && s.id !== sec.parent)
+				.map(({ sec: s }) => ({ label: s.name, description: s.parent ? `in ${sectionStore.pathOf(s.parent)}` : undefined, id: s.id }));
+			if (sec.parent) options.unshift({ label: '$(arrow-up) Top level', id: null, alwaysShow: true });
+			if (!options.length) { vscode.window.showInformationMessage(`There is no other section to move ${sec.name} into.`); return; }
+			const pick = await vscode.window.showQuickPick(options, { placeHolder: `Move ${sectionName(id)} into a section` });
+			if (!pick) return;
+			const moved = pick.id ? sectionStore.nest(id, pick.id) : sectionStore.moveToEnd(id);
+			if (moved) provider.refresh();
+		}),
+		vscode.commands.registerCommand('openEditorsTools.moveSectionToTop', async (item) => {
+			const id = sectionIdOf(item);
+			if (id && sectionStore.moveToEnd(id)) provider.refresh();
+		}),
+		vscode.commands.registerCommand('openEditorsTools.moveSectionUp', async (item) => {
+			const id = sectionIdOf(item);
+			if (id && sectionStore.shift(id, -1)) provider.refresh();
+		}),
+		vscode.commands.registerCommand('openEditorsTools.moveSectionDown', async (item) => {
+			const id = sectionIdOf(item);
+			if (id && sectionStore.shift(id, 1)) provider.refresh();
 		}),
 
 		vscode.commands.registerCommand('openEditorsTools.renameSection', async (item) => {
 			const id = item && item.sectionId;
 			const sec = sectionStore.state.sections.find((x) => x.id === id);
 			if (!sec) return;
-			const name = await vscode.window.showInputBox({ prompt: 'Section name', value: sec.name });
+			const name = await vscode.window.showInputBox({ prompt: 'Section name', value: sec.name, validateInput: (v) => sectionNameProblem(v, sec.parent || null, id) });
 			const trimmed = (name || '').trim();
-			if (!trimmed || trimmed === sec.name) return;
+			if (!trimmed || trimmed === sec.name || refuseSectionName(trimmed, sec.parent || null, id)) return;
 			sectionStore.rename(id, trimmed);
 			provider.refresh();
 		}),
 
 		// The chats are not touched: deleting a folder only releases what was
-		// filed in it, and every chat returns to the history list.
+		// filed in it, and every chat returns to the history list. The sections
+		// inside it move up one level, with their chats.
 		vscode.commands.registerCommand('openEditorsTools.deleteSection', async (item) => {
 			const id = item && item.sectionId;
 			const sec = sectionStore.state.sections.find((x) => x.id === id);
@@ -6907,7 +7163,7 @@ function register(context) {
 		vscode.commands.registerCommand('openEditorsTools.moveChatToSection', async (item) => {
 			const key = item && item.rowKey;
 			if (!key) return;
-			const options = sectionStore.state.sections.map((sec) => ({ label: sec.name, id: sec.id }));
+			const options = sectionStore.inTreeOrder().map(({ sec }) => ({ label: sec.name, description: sec.parent ? `in ${sectionStore.pathOf(sec.parent)}` : undefined, id: sec.id }));
 			options.push({ label: '$(close) No section', id: null, alwaysShow: true });
 			const pick = await vscode.window.showQuickPick(options, { placeHolder: 'Move this chat to a section' });
 			if (!pick) return;

@@ -3,7 +3,7 @@
   "displayName": "Agent View",
   "description": "One panel for every Claude Code, Codex and Antigravity chat: live status, context, cost, running subagents and account usage.",
   "publisher": "tuscheteam",
-  "version": "0.16.23",
+  "version": "0.16.24",
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -514,6 +514,11 @@
         "icon": "$(new-folder)"
       },
       {
+        "command": "openEditorsTools.newSectionInside",
+        "title": "New Section Inside…",
+        "category": "Agent View"
+      },
+      {
         "command": "openEditorsTools.newChatInSection",
         "title": "New Chat in Section…",
         "category": "Agent View",
@@ -553,6 +558,26 @@
       {
         "command": "openEditorsTools.deleteSection",
         "title": "Delete Section",
+        "category": "Agent View"
+      },
+      {
+        "command": "openEditorsTools.moveSectionTo",
+        "title": "Move Section to…",
+        "category": "Agent View"
+      },
+      {
+        "command": "openEditorsTools.moveSectionToTop",
+        "title": "Move to Top Level",
+        "category": "Agent View"
+      },
+      {
+        "command": "openEditorsTools.moveSectionUp",
+        "title": "Move Up",
+        "category": "Agent View"
+      },
+      {
+        "command": "openEditorsTools.moveSectionDown",
+        "title": "Move Down",
         "category": "Agent View"
       },
       {
@@ -868,6 +893,34 @@
         {
           "command": "openEditorsTools.forkChat",
           "when": "false"
+        },
+        {
+          "command": "openEditorsTools.newSectionInside",
+          "when": "false"
+        },
+        {
+          "command": "openEditorsTools.moveSectionTo",
+          "when": "false"
+        },
+        {
+          "command": "openEditorsTools.moveSectionToTop",
+          "when": "false"
+        },
+        {
+          "command": "openEditorsTools.moveSectionUp",
+          "when": "false"
+        },
+        {
+          "command": "openEditorsTools.moveSectionDown",
+          "when": "false"
+        },
+        {
+          "command": "openEditorsTools.renameSection",
+          "when": "false"
+        },
+        {
+          "command": "openEditorsTools.deleteSection",
+          "when": "false"
         }
       ],
       "webview/context": [
@@ -935,43 +988,68 @@
         },
         {
           "command": "openEditorsTools.newChatInSection",
-          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection)$/",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection|chatSectionInner)$/",
           "group": "inline@1"
         },
         {
           "command": "openEditorsTools.newClaudeChatInSection",
-          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection)$/",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection|chatSectionInner)$/",
           "group": "1_new@1"
         },
         {
           "command": "openEditorsTools.newAntigravityChatInSection",
-          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection)$/",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection|chatSectionInner)$/",
           "group": "1_new@2"
         },
         {
           "command": "openEditorsTools.newCodexChatInSection",
-          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection)$/",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection|chatSectionInner)$/",
           "group": "1_new@3"
         },
         {
           "command": "openEditorsTools.newRemoteChatInSection",
-          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection)$/",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection|chatSectionInner)$/",
           "group": "1_new@4"
         },
         {
           "command": "openEditorsTools.renameSection",
-          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection)$/",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection|chatSectionInner)$/",
           "group": "section@1"
         },
         {
           "command": "openEditorsTools.deleteSection",
-          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection)$/",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection|chatSectionInner)$/",
           "group": "section@2"
         },
         {
           "command": "openEditorsTools.archiveSection",
-          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection)$/",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection|chatSectionInner)$/",
           "group": "section@3"
+        },
+        {
+          "command": "openEditorsTools.newSectionInside",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection|chatSectionInner)$/",
+          "group": "2_sections@1"
+        },
+        {
+          "command": "openEditorsTools.moveSectionTo",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection|chatSectionInner)$/",
+          "group": "2_sections@2"
+        },
+        {
+          "command": "openEditorsTools.moveSectionToTop",
+          "when": "view == openEditorsTools.chats && viewItem == chatSectionInner",
+          "group": "2_sections@3"
+        },
+        {
+          "command": "openEditorsTools.moveSectionUp",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection|chatSectionInner)$/",
+          "group": "2_sections@4"
+        },
+        {
+          "command": "openEditorsTools.moveSectionDown",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(chatSection|chatSectionInner)$/",
+          "group": "2_sections@5"
         },
         {
           "command": "openEditorsTools.openItemDone",

@@ -513,7 +513,8 @@ section Tom worked in.
   state comes from `stateOf()` with Claude Code's registry status. `list` gets every chat with its
   `archived` flag, and the tool drops the archived ones unless `--archived` is given.
 - **Section.** Without `--section` the new chat goes to the requester's section; a name is matched
-  without regard to case; a missing section is refused with the list of sections.
+  without regard to case; a missing section is refused with the list of sections. Since 0.16.24 a
+  section inside another one is named by its path (see "Sections inside sections").
 - **Limits.** A rename of a running chat changes Agent View's name and the transcript title, but not
   the registry name, so the chat keeps its old address until it is reopened; `list` prints both. A
   chat started with Claude Code's own buttons in another window during the second or two of a start
@@ -667,6 +668,51 @@ user's go. Three causes, each with its own fix.
   and `closedWhy`, and `items list` prints both.
 - **Tests.** `tests/archiveitemstest.js` (cases t to y) and `tests/agentchatstest.js` (case 16);
   Claude, `gh` and `git` are stand-in processes.
+
+### Sections inside sections (0.16.24)
+
+- **State.** Each entry of `sectionStore.state.sections` carries `parent` (null at the top level).
+  The array stays flat; its order is the order among the sections of one parent. `load()` puts a
+  section back at the top level when its parent is gone, is itself, or closes a ring of sections
+  inside each other: such a section is reached from the top by nothing, and its chats would vanish
+  with it. A window running an older Agent View drops `parent` on its next save.
+- **Tree.** Only top-level sections go to the root; every other section node sits once in its
+  parent's `subagentItems`, after the "N open items" group and before the chats, with
+  `parentItem` set like a chat's. Ids stay `section:<id>`, so a moved section keeps its
+  open-or-closed state; the move changes the tree's shape, and `_patch` falls back to a root
+  render. A nested section has `contextValue` `chatSectionInner`, which only **Move to Top Level**
+  tells apart. The description counts its own chats ("empty" only with no chats and no sections
+  inside), the sections inside it, and the open items of it and all sections inside it. Each item
+  is listed only in its own section's group, so the sum on a parent is the only place it counts
+  twice, as a total.
+- **Drop.** A section dropped on a section, or on any row inside one (`sectionOfTarget` walks up
+  `parentItem`), goes inside it, last (`nest`). A drop on any row below the sections (a chat, the
+  loose open items, the archived chats) or on empty space takes it to the top level, last
+  (`moveToEnd`). A drop on itself or on a section inside it is refused (`isWithin`). A section or a
+  chat dragged together with a section around it stays where it is in that one. The order among
+  neighbours changes through **Move Up** and **Move Down** (`shift`): VS Code tells a drop which
+  row it landed on, not above or below it, so one gesture cannot both nest and reorder.
+- **Delete and archive.** `remove()` moves the sections directly inside the deleted one up to its
+  own parent. **Archive All Chats in Section** takes the chats of every section inside it too
+  (`familyOf`), and its question says so.
+- **Selection.** A chat whose section sits inside a closed section marks the outermost closed
+  section row: `reveal()` opens every row above its target, so revealing the chat or the inner
+  section would open the section the user closed.
+- **For agents.** `sectionName()` is the path ("SIDEPROJECTS / ZENCNC"); for top-level sections it
+  is the name, so answers and stored open items of flat lists read as before. `--section` takes a
+  path (slashes, spaces around them and case do not matter), a name only one section has, or a
+  section id; a name sections in different places share is refused with the paths, and of
+  sections with the same path the first in the order wins, as before sections nested. **New
+  Section**, **New Section Inside…** and **Rename Section** refuse "/" and a second section of the
+  same name beside it, as the agent commands do. `items list` names an item's section by its path
+  now and falls back to the name stored at archive time when the section is gone. `list` sends
+  `sections` as paths in tree order, `tree` with id, parent and depth, and `sectionId` per chat;
+  the tool indents by depth and matches chats by id. `chats.mjs section new | move | rename |
+  delete` refuse a name with "/", a second section of the same name in one parent, a move into
+  itself or a section inside it, and a delete while a chat of the list (not archived) sits in the
+  section.
+- **Tests.** `tests/sectionnesttest.js` (store, tree, drop, commands, selection),
+  `tests/sectionstest.js` case o5, and `tests/agentchatstest.js` (the section commands).
 
 ## Most-recent-first ordering
 

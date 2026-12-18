@@ -94,6 +94,18 @@ rename or delete it; deleting a section puts its chats back in the history and
 touches nothing else. A section outlives its chats: close a chat and reopen it
 and it returns to its section.
 
+Sections can hold sections. **New Section Inside…** (right-click a section)
+makes one inside it. Drag a section onto another section, or onto any row
+inside it, and it moves in with its chats and the sections inside it; drag it
+onto the chat list below the sections and it goes back to the top level.
+**Move Section to…** and **Move to Top Level** do the same from the keyboard,
+and **Move Up** and **Move Down** change the order among its neighbours. A
+section shows the open items of its own chats; a section with sections inside
+also says how many it holds and what all of them together left open. Deleting
+a section moves the sections inside it up one level. **Archive All Chats in
+Section** on such a section archives the chats of the sections inside it too,
+and says so before it starts.
+
 VS Code's tree for the list can break: stale rows sit over a black gap, and a
 click answers "Actual command not found". Agent View notices when the list
 stops loading its child rows, or when it cannot select the open chat, and
@@ -120,6 +132,10 @@ node ~/.claude/agent-view/chats.mjs fork --chat "<name or id>" [--name "<name>"]
 node ~/.claude/agent-view/chats.mjs items list [--open] [--all]
 node ~/.claude/agent-view/chats.mjs items done <id> | dismiss <id> | reopen <id>
 node ~/.claude/agent-view/chats.mjs items recheck [--dry-run]
+node ~/.claude/agent-view/chats.mjs section new --name "<name>" [--parent "<section>"]
+node ~/.claude/agent-view/chats.mjs section move --section "<section>" (--parent "<section>" | --top)
+node ~/.claude/agent-view/chats.mjs section rename --section "<section>" --name "<new name>"
+node ~/.claude/agent-view/chats.mjs section delete --section "<section>"
 ```
 
 - **new** opens a normal Claude tab, the same one **New Claude Chat** opens,
@@ -128,8 +144,18 @@ node ~/.claude/agent-view/chats.mjs items recheck [--dry-run]
   tab you were on stays in front. The new chat waits for its first message; the
   answer names the address the master sends it to with SendMessage.
 - **list** shows the chats by section with the names you see, and next to each
-  the address other chats reach it under. Archived chats are left out, as in
+  the address other chats reach it under. A section inside another one is
+  listed below it, indented. Archived chats are left out, as in
   the panel; `--archived` lists them too, marked as archived.
+- **--section** names a section by its name. A section inside another one is
+  named by its path, `"SIDEPROJECTS/ZENCNC"`, or by its own name when no other
+  section has that name; a name two sections share is refused with both paths.
+- **section** makes, moves, renames and deletes sections. `section move` puts
+  a section into another one (`--parent`) or back to the top level (`--top`),
+  with its chats and the sections inside it; a section never goes into itself
+  or a section inside it. `section delete` removes a section that holds no
+  chat of the list any more: its archived chats then belong to no section, and
+  the sections inside it move up one level.
 - **rename** and **move** do what **Rename Chat…** and **Move to Section…** do.
 - **archive** does what **Archive** does, digest and open items included when
   that setting is on. A Claude or Antigravity chat that is working, waits for

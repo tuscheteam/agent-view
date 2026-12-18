@@ -20,6 +20,10 @@
 //   node chats.mjs items list [--open] [--all]
 //   node chats.mjs items done <id> | dismiss <id> | reopen <id>
 //   node chats.mjs items recheck [--dry-run]
+//   node chats.mjs section new --name "<name>" [--parent "<section>"]
+//   node chats.mjs section move --section "<section>" (--parent "<section>" | --top)
+//   node chats.mjs section rename --section "<section>" --name "<new name>"
+//   node chats.mjs section delete --section "<section>"
 //
 // items is the list of open items in the Chats view: what archived chats left
 // open. list shows this workspace's items with their ids, closed ones with
@@ -31,6 +35,16 @@
 // pull requests and releases, what other chats wrote) and closes what is
 // settled; it also runs by itself after each archived chat. --dry-run only
 // says what it would close. Exit 4 when the recheck still runs after 4 minutes.
+//
+// Sections can sit inside sections. A section inside another one is named
+// by its path, "SIDEPROJECTS/ZENCNC", or by its own name when no other
+// section has that name; list shows the sections inside a section indented
+// below it. section new makes one (inside --parent), section move puts one
+// into another (--parent) or back to the top level (--top), with its chats
+// and the sections inside it. section delete removes a section that holds
+// no chat of the list any more: its archived chats then belong to no
+// section, and the sections inside it move up one level. Agent View 0.16.24
+// or later answers these.
 //
 // archive does what the Archive click in the Chats view does. A chat that
 // works, or that waits for an answer, stays; a chat never archives itself.
@@ -56,7 +70,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 const PROTOCOL = 1;
-const TIMEOUT_MS = { items: 20000, list: 20000, new: 60000, 'new-antigravity': 60000, rename: 20000, move: 20000, archive: 20000, send: 30000, read: 20000, fork: 180000 };
+const TIMEOUT_MS = { items: 20000, list: 20000, new: 60000, 'new-antigravity': 60000, rename: 20000, move: 20000, archive: 20000, section: 20000, send: 30000, read: 20000, fork: 180000 };
 // wait asks for the chat's state this often, and wants the same answer
 // twice: a message queued behind a turn starts a moment after that turn ends.
 const WAIT_POLL_MS = 5000;
@@ -85,6 +99,11 @@ function usage(message) {
 		'  node chats.mjs items list [--open] [--all]                           (the open items of archived chats)',
 		'  node chats.mjs items done <id> | dismiss <id> | reopen <id>',
 		'  node chats.mjs items recheck [--dry-run]                             (close what got settled since)',
+		'  node chats.mjs section new --name "<name>" [--parent "<section>"]',
+		'  node chats.mjs section move --section "<section>" (--parent "<section>" | --top)',
+		'  node chats.mjs section rename --section "<section>" --name "<new name>"',
+		'  node chats.mjs section delete --section "<section>"                  (a section whose chats are all archived)',
+		'  a section inside another one: "SIDEPROJECTS/ZENCNC", or its own name when no other section has it',
 		'  add --json for the raw answer',
 		'',
 	].join('\n'));
@@ -94,7 +113,7 @@ function usage(message) {
 function parseArgs(argv) {
 	const op = argv[0];
 	const opts = { json: false };
-	// What follows items without dashes: its command and an item's id.
+	// What follows items or section without dashes: its command and an item's id.
 	const rest = [];
 	for (let i = 1; i < argv.length; i++) {
 		const a = argv[i];
@@ -104,8 +123,9 @@ function parseArgs(argv) {
 		else if (a === '--open') opts.open = true;
 		else if (a === '--all') opts.all = true;
 		else if (a === '--dry-run') opts.dryRun = true;
-		else if (op === 'items' && !a.startsWith('--')) rest.push(a);
-		else if (['--name', '--section', '--chat', '--kind', '--model', '--message-file', '--last', '--until', '--timeout'].includes(a)) {
+		else if (a === '--top') opts.top = true;
+		else if ((op === 'items' || op === 'section') && !a.startsWith('--')) rest.push(a);
+		else if (['--name', '--section', '--parent', '--chat', '--kind', '--model', '--message-file', '--last', '--until', '--timeout'].includes(a)) {
 			if (i + 1 >= argv.length) usage(`${a} needs a value`);
 			opts[a.slice(2).replace(/-(\w)/g, (_, c) => c.toUpperCase())] = argv[++i];
 		} else usage(`unknown argument ${a}`);
@@ -206,13 +226,17 @@ function describe(chat) {
 function printList(answer) {
 	const chats = answer.chats || [];
 	const width = Math.min(48, Math.max(12, ...chats.map((c) => String(c.name).length + 2)));
-	const sections = answer.sections || [];
 	const lines = [];
-	for (const sec of sections) {
-		lines.push(`Section ${sec}`);
-		const inSec = chats.filter((c) => c.section === sec);
-		if (!inSec.length) lines.push('  (empty)');
-		for (const c of inSec) lines.push(`  ${pad(c.name, width)}${describe(c)}`);
+	// A window from 0.16.24 on sends the sections as a tree: a section inside
+	// another one is listed below it, indented, and its chats below that.
+	const tree = Array.isArray(answer.tree) ? answer.tree : (answer.sections || []).map((name) => ({ id: null, name, path: name, depth: 0 }));
+	for (const sec of tree) {
+		const indent = '  '.repeat(sec.depth || 0);
+		lines.push(`${indent}Section ${sec.name}`);
+		const inSec = chats.filter((c) => (sec.id && c.sectionId !== undefined ? c.sectionId === sec.id : c.section === sec.path));
+		const inner = tree.some((t) => t.parent && t.parent === sec.id);
+		if (!inSec.length && !inner) lines.push(`${indent}  (empty)`);
+		for (const c of inSec) lines.push(`${indent}  ${pad(c.name, width)}${describe(c)}`);
 	}
 	const loose = chats.filter((c) => !c.section);
 	if (loose.length) {
@@ -269,7 +293,7 @@ function printItems(a) {
 }
 
 const { op, opts, rest } = parseArgs(process.argv.slice(2));
-if (!op || !['list', 'new', 'send', 'read', 'wait', 'rename', 'move', 'archive', 'fork', 'items'].includes(op)) usage(op ? `unknown command ${op}` : null);
+if (!op || !['list', 'new', 'send', 'read', 'wait', 'rename', 'move', 'archive', 'fork', 'items', 'section'].includes(op)) usage(op ? `unknown command ${op}` : null);
 
 // The text of --message-file: a file, or - for standard input.
 function messageFrom(file) {
@@ -283,7 +307,7 @@ function messageFrom(file) {
 const allowed = {
 	list: ['archived'], new: ['name', 'section', 'noSection', 'kind', 'model', 'messageFile'], send: ['chat', 'messageFile'],
 	read: ['chat', 'last'], wait: ['chat', 'until', 'timeout'], rename: ['chat', 'name'], move: ['chat', 'section', 'noSection'], archive: ['chat'],
-	fork: ['chat', 'name', 'section', 'noSection', 'messageFile'], items: ['open', 'all', 'dryRun'],
+	fork: ['chat', 'name', 'section', 'noSection', 'messageFile'], items: ['open', 'all', 'dryRun'], section: ['name', 'section', 'parent', 'top'],
 };
 for (const key of Object.keys(opts)) {
 	if (key === 'json' || allowed[op].includes(key)) continue;
@@ -365,6 +389,18 @@ if (op === 'items') {
 	if (opts.open) args.open = true;
 	if (opts.all) args.all = true;
 	if (opts.dryRun) args.dryRun = true;
+}
+if (op === 'section') {
+	const action = rest[0];
+	if (!['new', 'move', 'rename', 'delete'].includes(action) || rest.length !== 1) usage('section knows: new, move, rename, delete');
+	const need = { new: ['name'], move: ['section'], rename: ['section', 'name'], delete: ['section'] }[action];
+	for (const key of need) if (!opts[key] || !opts[key].trim()) usage(`section ${action} needs --${key}`);
+	const fits = { new: ['name', 'parent'], move: ['section', 'parent', 'top'], rename: ['section', 'name'], delete: ['section'] }[action];
+	for (const key of ['name', 'section', 'parent', 'top']) if (opts[key] !== undefined && !fits.includes(key)) usage(`--${key} does not go with section ${action}`);
+	if (action === 'move' && !opts.parent === !opts.top) usage('section move needs --parent or --top, not both');
+	args = { action };
+	for (const key of ['name', 'section', 'parent']) if (opts[key]) args[key] = opts[key].trim();
+	if (opts.top) args.top = true;
 }
 // wait: the chat's state again and again, through read, until it is done
 // twice in a row, stopped without an answer twice in a row, asks a question,
@@ -464,5 +500,17 @@ if (op === 'fork') {
 	if (answer.kind === 'antigravity') process.stdout.write('Reach it with send, read and wait.\n');
 	else process.stdout.write(answer.address ? `SendMessage reaches it as "${answer.address}".\n` : 'Its process has no address yet; run list in a few seconds.\n');
 	if (answer.messageError) process.exit(6);
+}
+if (op === 'section') {
+	const a = answer;
+	if (a.action === 'new') process.stdout.write(`Made the section ${a.section}.\n`);
+	else if (a.action === 'move') process.stdout.write(a.already ? `${a.section} was there already.\n` : `Moved the section ${a.from} to ${a.section}.\n`);
+	else if (a.action === 'rename') process.stdout.write(`Renamed the section ${a.from} to ${a.section}.\n`);
+	else if (a.action === 'delete') {
+		const parts = [];
+		if (a.archived) parts.push(`${a.archived === 1 ? 'its archived chat belongs' : `its ${a.archived} archived chats belong`} to no section now`);
+		if (a.inner) parts.push(`${a.inner === 1 ? 'the section inside it moved' : `the ${a.inner} sections inside it moved`} up one level`);
+		process.stdout.write(`Deleted the section ${a.section}${parts.length ? `: ${parts.join(', and ')}` : ''}.\n`);
+	}
 }
 if (op === 'move') process.stdout.write(`Moved "${answer.name}" ${answer.section ? `to section ${answer.section}` : 'out of its section'}.\n`);
