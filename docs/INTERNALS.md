@@ -480,11 +480,38 @@ section Tom worked in.
   already gone (another window finished it and removed its claim) skips it. A `new` request older
   than 4 minutes when its turn comes is refused. Requests, answers and stray files older than
   10 minutes are removed.
-- **Answers from the live list.** `list`, `rename` and `move` build the list afresh
+- **Answers from the live list.** `list`, `rename`, `move` and `archive` build the list afresh
   (`provider.currentListing()`), because a hidden Chats view does not render. `--chat` matches an id
   or an id start of at least 8 characters, then a shown name (a tab label Claude Code shortened
   matches the full title), then an address. A string that is one chat's name and another chat's
   address is refused.
+- **Antigravity chats for agents.** The hub (`hub_<port>.json`) serves both
+  `product.v1.ConversationService` and `exa.language_server_pb.LanguageServerService`, checked on
+  2026-12-18 against Antigravity's language server 2.41.2 with own test conversations.
+  `CreateConversation` takes `title`, `projectId`, `model` (a `modelId` from
+  `GetCascadeModelConfigData`, such as `gemini-4-neon-high`) and `prompt: [{ text }]`; with a prompt
+  the conversation starts at once. `SendUserCascadeMessage` takes `cascadeId` (the conversation id),
+  `items: [{ text }]` and `deliveryStrategy: MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE`, which queues a
+  message behind a running turn; it answers in about 20 ms, before the turn runs. Field names came
+  from the protobuf descriptors inside `language_server.exe`. `read` parses
+  `brain/<id>/.system_generated/logs/transcript.jsonl` from its last 8 MB: answers are `MODEL` /
+  `PLANNER_RESPONSE` steps with text. A chat counts as answered when such a step follows the newest
+  `USER_INPUT` and is its last `MODEL` step: a progress note followed by tool steps is no answer.
+  Without a live hub nothing is "done", because the index then reads every chat as idle. An idle
+  chat without an answer is "stopped" (a cancelled turn, a model error). `wait` runs `read` every
+  5 s in the tool, by the chat's id after the first answer, and wants "done" or "stopped" twice in
+  a row, so a message queued behind a turn that just ended is not missed. `new --kind antigravity`
+  goes to the window as its own request `new-antigravity`, so a window from before 0.16.21 refuses
+  it instead of opening a Claude chat. A create call that timed out looks for a new conversation
+  under the same title before it reports a failure. The conversation is not opened in Antigravity's
+  window.
+- **Archive.** `archive` runs `archiveChats()`, the same function as the Archive click and Archive
+  Section: the key goes into `archivedChats` (this window's workspace state) and, with
+  `archive.collectOpenItems` on, the chat is queued for the archive worker. It refuses the requester
+  itself (`from.sessionId`) and a chat whose state is `running`, `question` or `background`. A
+  Claude chat whose tab sits in another window or the side panel shows here as `claude-closed`; its
+  state comes from `stateOf()` with Claude Code's registry status. `list` gets every chat with its
+  `archived` flag, and the tool drops the archived ones unless `--archived` is given.
 - **Section.** Without `--section` the new chat goes to the requester's section; a name is matched
   without regard to case; a missing section is refused with the list of sections.
 - **Limits.** A rename of a running chat changes Agent View's name and the transcript title, but not

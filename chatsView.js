@@ -16,7 +16,7 @@ const { AccountsViewProvider, NAMES_HIDDEN_CONTEXT, claudeExecutable } = require
 const accountsCore = require('./accounts');
 const { LeaderboardCache, DEFAULT_SUBAGENT_EXCLUDE, visibleRows } = require('./leaderboard');
 const { LeaderboardViewProvider, infoLines } = require('./leaderboardView');
-const { AntigravityIndex, AntigravityWorkspaceState, antigravityStateOf, antigravityDir } = require('./antigravity');
+const { AntigravityIndex, AntigravityWorkspaceState, antigravityStateOf, antigravityDir, transcriptFileOf, readReplies } = require('./antigravity');
 const agentRequests = require('./agentRequests');
 const archiveItems = require('./archiveItems');
 
@@ -5695,8 +5695,8 @@ function register(context) {
 	};
 
 	// ── Requests from agents (tools/chats.mjs) ──────────────────────────────
-	// A chat that steers other chats lists, opens, names and files chats
-	// through Agent View, so the names it uses are the names in this list.
+	// A chat that steers other chats lists, opens, names, files and archives
+	// chats through Agent View, so the names it uses are the names in this list.
 	const LISTED_KINDS = new Set(['claude', 'claude-closed', 'codex', 'codex-live', 'codex-closed', 'antigravity', 'remote']);
 	const labelText = (label) => String(typeof label === 'string' ? label : (label && label.label) || '');
 	const sectionName = (id) => { const sec = id && sectionStore.byId(id); return sec ? sec.name : null; };
@@ -5774,6 +5774,37 @@ function register(context) {
 		if (n) { watchOpenItems(); startArchiveWorker(); }
 		return n;
 	};
+	// What the Archive click does, for one chat or many, and for an agent too:
+	// the chats leave the list, and with the setting on they are queued for
+	// their digest and open items. Returns how many were queued.
+	const archiveChats = (keys, entries) => {
+		for (const key of keys) archivedChats.add(key);
+		const queued = collectOpenItemsOn() ? queueForOpenItems(entries) : 0;
+		provider.refresh();
+		return queued;
+	};
+	// Why a chat must stay in the list, or null: it works, waits for an answer,
+	// or waits for its background agents. A chat whose tab is in another window,
+	// in the side panel or in a terminal shows here as closed, and its row has
+	// no state: Claude Code's own status and its running agents and tasks give
+	// it, as for a tab row. Codex and remote rows carry no state.
+	const WORKING_STATES = new Set(['running', 'question', 'background']);
+	const workingState = (row, live) => {
+		if (!row) return null;
+		let state = row.state;
+		if (row.kind === 'claude-closed' && row.live && row.data && live) {
+			const id = rowIdOf(row);
+			state = stateOf(row.data, true, null, (live.status && live.status.get(id)) || null);
+			let subs = [];
+			let tasks = [];
+			try {
+				if (row.data.file) subs = subagentsFor(path.dirname(row.data.file), id).running;
+				tasks = liveBackgroundTasks(row.data, live.get(id), Date.now(), { pid: live.pid && live.pid.get(id) });
+			} catch (_) { /* the registry status alone */ }
+			state = withBackground(state, true, subs, tasks, row.data.lastReplyAt);
+		}
+		return WORKING_STATES.has(state) ? state : null;
+	};
 	const closeOpenItem = (item, status) => {
 		const it = item && item.openItem;
 		if (it && openItems.setStatus(it.id, status)) provider.refresh();
@@ -5827,10 +5858,15 @@ function register(context) {
 		const one = (hits) => (hits.length === 1 ? hits[0] : null);
 		const listOf = (hits) => hits.map((x) => `${labelText(x.label)} (${rowIdOf(x.row)})`).join(', ');
 		const byId = all.filter((x) => { const id = rowIdOf(x.row); return !!id && (id === q || (q.length >= 8 && id.startsWith(q))); });
-		const exact = all.filter((x) => titleKey(labelText(x.label)) === ql);
-		const byName = exact.length ? exact : all.filter((x) => titleMatches(titleKey(labelText(x.label)), q));
+		// A name an archived chat and a chat in the list share means the one in
+		// the list: an agent reuses the name of a chat it archived.
+		const inList = (hits) => { const kept = hits.filter((x) => !x.archived); return hits.length > 1 && kept.length ? kept : hits; };
+		const exact = inList(all.filter((x) => titleKey(labelText(x.label)) === ql));
+		const byName = exact.length ? exact : inList(all.filter((x) => titleMatches(titleKey(labelText(x.label)), q)));
 		const byAddress = all.filter((x) => { const id = rowIdOf(x.row); return !!id && titleKey(live.name.get(id) || '') === ql; });
 		if (one(byId)) return byId[0];
+		// The old chat still runs under the name; the new one got another address.
+		if (one(byName) && one(byAddress) && byName[0] !== byAddress[0] && byAddress[0].archived && !byName[0].archived) return byName[0];
 		if (one(byName) && one(byAddress) && byName[0] !== byAddress[0]) {
 			throw new Error(`"${q}" is the name of one chat and the address of another: ${listOf([byName[0], byAddress[0]])}; name one by its id`);
 		}
@@ -5925,9 +5961,119 @@ function register(context) {
 		return { sessionId: rec.sessionId, name, address: rec.name || null, section: sectionName(sectionId) };
 	});
 
+	// ── Antigravity chats for an agent ──────────────────────────────────────
+	// Antigravity's hub opens, feeds and reports on its conversations; the
+	// conversation is not opened in Antigravity's window, so Tom's screen stays.
+	const AGENT_MESSAGE_MAX_CHARS = 200000;
+	const agentText = (value, what) => {
+		const text = String(value || '');
+		if (!text.trim()) throw new Error(`${what} is empty`);
+		if (text.length > AGENT_MESSAGE_MAX_CHARS) throw new Error(`${what} has ${text.length} characters; at most ${AGENT_MESSAGE_MAX_CHARS} go through`);
+		return text;
+	};
+	const antigravityChat = async (query, op) => {
+		const x = await findChat(query);
+		if (x.row.kind === 'antigravity') return x;
+		const live = liveSessionIds();
+		const id = rowIdOf(x.row);
+		const address = id && live.name.get(id);
+		if (kindOf(x.row) === 'claude') throw new Error(`${op} reaches Antigravity chats; "${labelText(x.label)}" is a Claude chat${address ? `: SendMessage to "${address}"` : ''}`);
+		throw new Error(`${op} reaches Antigravity chats; "${labelText(x.label)}" is a ${kindOf(x.row)} chat`);
+	};
+	// The model as the picker names it, or its id; the hub takes the id.
+	const antigravityModel = async (wanted) => {
+		if (!wanted) return undefined;
+		const models = await provider.antigravity.models();
+		if (!models) throw new Error('the Antigravity hub did not list its models; try again');
+		const w = String(wanted).trim().toLowerCase();
+		const hit = models.find((m) => m.id.toLowerCase() === w) || models.find((m) => m.label.toLowerCase() === w);
+		if (!hit) throw new Error(`no Antigravity model "${wanted}"; the models are: ${models.map((m) => m.id).join(', ')}`);
+		return hit.id;
+	};
+	// The project a new conversation works in: the one of the newest
+	// Antigravity chat in its section (or, for no section, among the chats in
+	// no section), else the one open in Antigravity.
+	const antigravityProjectFor = (sectionId) => {
+		let best = null;
+		for (const [id, entry] of provider.antigravity.byId) {
+			if (!entry || !entry.projectId || entry.archived || entry.projectId === 'outside-of-project') continue;
+			if ((sectionStore.sectionOf(`antigravity:${id}`) || null) !== (sectionId || null)) continue;
+			if (!best || (entry.lastActivity || 0) > (best.lastActivity || 0)) best = entry;
+		}
+		if (best) return best.projectId;
+		const active = antigravityState.activeConversationId ? provider.antigravity.lookup(antigravityState.activeConversationId) : null;
+		return active && active.projectId ? active.projectId : undefined;
+	};
+	const newAntigravityForAgent = async (args, fromSid) => {
+		const name = String((args && args.name) || '').replace(/\s+/g, ' ').trim();
+		if (!name) throw new Error('a new chat needs a name');
+		if (name.length > 80) throw new Error('a chat name has at most 80 characters');
+		const sectionId = sectionFor(args.section, fromSid);
+		const prompt = args.message === undefined || args.message === null ? null : agentText(args.message, 'the first message');
+		const model = await antigravityModel(args.model);
+		// The project comes from the chats as they stand now.
+		await provider.antigravity.refresh().catch(() => {});
+		const known = new Set(provider.antigravity.byId.keys());
+		const startedAt = Date.now();
+		let id = await provider.antigravity.createConversation({ projectId: antigravityProjectFor(sectionId), title: name, model, prompt });
+		if (!id) {
+			// A hub that answered too late may have opened it all the same: a
+			// second try would start the work twice.
+			await provider.antigravity.refresh().catch(() => {});
+			const late = [...provider.antigravity.byId.values()].find((e) => !known.has(e.id) && e.title === name && (e.createTime || 0) >= startedAt - 5000);
+			if (late) id = late.id;
+		}
+		if (!id) throw new Error('the Antigravity hub did not open a conversation; is Antigravity running?');
+		if (sectionId) sectionStore.assign(`antigravity:${id}`, sectionId);
+		provider.antigravity.noteChange();
+		log(`agent chat: opened Antigravity "${name}" as ${id}${sectionId ? ` in ${sectionName(sectionId)}` : ''}${model ? ` on ${model}` : ''}${prompt ? ', first message sent' : ''}`);
+		provider.refresh();
+		return { kind: 'antigravity', id, name, section: sectionName(sectionId), model: model || null, started: !!prompt };
+	};
+	// What the tool shows of an Antigravity chat: its state, and its answers.
+	const antigravityReport = (x, last) => {
+		const entry = x.row.data || {};
+		const id = rowIdOf(x.row);
+		const read = readReplies(transcriptFileOf(id, provider.antigravity.dataDir()), last);
+		const running = entry.runState === 'RUN_STATE_RUNNING' || entry.runState === 'RUN_STATE_CANCELLING';
+		// Without a live hub every chat reads as idle: nothing is done then.
+		const hubAlive = !!provider.antigravity.hub;
+		const resting = hubAlive && !running && !entry.waitingQuestion;
+		return {
+			name: labelText(x.label), id, state: x.row.state || 'idle', runState: entry.runState || null,
+			hubAlive, question: !!entry.waitingQuestion, running,
+			// Done: no turn runs, nothing asks, and the newest message has its answer.
+			done: resting && read.answered,
+			// Its turn ended without an answer: cancelled, or a model error.
+			stopped: resting && !read.answered,
+			answered: read.answered, lastUserAt: read.lastUserAt || null, lastReplyAt: read.lastReplyAt || null,
+			replies: read.replies,
+		};
+	};
+
 	const handleAgentRequest = async (req) => {
 		const fromSid = req.from && req.from.sessionId ? String(req.from.sessionId) : null;
 		const args = req.args || {};
+		// Its own request name: a window from before 0.16.21 answers "unknown
+		// request" instead of opening a Claude chat.
+		if (req.op === 'new-antigravity') return newAntigravityForAgent(args, fromSid);
+		if (req.op === 'send') {
+			const x = await antigravityChat(args.chat, 'send');
+			const text = agentText(args.message, 'the message');
+			const before = x.row.data || {};
+			const wasRunning = before.runState === 'RUN_STATE_RUNNING' || before.runState === 'RUN_STATE_CANCELLING';
+			const failed = await provider.antigravity.sendMessage(rowIdOf(x.row), text);
+			if (failed) throw new Error(`${failed}. The message may have arrived all the same: read the chat before sending it again`);
+			provider.antigravity.noteChange();
+			provider.refresh();
+			log(`agent chat: sent ${text.length} characters to Antigravity "${labelText(x.label)}"${wasRunning ? ' (queued behind its running turn)' : ''}`);
+			return { name: labelText(x.label), id: rowIdOf(x.row), queued: wasRunning };
+		}
+		if (req.op === 'read') {
+			const x = await antigravityChat(args.chat, 'read');
+			const last = Math.min(50, Math.max(0, Math.floor(Number(args.last === undefined ? 1 : args.last) || 0)));
+			return antigravityReport(x, last);
+		}
 		if (req.op === 'list') {
 			const chats = await listed();
 			const live = liveSessionIds();
@@ -5957,6 +6103,23 @@ function register(context) {
 			sectionStore.assign(x.key, sectionId);
 			provider.refresh();
 			return { name: labelText(x.label), section: sectionName(sectionId) };
+		}
+		// The Archive click for an agent: a chat that works stays, and the
+		// asking chat never archives itself.
+		if (req.op === 'archive') {
+			const x = await findChat(args.chat);
+			const name = labelText(x.label);
+			const id = rowIdOf(x.row);
+			if (fromSid && id === fromSid) throw new Error(`"${name}" is the chat that asks; a chat never archives itself`);
+			if (x.archived) return { name, id, already: true, collecting: false };
+			const working = workingState(x.row, liveSessionIds());
+			if (working) {
+				const why = working === 'question' ? 'waits for an answer' : working === 'background' ? 'waits for its background agents' : 'is still working';
+				throw new Error(`"${name}" ${why}; it stays in the list. Archive it once it is idle`);
+			}
+			const queued = archiveChats([x.key], [x]);
+			log(`agent chat: archived "${name}" (${x.key})${queued ? ', queued for its digest' : ''}`);
+			return { name, id, already: false, collecting: queued > 0 };
 		}
 		throw new Error(`unknown request "${req.op}"`);
 	};
@@ -6301,9 +6464,7 @@ function register(context) {
 		vscode.commands.registerCommand('openEditorsTools.archiveChat', async (item) => {
 			const key = item && item.rowKey;
 			if (!key) return;
-			archivedChats.add(key);
-			if (collectOpenItemsOn()) queueForOpenItems((provider.listing || []).filter((x) => x.key === key));
-			provider.refresh();
+			archiveChats([key], (provider.listing || []).filter((x) => x.key === key));
 		}),
 
 		// Every idle chat of a section at once. A chat that is still working, or
@@ -6314,7 +6475,8 @@ function register(context) {
 			if (!sectionId) return;
 			const name = sectionName(sectionId);
 			const inSection = (await provider.currentListing()).filter((x) => x.key && !x.archived && sectionStore.sectionOf(x.key) === sectionId);
-			const busy = inSection.filter((x) => x.row && (x.row.state === 'running' || x.row.state === 'question'));
+			const live = liveSessionIds();
+			const busy = inSection.filter((x) => workingState(x.row, live));
 			const idle = inSection.filter((x) => !busy.includes(x));
 			if (!idle.length) {
 				vscode.window.showInformationMessage(busy.length ? `Every chat in ${name} is still working.` : `${name} holds no chat to archive.`);
@@ -6327,10 +6489,8 @@ function register(context) {
 			].filter(Boolean).join(' ');
 			const answer = await vscode.window.showWarningMessage(`Archive ${idle.length} chat${idle.length === 1 ? '' : 's'} in ${name}?`, { modal: true, detail: detail || undefined }, go);
 			if (answer !== go) return;
-			for (const x of idle) archivedChats.add(x.key);
-			if (collectOpenItemsOn()) queueForOpenItems(idle);
+			archiveChats(idle.map((x) => x.key), idle);
 			log(`archive: ${idle.length} chat(s) of section ${sectionId} archived`);
-			provider.refresh();
 		}),
 
 		vscode.commands.registerCommand('openEditorsTools.openItemDone', (item) => closeOpenItem(item, 'done')),

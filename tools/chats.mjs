@@ -1,24 +1,43 @@
 #!/usr/bin/env node
 // The chats of Agent View, for an agent. A Claude chat that steers other chats
 // runs this to see the chat list the way Tom sees it, to open a new Claude chat
-// in a section under a name, and to rename or move a chat. Agent View installs
-// this file at ~/.claude/agent-view/chats.mjs; run that copy, which always
-// matches the Agent View that answers.
+// in a section under a name, to rename or move a chat, and to archive a chat
+// that finished. Antigravity chats are opened, sent messages, read and
+// waited for through it too. Agent View installs this file at
+// ~/.claude/agent-view/chats.mjs; run that copy, which always matches the
+// Agent View that answers.
 //
-//   node chats.mjs list
+//   node chats.mjs list [--archived]
 //   node chats.mjs new --name "REVIEW STUDIO" [--section "CAD ENGINE" | --no-section]
+//   node chats.mjs new --kind antigravity --name "<name>" [--section ... | --no-section] [--model "<model>"] [--message-file <file>]
+//   node chats.mjs send --chat "<name or id>" --message-file <file>
+//   node chats.mjs read --chat "<name or id>" [--last N]
+//   node chats.mjs wait --chat "<name or id>" [--until idle] [--timeout <minutes>]
 //   node chats.mjs rename --chat "<name or session id>" --name "<new name>"
 //   node chats.mjs move --chat "<name or session id>" (--section "<section>" | --no-section)
+//   node chats.mjs archive --chat "<name or session id>"
 //
-// Add --json for the raw answer. A new chat opens empty; give it its first
-// message with SendMessage to the address the answer names.
+// archive does what the Archive click in the Chats view does. A chat that
+// works, or that waits for an answer, stays; a chat never archives itself.
+// list leaves archived chats out; --archived shows them, marked.
+//
+// A new Claude chat opens empty; give it its first message with SendMessage
+// to the address the answer names. Antigravity chats take their messages
+// through send (a chat at work gets it when its turn ends), read gives their
+// last answers, and wait returns once the chat is done (exit 0), asks a
+// question (exit 3), the time is up (exit 4) or its turn stopped without an
+// answer (exit 5). Add --json for the raw answer.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
 const PROTOCOL = 1;
-const TIMEOUT_MS = { list: 20000, new: 60000, rename: 20000, move: 20000 };
+const TIMEOUT_MS = { list: 20000, new: 60000, 'new-antigravity': 60000, rename: 20000, move: 20000, archive: 20000, send: 30000, read: 20000 };
+// wait asks for the chat's state this often, and wants the same answer
+// twice: a message queued behind a turn starts a moment after that turn ends.
+const WAIT_POLL_MS = 5000;
+const WAIT_DEFAULT_MIN = 60;
 // How long a request may wait for a window to take it; how long the tool
 // waits in all while the window that took it keeps working; how fresh that
 // window's sign of work must be.
@@ -30,10 +49,15 @@ function usage(message) {
 	if (message) process.stderr.write(`${message}\n\n`);
 	process.stderr.write([
 		'usage:',
-		'  node chats.mjs list',
+		'  node chats.mjs list [--archived]',
 		'  node chats.mjs new --name "<name>" [--section "<section>" | --no-section]',
+		'  node chats.mjs new --kind antigravity --name "<name>" [--section "<section>" | --no-section] [--model "<model>"] [--message-file <file>]',
+		'  node chats.mjs send --chat "<name or id>" --message-file <file>      (Antigravity chats)',
+		'  node chats.mjs read --chat "<name or id>" [--last N]                 (Antigravity chats)',
+		'  node chats.mjs wait --chat "<name or id>" [--until idle] [--timeout <minutes>]   (Antigravity chats)',
 		'  node chats.mjs rename --chat "<name or session id>" --name "<new name>"',
 		'  node chats.mjs move --chat "<name or session id>" (--section "<section>" | --no-section)',
+		'  node chats.mjs archive --chat "<name or session id>"',
 		'  add --json for the raw answer',
 		'',
 	].join('\n'));
@@ -47,9 +71,10 @@ function parseArgs(argv) {
 		const a = argv[i];
 		if (a === '--json') opts.json = true;
 		else if (a === '--no-section') opts.noSection = true;
-		else if (a === '--name' || a === '--section' || a === '--chat') {
+		else if (a === '--archived') opts.archived = true;
+		else if (['--name', '--section', '--chat', '--kind', '--model', '--message-file', '--last', '--until', '--timeout'].includes(a)) {
 			if (i + 1 >= argv.length) usage(`${a} needs a value`);
-			opts[a.slice(2)] = argv[++i];
+			opts[a.slice(2).replace(/-(\w)/g, (_, c) => c.toUpperCase())] = argv[++i];
 		} else usage(`unknown argument ${a}`);
 	}
 	return { op, opts };
@@ -134,10 +159,13 @@ function describe(chat) {
 	const parts = [chat.state || ''];
 	if (chat.kind === 'claude') {
 		parts.push(chat.address ? `SendMessage to "${chat.address}"` : 'not running, SendMessage cannot reach it');
+	} else if (chat.kind === 'antigravity') {
+		parts.push('antigravity chat, reached with send, read and wait');
 	} else {
 		parts.push(`${chat.kind} chat, SendMessage cannot reach it`);
 	}
 	if (chat.id) parts.push(`id ${chat.id}`);
+	if (chat.archived) parts.push('archived');
 	if (chat.self) parts.push('this is you');
 	return parts.filter(Boolean).join(' | ');
 }
@@ -158,18 +186,70 @@ function printList(answer) {
 		lines.push('No section');
 		for (const c of loose) lines.push(`  ${pad(c.name, width)}${describe(c)}`);
 	}
+	const hidden = answer.archivedHidden || 0;
+	if (hidden) lines.push(`${hidden} archived chat${hidden === 1 ? '' : 's'} left out; --archived shows them.`);
 	process.stdout.write(`${lines.join('\n')}\n`);
 }
 
 const { op, opts } = parseArgs(process.argv.slice(2));
-if (!op || !['list', 'new', 'rename', 'move'].includes(op)) usage(op ? `unknown command ${op}` : null);
+if (!op || !['list', 'new', 'send', 'read', 'wait', 'rename', 'move', 'archive'].includes(op)) usage(op ? `unknown command ${op}` : null);
+
+// The text of --message-file: a file, or - for standard input.
+function messageFrom(file) {
+	let text;
+	try { text = file === '-' ? fs.readFileSync(0, 'utf8') : fs.readFileSync(file, 'utf8'); } catch (err) {
+		usage(`cannot read the message file ${file}: ${err.code || err.message}`);
+	}
+	if (!text.trim()) usage(`the message file ${file} is empty`);
+	return text;
+}
+const allowed = {
+	list: ['archived'], new: ['name', 'section', 'noSection', 'kind', 'model', 'messageFile'], send: ['chat', 'messageFile'],
+	read: ['chat', 'last'], wait: ['chat', 'until', 'timeout'], rename: ['chat', 'name'], move: ['chat', 'section', 'noSection'], archive: ['chat'],
+};
+for (const key of Object.keys(opts)) {
+	if (key === 'json' || allowed[op].includes(key)) continue;
+	usage(`--${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)} does not go with ${op}`);
+}
 
 let args;
 if (op === 'list') args = {};
 if (op === 'new') {
 	if (!opts.name || !opts.name.trim()) usage('new needs --name');
 	if (opts.section && opts.noSection) usage('give --section or --no-section, not both');
+	const kind = opts.kind ? opts.kind.trim().toLowerCase() : 'claude';
+	if (kind !== 'claude' && kind !== 'antigravity') usage('--kind is claude or antigravity');
+	if (kind === 'claude' && (opts.model || opts.messageFile)) usage('--model and --message-file go with --kind antigravity; a Claude chat gets its first message by SendMessage');
 	args = { name: opts.name.trim(), section: opts.noSection ? null : (opts.section ? opts.section.trim() : undefined) };
+	if (kind === 'antigravity') {
+		args.kind = 'antigravity';
+		if (opts.model) args.model = opts.model.trim();
+		if (opts.messageFile) args.message = messageFrom(opts.messageFile);
+	}
+}
+if (op === 'send') {
+	if (!opts.chat || !opts.chat.trim() || !opts.messageFile) usage('send needs --chat and --message-file');
+	args = { chat: opts.chat.trim(), message: messageFrom(opts.messageFile) };
+}
+let lastN = 1;
+if (op === 'read') {
+	if (!opts.chat || !opts.chat.trim()) usage('read needs --chat');
+	if (opts.last !== undefined) {
+		lastN = Number(opts.last);
+		if (!Number.isInteger(lastN) || lastN < 0 || lastN > 50) usage('--last is a whole number from 0 to 50');
+	}
+	args = { chat: opts.chat.trim(), last: lastN };
+}
+let waitMs = WAIT_DEFAULT_MIN * 60000;
+if (op === 'wait') {
+	if (!opts.chat || !opts.chat.trim()) usage('wait needs --chat');
+	if (opts.until !== undefined && opts.until.trim().toLowerCase() !== 'idle') usage('--until knows only idle');
+	if (opts.timeout !== undefined) {
+		const min = Number(opts.timeout);
+		if (!Number.isFinite(min) || min <= 0) usage('--timeout is a number of minutes above 0');
+		waitMs = min * 60000;
+	}
+	args = { chat: opts.chat.trim(), last: 0 };
 }
 if (op === 'rename') {
 	if (!opts.chat || !opts.name || !opts.name.trim()) usage('rename needs --chat and --name');
@@ -180,23 +260,95 @@ if (op === 'move') {
 	if (!opts.section && !opts.noSection) usage('move needs --section or --no-section');
 	args = { chat: opts.chat.trim(), section: opts.noSection ? null : opts.section.trim() };
 }
+if (op === 'archive') {
+	if (!opts.chat || !opts.chat.trim()) usage('archive needs --chat');
+	args = { chat: opts.chat.trim() };
+}
+// wait: the chat's state again and again, through read, until it is done
+// twice in a row, stopped without an answer twice in a row, asks a question,
+// or the time is up. After the first answer it asks by the chat's id, so a
+// second chat under the same name does not end the wait.
+async function waitFor() {
+	const deadline = Date.now() + waitMs;
+	let before = null;
+	const req = { ...args };
+	for (;;) {
+		const a = await ask('read', req);
+		if (!a.ok) return { answer: a, code: 1 };
+		if (a.id) req.chat = a.id;
+		if (a.question) return { answer: { ...a, waited: 'question' }, code: 3 };
+		const now = a.done ? 'done' : a.stopped ? 'stopped' : null;
+		if (now === 'done' && before === 'done') return { answer: { ...a, waited: 'done' }, code: 0 };
+		if (now === 'stopped' && before === 'stopped') return { answer: { ...a, waited: 'stopped' }, code: 5 };
+		before = now;
+		if (Date.now() + WAIT_POLL_MS > deadline) return { answer: { ...a, waited: 'timeout' }, code: 4 };
+		await sleep(WAIT_POLL_MS);
+	}
+}
 
-const answer = await ask(op, args);
+let answer;
+let exitCode = 0;
+if (op === 'wait') ({ answer, code: exitCode } = await waitFor());
+// Its own request name: a window from before 0.16.21 refuses it instead of
+// opening a Claude chat.
+else if (op === 'new' && args.kind === 'antigravity') answer = await ask('new-antigravity', args);
+else answer = await ask(op, args);
+// Archived chats stay out of the list unless asked for, as in the Chats view.
+if (op === 'list' && answer.ok && !opts.archived && Array.isArray(answer.chats)) {
+	const kept = answer.chats.filter((c) => !c.archived);
+	answer.archivedHidden = answer.chats.length - kept.length;
+	answer.chats = kept;
+}
 if (opts.json) {
 	process.stdout.write(`${JSON.stringify(answer, null, 2)}\n`);
-	process.exit(answer.ok ? 0 : 1);
+	process.exit(answer.ok ? exitCode : 1);
 }
 if (!answer.ok) {
 	process.stderr.write(`Agent View: ${answer.error}\n`);
 	process.exit(1);
 }
+const stateLine = (a) => {
+	const what = a.hubAlive === false ? 'cannot be checked: Antigravity\'s hub does not answer'
+		: a.question ? 'asks a question and waits for an answer'
+		: a.running ? 'is working'
+		: a.done ? 'is done'
+		: a.stopped ? 'stopped without an answer to its newest message (cancelled, or a model error)' : 'is idle';
+	return `"${a.name}" ${what} (${a.runState || 'no run state'}).`;
+};
 if (op === 'list') printList(answer);
-if (op === 'new') {
+if (op === 'new' && answer.kind === 'antigravity') {
+	const where = answer.section ? `in section ${answer.section}` : 'outside any section';
+	process.stdout.write(`Opened the Antigravity chat "${answer.name}" ${where} (id ${answer.id}${answer.model ? `, model ${answer.model}` : ''}).\n`);
+	process.stdout.write(answer.started ? 'It works on its first message; wait and read give its answer.\n' : 'It waits for its first message: use send.\n');
+} else if (op === 'new') {
 	const where = answer.section ? `in section ${answer.section}` : 'outside any section';
 	process.stdout.write(`Opened the Claude chat "${answer.name}" ${where} (session ${answer.sessionId}).\n`);
 	process.stdout.write(answer.address
 		? `It waits for its first message: SendMessage to "${answer.address}".\n`
 		: 'Its process has no address yet; run list in a few seconds.\n');
 }
+if (op === 'send') {
+	process.stdout.write(answer.queued
+		? `Queued for "${answer.name}": it is working and takes the message when its turn ends.\n`
+		: `Sent to "${answer.name}".\n`);
+}
+if (op === 'read') {
+	process.stdout.write(`${stateLine(answer)}\n`);
+	const replies = answer.replies || [];
+	if (lastN && !replies.length) process.stdout.write('It has no answer yet.\n');
+	for (const r of replies) {
+		const at = r.at ? new Date(r.at).toISOString().replace('T', ' ').slice(0, 19) : 'unknown time';
+		process.stdout.write(`\n--- answer of ${at} UTC${r.model ? `, ${r.model}` : ''} ---\n${r.text.replace(/\s+$/, '')}\n`);
+	}
+}
+if (op === 'wait') {
+	if (answer.waited === 'timeout') process.stdout.write(`The time is up. ${stateLine(answer)}\n`);
+	else process.stdout.write(`${stateLine(answer)}${answer.waited === 'done' ? ' Read its answer with read.' : ''}\n`);
+	process.exit(exitCode);
+}
 if (op === 'rename') process.stdout.write(`Renamed "${answer.from}" to "${answer.name}".\n`);
+if (op === 'archive') {
+	if (answer.already) process.stdout.write(`"${answer.name}" was archived already.\n`);
+	else process.stdout.write(`Archived "${answer.name}".${answer.collecting ? ' Its digest and open items are collected in the background.' : ''}\n`);
+}
 if (op === 'move') process.stdout.write(`Moved "${answer.name}" ${answer.section ? `to section ${answer.section}` : 'out of its section'}.\n`);

@@ -28,6 +28,9 @@ let DatabaseSync = null;
 try { ({ DatabaseSync } = require('node:sqlite')); } catch (_) { /* fallback path */ }
 
 const HUB_TIMEOUT_MS = 2500;
+// Creating a conversation or sending a message is a write: a busy hub gets
+// longer before the call counts as failed.
+const HUB_SEND_TIMEOUT_MS = 15000;
 const QUOTA_TIMEOUT_MS = 5000;
 const AGY_CLI_TIMEOUT_MS = 15000;
 const TRANSCRIPT_MAX_BYTES = 4 * 1024 * 1024;
@@ -691,17 +694,48 @@ class AntigravityIndex {
 		};
 	}
 
-	async createConversation({ projectId, title } = {}) {
+	// A model id the hub knows (gemini-4-neon-high) and a first message start
+	// the conversation at once; without a message it waits, like the + button.
+	async createConversation({ projectId, title, model, prompt } = {}) {
 		const hub = this.findHub(this.dataDir()) || this.hub;
 		if (!hub) return null;
 		const body = {};
 		if (projectId && projectId !== 'outside-of-project' && projectId !== 'default-cli-project') body.projectId = projectId;
 		if (title) body.title = String(title);
-		const res = await this.post(hub, '/product.v1.ConversationService/CreateConversation', body, { timeoutMs: HUB_TIMEOUT_MS });
+		if (model) body.model = String(model);
+		if (prompt) body.prompt = [{ text: String(prompt) }];
+		const res = await this.post(hub, '/product.v1.ConversationService/CreateConversation', body, { timeoutMs: HUB_SEND_TIMEOUT_MS });
 		const conv = res && res.ok && res.data && res.data.conversation;
 		if (!conv || !conv.id) return null;
 		this.hub = hub;
 		return String(conv.id);
+	}
+
+	// A message into a conversation, the way Antigravity's own input box
+	// sends it: a conversation at work takes it when its turn ends. The hub
+	// answers at once (about 20 ms on 2026-12-18), before the turn runs.
+	// Returns null, or the reason it failed.
+	async sendMessage(id, text) {
+		if (!id || !text) return 'no conversation or no text';
+		const hub = this.findHub(this.dataDir()) || this.hub;
+		if (!hub) return 'Antigravity is not running';
+		const res = await this.post(hub, '/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage', {
+			cascadeId: id,
+			items: [{ text: String(text) }],
+			deliveryStrategy: 'MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE',
+		}, { timeoutMs: HUB_SEND_TIMEOUT_MS });
+		return res && res.ok ? null : `the Antigravity hub refused the message (${(res && res.error) || 'no answer'})`;
+	}
+
+	// The models the conversation picker offers: [{ id, label }], or null
+	// when the hub does not answer.
+	async models() {
+		const hub = this.findHub(this.dataDir()) || this.hub;
+		if (!hub) return null;
+		const res = await this.post(hub, '/exa.language_server_pb.LanguageServerService/GetCascadeModelConfigData', {}, { timeoutMs: QUOTA_TIMEOUT_MS });
+		if (!res || !res.ok) return null;
+		const configs = (res.data && res.data.clientModelConfigs) || [];
+		return configs.filter((c) => c && c.modelId && !c.disabled).map((c) => ({ id: String(c.modelId), label: String(c.label || c.modelId) }));
 	}
 
 	async renameConversation(id, title) {
@@ -716,6 +750,66 @@ class AntigravityIndex {
 	}
 
 	lookup(id) { return id ? this.byId.get(id) : undefined; }
+}
+
+// What an agent reads of a conversation: its last `last` answers (model steps
+// with text; tool steps carry none), and whether the newest user message has
+// its answer. A long transcript is read from its end only.
+const REPLIES_TAIL_BYTES = 8 * 1024 * 1024;
+function transcriptFileOf(id, dir = antigravityDir()) {
+	return path.join(dir, 'brain', String(id), '.system_generated', 'logs', 'transcript.jsonl');
+}
+function readReplies(file, last = 1) {
+	let text = '';
+	try {
+		const size = fs.statSync(file).size;
+		const start = Math.max(0, size - REPLIES_TAIL_BYTES);
+		const fd = fs.openSync(file, 'r');
+		try {
+			const buf = Buffer.alloc(size - start);
+			fs.readSync(fd, buf, 0, buf.length, start);
+			text = buf.toString('utf8');
+		} finally { fs.closeSync(fd); }
+		// A cut first line is not a step.
+		if (start > 0) text = text.slice(text.indexOf('\n') + 1);
+	} catch (_) {
+		// No transcript yet: nothing was asked, so nothing waits for an answer.
+		return { replies: [], lastUserAt: 0, lastReplyAt: 0, answered: true, found: false };
+	}
+	const replies = [];
+	let lastUserStep = -1;
+	let lastReplyStep = -1;
+	let lastModelStep = -1;
+	let lastUserAt = 0;
+	let lastReplyAt = 0;
+	let line = 0;
+	for (const raw of text.split('\n')) {
+		if (!raw.trim()) continue;
+		let step;
+		try { step = JSON.parse(raw); } catch (_) { continue; }
+		line++;
+		const at = parseTimestamp(step.created_at);
+		if (step.source === 'MODEL') lastModelStep = line;
+		if (step.type === 'USER_INPUT' && step.source === 'USER_EXPLICIT') {
+			lastUserStep = line;
+			lastUserAt = at || lastUserAt;
+		} else if (step.source === 'MODEL' && step.type === 'PLANNER_RESPONSE' && typeof step.content === 'string' && step.content.trim()) {
+			lastReplyStep = line;
+			lastReplyAt = at || lastReplyAt;
+			replies.push({ at, model: step.model || null, text: step.content });
+		}
+	}
+	const n = Math.max(0, Math.floor(Number(last) || 0));
+	return {
+		replies: n ? replies.slice(-n) : [],
+		lastUserAt,
+		lastReplyAt,
+		// A turn that ended has a text answer as its last model step (40 real
+		// transcripts, 2026-12-18); a progress note followed by tool steps is
+		// not the answer.
+		answered: lastUserStep === -1 || (lastReplyStep > lastUserStep && lastReplyStep === lastModelStep),
+		found: true,
+	};
 }
 
 // Badge state for an Antigravity conversation, aligned with Claude's DECORATION table:
@@ -898,6 +992,8 @@ module.exports = {
 	readSummariesDb,
 	AntigravityWorkspaceState,
 	AntigravityIndex,
+	transcriptFileOf,
+	readReplies,
 	antigravityStateOf,
 	consumedPct,
 	shapeQuotaGroups,

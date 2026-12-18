@@ -85,10 +85,15 @@ chats the same way you do. Agent View installs a small tool for it at
 `~/.claude/agent-view/chats.mjs`:
 
 ```
-node ~/.claude/agent-view/chats.mjs list
+node ~/.claude/agent-view/chats.mjs list [--archived]
 node ~/.claude/agent-view/chats.mjs new --name "REVIEW STUDIO" [--section "CAD ENGINE" | --no-section]
 node ~/.claude/agent-view/chats.mjs rename --chat "<name or session id>" --name "<new name>"
 node ~/.claude/agent-view/chats.mjs move --chat "<name or session id>" (--section "<section>" | --no-section)
+node ~/.claude/agent-view/chats.mjs archive --chat "<name or session id>"
+node ~/.claude/agent-view/chats.mjs new --kind antigravity --name "<name>" [--section "<section>" | --no-section] [--model "<model>"] [--message-file <file>]
+node ~/.claude/agent-view/chats.mjs send --chat "<name or id>" --message-file <file>
+node ~/.claude/agent-view/chats.mjs read --chat "<name or id>" [--last N]
+node ~/.claude/agent-view/chats.mjs wait --chat "<name or id>" [--until idle] [--timeout <minutes>]
 ```
 
 - **new** opens a normal Claude tab, the same one **New Claude Chat** opens,
@@ -97,8 +102,26 @@ node ~/.claude/agent-view/chats.mjs move --chat "<name or session id>" (--sectio
   tab you were on stays in front. The new chat waits for its first message; the
   answer names the address the master sends it to with SendMessage.
 - **list** shows the chats by section with the names you see, and next to each
-  the address other chats reach it under.
+  the address other chats reach it under. Archived chats are left out, as in
+  the panel; `--archived` lists them too, marked as archived.
 - **rename** and **move** do what **Rename Chat…** and **Move to Section…** do.
+- **archive** does what **Archive** does, digest and open items included when
+  that setting is on. A Claude or Antigravity chat that is working, waits for
+  an answer or waits for its background agents stays, and the tool says why.
+  The asking chat cannot archive itself.
+- **Antigravity chats** are steered through Antigravity's local hub, without
+  opening them in Antigravity's window. `new --kind antigravity` opens a
+  conversation under the name, in the section and in the Antigravity project
+  of the section's newest Antigravity chat. `--model` takes a model id or the
+  name the model picker shows, and `--message-file` sends the first message.
+  `send` delivers a message; a chat that is working gets it when its turn
+  ends, as with Antigravity's own input box. `read` shows the chat's state and
+  its last answers (`--last N`, default 1). `wait` returns once the chat is
+  done (exit 0), asks a question (exit 3), the time is up (exit 4, default
+  60 minutes) or its turn stopped without an answer (exit 5). A Claude chat
+  runs a long `wait` as a background command, or passes `--timeout 9` or
+  less, because its shell commands end after 10 minutes. A file name `-`
+  reads the message from standard input.
 
 The tool talks to the Agent View of an open VS Code window, so it answers only
 while one runs. A chat opened by a `vscode://anthropic.claude-code/open` link
