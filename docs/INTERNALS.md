@@ -591,6 +591,83 @@ because each archived chat costs one Claude run.
   were there already.
 - **Tests.** `tests/archiveitemstest.js`; Claude and ssh are stand-in processes.
 
+### Open items close themselves (0.16.23)
+
+The list only grew. On 2026-12-18 it held items a chat's own last report had called finished, and
+items another chat had settled hours later: a release that the steering chat published after the
+user's go. Three causes, each with its own fix.
+
+- **The digest hid the report.** A chat that works for a steering chat sends its report with
+  `SendMessage`, and the digest showed that call as `[tool SendMessage: ]`. The message text is now
+  an agent part at full length. The last 20,000 characters of a chat also stay at the first level
+  of shortening however long the chat is, because the end says what is open.
+- **The extract did not weigh the last report.** What the agent said after the user's last message
+  goes into the prompt a second time, in a `<final_report>` block. When it says that nothing is
+  open, the prompt tells Claude to list nothing the report covers, including a limit of its checks,
+  a step it tells the user to take and a step it hands to the steering chat. An unanswered
+  question, work the report does not cover and a follow-up set for a later day still become items.
+- **Nothing looked at an item again.** `itemsCheck.js` gathers evidence per open item:
+  - the end of its own chat (from the digest), only for items filed before this version
+    (`extract` below 2). The extract now reads the last report itself; an item it files all the
+    same is one the report does not cover, and a second model reading the same report must not
+    overrule that;
+  - fact lines from `gh` and `git`: the state of a pull request named by link or by "PR #n", a
+    release named by link or by version next to a repository, a branch (local, and its pull
+    requests), and whether a path exists. Every value comes out of a transcript, so it is matched
+    against a narrow pattern and passed as an argument without a shell. A path cut at a space can
+    only show that something exists; "does not exist" needs a path between backticks or quotes.
+    A bare number that two of the repositories in question know gives no fact, because nobody
+    can tell which one the item means. 120 lookups per run at most; an item whose lookups no
+    longer fit waits for the next run, because half its facts would be another evidence, and the
+    items looked at longest ago come first, so the limit never hits the same items every run.
+    A pull request's title stands behind the statement as `[title: …]` and is left out when a
+    quote is compared: its author typed it;
+  - messages other chats wrote since the item came up. The last 8 MB of every Claude transcript
+    changed in that time are read (measured on 79 chats of 16 days: the last 18 hours of the
+    median chat, about a second for all of them), plus the summary and last report the archive
+    log keeps of each chat it read. A chat that steers others is never archived, so reading only
+    archived chats would miss the one that settles most items. A message is taken when it shares
+    at least three of the item's distinctive words, one of them a name or a number, carrying a
+    fifth of their weight; a word few messages hold weighs more. Six messages per item at most.
+    A message whose start stands in the item's own digest is left out: the report a chat sent
+    with `SendMessage` stands in the steering chat's transcript too, and a fork carries the whole
+    chat under a new id. Without that, a chat's own report came back as "another chat's" word.
+- **The verdict.** One `claude -p` run without tools per six items, ten runs per worker run at
+  most, on `openEditorsTools.archive.recheckModel` (Haiku unless set). It answers done or open and
+  must quote the words that settle the item. `quoteHolds` then looks for the quote in that item's
+  evidence, word for word and in one piece, inside one fact line, the own end or one message. A
+  quote with words left out fails, because the word left out may be the "not". Of a fact line
+  most must be quoted ("exists on this machine" is not "does not exist on this machine"). A quote
+  from another chat must share a word with the item, so the closing line every chat ends on
+  ("Fertig, nichts offen") settles no item of another chat, and it must not stand in the item's
+  own digest: a steering chat that passes a report on speaks the own chat's words. Of the own
+  end only the last report counts, the text after the last message of the user or the steering
+  chat; an earlier "nothing open" was followed by more work. An item whose quote fails stays
+  open. A failed run, an answer without verdicts and an item the answer leaves out close nothing
+  and mark nothing as checked.
+- **When.** For a chat's fresh items before they are filed, so an item that is settled already
+  never shows; such an item is kept as done with its reason. For the whole list after each worker
+  run that read a chat, and when `recheck.request.json` asks for it (`chats.mjs items recheck`). An
+  item is put to the model again only when its evidence changed (`checked.hash`), so an archive
+  with nothing new costs no run. A usage limit skips the recheck. A recheck that stops with an
+  error writes the error into its result file, so `chats.mjs items recheck` ends with it and does
+  not wait for a run that is over.
+- **The list is never written from a failed read.** `readItems` answers "no items" when the file
+  cannot be read, which is right for showing it. Every change that writes the list back reads it
+  with `readItemsToChange`: it waits for a scanner that holds the file, and stops the change when
+  the read still fails. Before that, one such moment would have left only the current chat's
+  items in the list. A file that is no list is kept as `open-items.json.unreadable`.
+- **What never closes.** An item that names a later day, in its text or in the `due` field the
+  extract fills, is not looked at before that day. A day without a year counts only after a word
+  that announces it ("ab dem 30.12.", "from 30.12.", "due 30.12."), because "3.12." alone is as
+  often a version.
+  An item someone set back to open (`noAutoClose`) stays open. Items a tool filed are that tool's.
+- **For agents.** `chats.mjs items list | done | dismiss | reopen | recheck` go through the request
+  folder like the other commands. A closed item carries `closedBy` (user, agent, recheck, archive)
+  and `closedWhy`, and `items list` prints both.
+- **Tests.** `tests/archiveitemstest.js` (cases t to y) and `tests/agentchatstest.js` (case 16);
+  Claude, `gh` and `git` are stand-in processes.
+
 ## Most-recent-first ordering
 
 `openEditorsTools.recentFirst` (default `false`) slides the editor you just activated to

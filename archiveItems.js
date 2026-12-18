@@ -12,6 +12,15 @@
 //      items is open, so a click on the item shows where it came from.
 // It writes nothing into the repository and no memory note.
 //
+// The list would only grow if nobody ticked items off, so the worker also
+// closes what got settled since (itemsCheck.js): after each run that read a
+// chat, and when `chats.mjs items recheck` asks for it, every open item is
+// held against the end of its own chat, against what a machine can look up
+// (a pull request, a release, a branch, a path) and against what other chats
+// wrote since. A small model closes an item only with words copied from that
+// evidence. An item that names a later day waits for that day, and one the
+// user opened again is never closed by the worker.
+//
 // Everything is files under <claude dir>/agent-view/archive, so every window
 // reads the same list and a window that closes loses nothing:
 //   queue/<key>.json   chats waiting for the worker
@@ -19,6 +28,8 @@
 //   notes/             what other tools file as an item (the weekly tidy of
 //                      the project files), removed with its item
 //   open-items.json    the items, with their state (open, done, dismissed)
+//   recheck.request.json  a recheck someone asked for; recheck.json and
+//                      recheck.dry.json hold what the last one found
 //   log.jsonl          one line per chat the worker handled
 //   worker.lock        held by the one worker that runs
 //
@@ -29,6 +40,7 @@ const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
 const readline = require('readline');
+const check = require('./itemsCheck');
 
 const VERSION = 1;
 // What one extract may read. Claude takes far more, but a chat this long says
@@ -37,6 +49,23 @@ const MAX_PROMPT_CHARS = 300000;
 // The digest kept on disk; a chat that ran for weeks stays readable.
 const MAX_DIGEST_CHARS = 3000000;
 const HEAD_KEEP_CHARS = 60000;
+// The end of a chat says what is open. It stays at full length even when the
+// rest of a long chat is shortened hard.
+const TAIL_FULL_CHARS = 20000;
+// What the agent said last, repeated in the prompt and kept in the log.
+const FINAL_REPORT_CHARS = 6000;
+// Items written since the extract knows the chat's last report. Older ones
+// are held against the end of their own chat once.
+const EXTRACT_VERSION = 2;
+// How many items one check run reads, and how long it may take.
+const CHECK_BATCH = 6;
+// Model runs for such checks in one worker run. What is over waits for the next.
+const MAX_CHECK_BATCHES = 10;
+const CHECK_TIMEOUT_MS = 10 * 60 * 1000;
+// Chats of one worker run share what was read of other chats this long.
+const POOL_REUSE_MS = 10 * 60 * 1000;
+// Items of chats. What a tool files (the weekly tidy) is that tool's to close.
+const CHAT_KEY = /^(claude|codex|antigravity|remote):/;
 const MAX_ITEMS_PER_CHAT = 6;
 const EXTRACT_TIMEOUT_MS = 20 * 60 * 1000;
 // A transcript on a host can hold hundreds of megabytes; ssh compresses it.
@@ -75,6 +104,9 @@ function pathsIn(claudeDir) {
 		// The empty folder a Claude run starts in: nothing to load, nothing to read.
 		runDir: path.join(root, 'run'),
 		items: path.join(root, 'open-items.json'),
+		recheckRequest: path.join(root, 'recheck.request.json'),
+		recheckResult: path.join(root, 'recheck.json'),
+		recheckDry: path.join(root, 'recheck.dry.json'),
 		log: path.join(root, 'log.jsonl'),
 		lock: path.join(root, 'worker.lock'),
 		workerLog: path.join(root, 'worker.log'),
@@ -178,6 +210,10 @@ function claudeParser() {
 						return `${q.question}${options ? ` [${options}]` : ''}`;
 					}).join('\n');
 					if (asked) parts.push({ who: 'agent', at, text: `Question to the user:\n${asked}`, keep: true });
+				} else if (b.type === 'tool_use' && b.name === 'SendMessage' && b.input && typeof b.input.message === 'string' && b.input.message.trim()) {
+					// The report to the chat that steers this one is often the
+					// only place that says what was finished.
+					parts.push({ who: 'agent', at, text: `Message to another chat:\n${b.input.message.trim()}`, keep: true });
 				} else if (b.type === 'tool_use') {
 					parts.push({ who: 'tool', at, text: `${b.name}: ${toolHint(b.input)}` });
 				}
@@ -296,14 +332,39 @@ const LEVELS = [
 // The fullest rendering that fits. One that still does not fit keeps its
 // start (what the chat was for) and its end (where things were left).
 function fitDigest(parts, maxChars) {
+	// The last parts never get shorter than the first level: what a chat
+	// reported at its end decides what is open.
+	let cut = parts.length;
+	for (let used = 0; cut > 0; cut--) {
+		used += Math.min(String(parts[cut - 1].text || '').length, LEVELS[0].user) + 40;
+		if (used > Math.min(TAIL_FULL_CHARS, maxChars / 3)) break;
+	}
+	const tailText = renderParts(parts.slice(cut), LEVELS[0]);
 	let text = '';
 	for (const level of LEVELS) {
-		text = renderParts(parts, level);
+		text = [renderParts(parts.slice(0, cut), level), tailText].filter(Boolean).join('\n');
 		if (text.length <= maxChars) return text;
 	}
 	const head = Math.min(HEAD_KEEP_CHARS, Math.floor(maxChars / 4));
 	const tail = maxChars - head;
 	return `${text.slice(0, head)}\n\n[… ${text.length - head - tail} characters from the middle of the chat left out …]\n\n${text.slice(text.length - tail)}`;
+}
+
+// The end of a chat as text, newest last, at most maxChars. With agentOnly
+// it is what the agent said after the user's last message: its last report.
+function endOf(parts, maxChars, agentOnly = false) {
+	const out = [];
+	let used = 0;
+	for (let i = parts.length - 1; i >= 0 && used < maxChars; i--) {
+		const p = parts[i];
+		if (p.who === 'tool') continue;
+		if (agentOnly && p.who !== 'agent') break;
+		const text = agentOnly ? p.text : renderParts([p], { user: 3000, agent: 3000, tools: false }).trim();
+		const room = maxChars - used;
+		out.unshift(text.length > room ? `${text.slice(0, room)} …` : text);
+		used += text.length + 2;
+	}
+	return out.join('\n\n');
 }
 
 function digestHeader(job, read) {
@@ -325,9 +386,32 @@ function digestHeader(job, read) {
 
 function readItems(file) {
 	try {
-		const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+		// An editor or PowerShell may have saved it with a byte order mark.
+		const parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
 		if (parsed && Array.isArray(parsed.items)) return { version: VERSION, items: parsed.items.filter((it) => it && it.id && it.text) };
 	} catch (_) { /* no list yet, or half-written */ }
+	return { version: VERSION, items: [] };
+}
+
+// The list for a change that is written back. readItems answers "no items"
+// when the file cannot be read, which is right for showing it and would wipe
+// it here: a scanner that holds the file for a moment is waited for, and a
+// read that still fails stops the change. A file that is no list is kept
+// beside the new one.
+function readItemsToChange(file) {
+	let text = null;
+	for (let attempt = 0; text === null; attempt++) {
+		try { text = fs.readFileSync(file, 'utf8'); } catch (err) {
+			if (err && err.code === 'ENOENT') return { version: VERSION, items: [] };
+			if (attempt >= 5) throw new Error(`the list of open items cannot be read (${(err && err.code) || err})`);
+			sleepSync(40);
+		}
+	}
+	try {
+		const parsed = JSON.parse(text.replace(/^\uFEFF/, ''));
+		if (parsed && Array.isArray(parsed.items)) return { version: VERSION, items: parsed.items.filter((it) => it && it.id && it.text) };
+	} catch (_) { /* not a list */ }
+	if (text.trim()) { try { fs.writeFileSync(`${file}.unreadable`, text); } catch (_) { /* the new list is written all the same */ } }
 	return { version: VERSION, items: [] };
 }
 
@@ -374,26 +458,34 @@ function withItemsLock(file, fn) {
 }
 
 function mergeLocked(file, job, extracted, extra, now) {
-	const state = readItems(file);
+	const state = readItemsToChange(file);
 	const fresh = [];
 	const seen = new Set();
 	for (const raw of extracted) {
 		const id = itemId(job.key, raw.text);
 		if (seen.has(id)) continue;
 		seen.add(id);
-		fresh.push({
+		const item = {
 			id, key: job.key, chat: job.name || null, kind: raw.kind === 'question' ? 'question' : 'task',
 			text: raw.text, context: raw.context || null, date: raw.date || null,
 			sectionId: job.sectionId || null, section: job.section || null, scope: job.scope || null,
 			archivedAt: job.archivedAt || null, addedAt: now, digest: extra.digest || null, status: 'open',
-		});
+		};
+		if (raw.due) item.due = raw.due;
+		if (extra.cwd) item.cwd = extra.cwd;
+		if (extra.extract) item.extract = extra.extract;
+		if (raw.checked) item.checked = raw.checked;
+		// Settled before it was filed: kept as done, so it is on record why
+		// it never showed, and a later pass over the chat cannot bring it back.
+		if (raw.closedWhy) Object.assign(item, { status: 'done', closedAt: now, closedBy: raw.closedBy || 'archive', closedWhy: raw.closedWhy });
+		fresh.push(item);
 	}
 	const closed = new Set(state.items.filter((it) => it.key === job.key && it.status !== 'open').map((it) => it.id));
 	state.items = state.items.filter((it) => !(it.key === job.key && it.status === 'open'));
 	const added = fresh.filter((it) => !closed.has(it.id));
 	state.items.push(...added);
 	writeItems(file, state, now);
-	return added.length;
+	return added.filter((it) => it.status === 'open').length;
 }
 
 // The open items of one chat go; what the user closed stays on record.
@@ -403,13 +495,27 @@ function dropOpenItems(file, key) {
 	return true;
 }
 
-function setItemStatus(file, id, status, now = Date.now()) {
+// extra: { by, why } says who closed the item ('user' in the list, 'agent'
+// through chats.mjs, 'recheck' or 'archive' for the worker) and on what
+// grounds. An item set back to open stays open: the worker never closes it
+// again, because someone said its verdict was wrong.
+function setItemStatus(file, id, status, now = Date.now(), extra = {}) {
 	const item = withItemsLock(file, () => {
-		const state = readItems(file);
+		const state = readItemsToChange(file);
 		const found = state.items.find((it) => it.id === id);
 		if (!found) return null;
+		const was = found.status;
 		found.status = status;
-		if (status === 'open') delete found.closedAt; else found.closedAt = now;
+		delete found.closedBy;
+		delete found.closedWhy;
+		if (status === 'open') {
+			delete found.closedAt;
+			if (was !== 'open') found.noAutoClose = true;
+		} else {
+			found.closedAt = now;
+			if (extra && extra.by) found.closedBy = String(extra.by);
+			if (extra && extra.why) found.closedWhy = oneLine(extra.why).slice(0, 600);
+		}
 		writeItems(file, state, now);
 		return found;
 	});
@@ -423,7 +529,9 @@ function setItemStatus(file, id, status, now = Date.now()) {
 // only what someone still has to act on. Only files inside the archive folder
 // are deleted, whatever the list names.
 function dropDigestIfUnused(file, key) {
-	const items = readItems(file).items.filter((it) => it.key === key);
+	let items;
+	// A list that cannot be read right now says nothing about what is open.
+	try { items = readItemsToChange(file).items.filter((it) => it.key === key); } catch (_) { return false; }
 	if (items.some((it) => it.status === 'open')) return false;
 	const root = path.resolve(path.dirname(file));
 	const files = new Set([path.join(root, 'digests', `${fileNameOf(key)}.txt`), ...items.map((it) => it.digest).filter(Boolean)].map((f) => path.resolve(f)));
@@ -589,8 +697,9 @@ function releaseLock(lock, token) {
 
 // ── The extract ─────────────────────────────────────────────────────────
 
-function buildPrompt({ digest, readDirs, today, lastDay }) {
+function buildPrompt({ digest, readDirs, today, lastDay, finalReport }) {
 	const dirs = (readDirs || []).filter(Boolean);
+	const report = String(finalReport || '').trim();
 	return [
 		'You are closing a chat between a user and a coding agent. The user archived it without reading it again.',
 		'Find what is still open, so that nothing the user was asked or promised gets lost.',
@@ -608,6 +717,10 @@ function buildPrompt({ digest, readDirs, today, lastDay }) {
 		'- knowledge, decisions made and finished work: these are not open items;',
 		'- routine offers at the end of a reply ("I can also ...") that the user did not take up.',
 		'',
+		report
+			? 'What the agent said last is repeated between the <final_report> tags, at full length. When it says that the work is finished and nothing is open ("Fertig, nichts offen", "Done, nothing open"), believe it: list nothing this report covers. That includes a limit of its checks that it names (a test it could not run), a step it tells the user to take (reload a window, look something up), and a step it hands to the chat that steers this one (that chat publishes the release). After such a report, list only a question to the user that is still unanswered, work the user asked for and the report does not cover, and a follow-up set for a later day.'
+			: 'The chat ended on a message from the user, so the agent gave no last report.',
+		'',
 		dirs.length
 			? `Check before you list. You may read files in these folders: ${dirs.join(' ; ')}. For each candidate, search there briefly for a sign that it was settled after the chat: a few Grep or Glob calls for a name, a file or a keyword of the item. Drop what was settled. Do not explore beyond that.`
 			: 'You have no tools in this run. Judge from the chat alone.',
@@ -615,12 +728,13 @@ function buildPrompt({ digest, readDirs, today, lastDay }) {
 		`Be strict. Most chats leave nothing open, or one or two items. Never list more than ${MAX_ITEMS_PER_CHAT}. Each item must make sense to the user months later without the chat: name the project, the thing, and what exactly is open. Write the items in the language the user wrote in.`,
 		'',
 		'Answer with one JSON object in a ```json block and nothing after it:',
-		'{"summary": "<two sentences: what the chat was about and how it ended>", "items": [{"kind": "question or task", "text": "<one or two sentences>", "context": "<one sentence: why it matters, or what it waits for>", "date": "<YYYY-MM-DD, the day the item came up>"}]}',
+		'{"summary": "<two sentences: what the chat was about and how it ended>", "items": [{"kind": "question or task", "text": "<one or two sentences>", "context": "<one sentence: why it matters, or what it waits for>", "date": "<YYYY-MM-DD, the day the item came up>", "due": "<YYYY-MM-DD when the item is set for a later day and cannot be done before, else null>"}]}',
 		'',
 		'<chat>',
 		digest,
 		'</chat>',
-	].join('\n');
+		report ? `\n<final_report>\n${report.replace(/<\/final_report>/gi, '</_final_report>')}\n</final_report>` : null,
+	].filter((line) => line !== null).join('\n');
 }
 
 // The JSON object in Claude's answer: the last fenced block, or failing that
@@ -644,6 +758,7 @@ function parseAnswer(text) {
 				text: oneLine(it.text).slice(0, 600),
 				context: it.context ? oneLine(it.context).slice(0, 400) : null,
 				date: /^\d{4}-\d{2}-\d{2}$/.test(String(it.date || '')) ? it.date : null,
+				due: /^\d{4}-\d{2}-\d{2}$/.test(String(it.due || '')) ? it.due : null,
 			}));
 		return { summary: typeof parsed.summary === 'string' ? oneLine(parsed.summary).slice(0, 600) : null, items };
 	}
@@ -689,9 +804,9 @@ function runProcess({ exe, args, input, cwd, env, timeoutMs, outFile, spawnImpl 
 // servers stay out. The tools can read and nothing else, and manual
 // permission mode keeps them inside the folders named here: a headless run
 // cannot ask, so a read anywhere else is refused.
-async function extract({ exe, model, prompt, readDirs, cwd, spawnImpl, timeoutMs = EXTRACT_TIMEOUT_MS }) {
+async function askClaude({ exe, model, effort = 'medium', prompt, readDirs, cwd, spawnImpl, timeoutMs = EXTRACT_TIMEOUT_MS }) {
 	const dirs = (readDirs || []).filter((d) => d && fs.existsSync(d));
-	const args = ['-p', 'Do the task in the piped text.', '--model', model || 'opus', '--effort', 'medium', '--output-format', 'json',
+	const args = ['-p', 'Do the task in the piped text.', '--model', model || 'opus', '--effort', effort, '--output-format', 'json',
 		'--setting-sources', 'user', '--strict-mcp-config', '--no-session-persistence',
 		'--permission-mode', 'manual', '--settings', '{"disableAllHooks":true}'];
 	if (dirs.length) args.push('--tools', 'Read,Grep,Glob', '--add-dir', ...dirs);
@@ -705,9 +820,15 @@ async function extract({ exe, model, prompt, readDirs, cwd, spawnImpl, timeoutMs
 	const text = body && typeof body.result === 'string' ? body.result : '';
 	const scrub = (s) => String(s || '').replace(/sk-ant-\S+/g, '<token>').slice(0, 300);
 	if (run.code !== 0 || !body || body.is_error) return { ok: false, error: scrub(text || run.err || run.out || `exit code ${run.code}`) };
-	const answer = parseAnswer(text);
-	if (!answer) return { ok: false, error: `the answer held no JSON object: ${scrub(text)}` };
-	return { ok: true, answer, costUsd: Number(body.total_cost_usd) || 0 };
+	return { ok: true, text, costUsd: Number(body.total_cost_usd) || 0, scrubbed: scrub(text) };
+}
+
+async function extract(options) {
+	const run = await askClaude(options);
+	if (!run.ok) return run;
+	const answer = parseAnswer(run.text);
+	if (!answer) return { ok: false, error: `the answer held no JSON object: ${run.scrubbed}` };
+	return { ok: true, answer, costUsd: run.costUsd };
 }
 
 // A transcript on a host, copied to a file here. The host name was checked
@@ -723,9 +844,233 @@ async function fetchRemote(job, target, spawnImpl) {
 	try { return fs.statSync(target).size > 0; } catch (_) { return false; }
 }
 
+// ── Closing what got settled ────────────────────────────────────────────
+
+// A chat as its digest kept it, for an item filed earlier.
+function digestText(file, root) {
+	if (!file) return '';
+	const f = path.resolve(file);
+	if (!f.startsWith(path.resolve(root) + path.sep)) return '';
+	try { return fs.readFileSync(f, 'utf8'); } catch (_) { return ''; }
+}
+const endOfText = (text) => (text.length > check.OWN_END_CHARS ? `… ${text.slice(-check.OWN_END_CHARS)}` : text);
+// The last report in the end of a digest: what the agent wrote after the last
+// message of the user or of the chat that steers it. Empty when the chat
+// ends on such a message.
+function lastReportIn(text) {
+	let at = -1;
+	for (const m of text.matchAll(/^=== (?:USER|ANOTHER CHAT)[^\n]*===$/gm)) at = m.index;
+	if (at === -1) return text;
+	const agent = text.indexOf('\n--- AGENT', at);
+	return agent === -1 ? '' : text.slice(agent);
+}
+
+// The folder a chat worked in, from the header of its digest.
+function digestFolder(file, root) {
+	if (!file) return null;
+	const f = path.resolve(file);
+	if (!f.startsWith(path.resolve(root) + path.sep)) return null;
+	let fd = null;
+	try {
+		fd = fs.openSync(f, 'r');
+		const buf = Buffer.alloc(2000);
+		const m = /^folder: (.+)$/m.exec(buf.toString('utf8', 0, fs.readSync(fd, buf, 0, 2000, 0)));
+		return m ? m[1].trim() : null;
+	} catch (_) { return null; } finally { if (fd !== null) { try { fs.closeSync(fd); } catch (_) { /* closed */ } } }
+}
+
+// What one worker run shares between its checks: the lookups already made
+// and what was read of other chats.
+function checkContext({ claudeDir, exe, model, spawnImpl, toolSpawnImpl, now = () => Date.now(), log = () => {}, skipFile = null }) {
+	return { claudeDir, exe, model: model || 'haiku', spawnImpl, toolSpawnImpl, now, log, skipFile, lookups: check.lookupState(), pool: null, costUsd: 0, batches: 0, verdicts: new Map() };
+}
+
+function poolFor(ctx, since) {
+	const p = pathsIn(ctx.claudeDir);
+	const from = Math.max(since, ctx.now() - check.POOL_MAX_DAYS * check.DAY_MS);
+	if (ctx.pool && ctx.pool.since <= from && ctx.now() - ctx.pool.loadedAt < POOL_REUSE_MS) return ctx.pool;
+	const started = Date.now();
+	ctx.pool = check.loadPool({ claudeDir: ctx.claudeDir, logFile: p.log, since: from, now: ctx.now(), parserFor, skipFile: ctx.skipFile });
+	ctx.log(`archive: read ${ctx.pool.messages.length} message(s) of ${ctx.pool.files} other chat(s) in ${Date.now() - started} ms${ctx.pool.dropped ? `; ${ctx.pool.dropped} older chat(s) left out, over the size limit` : ''}`);
+	return ctx.pool;
+}
+
+// Decides, for items that are open or about to be filed, which are settled.
+// Each item: { id, key, kind, text, context, date, due, addedAt, digest, cwd,
+// extract, checked, noAutoClose } and optionally own, the text of its chat
+// (read from its digest otherwise).
+// Returns a Map id -> { done, why } | { hash } (looked at, stays open) |
+// { held } (waits for a day) | { skipped } (nothing new to hold it against).
+async function judgeItems(items, ctx, { force = false } = {}) {
+	const p = pathsIn(ctx.claudeDir);
+	const out = new Map();
+	const waiting = items.filter((it) => {
+		if (it.noAutoClose) { out.set(it.id, { skipped: 'opened again by hand' }); return false; }
+		const until = check.holdUntil(it, ctx.now());
+		if (until) { out.set(it.id, { held: until }); return false; }
+		return true;
+	});
+	if (!waiting.length) return out;
+	const sinceOf = (it) => check.dayStart(Date.parse(`${it.date || ''}T00:00:00Z`) || it.addedAt || ctx.now());
+	let pool = null;
+	try { pool = poolFor(ctx, Math.min(...waiting.map(sinceOf))); } catch (err) { ctx.log(`archive: other chats could not be read: ${err && err.message ? err.message : err}`); }
+	const run = (options) => runProcess({ ...options, input: '', env: process.env, spawnImpl: ctx.toolSpawnImpl });
+	const todo = [];
+	const digests = new Map();
+	const ownOf = (it) => {
+		if (it.own !== undefined) return String(it.own || '');
+		if (!digests.has(it.digest)) digests.set(it.digest, digestText(it.digest, p.root));
+		return digests.get(it.digest);
+	};
+	let cut = 0;
+	// What was looked at longest ago comes first, so the lookups of one run
+	// never go to the same items at the top of the list every time.
+	const lastLook = (it) => (it.checked && Number(it.checked.at)) || 0;
+	waiting.sort((a, b) => lastLook(a) - lastLook(b));
+	for (const it of waiting) {
+		const local = !String(it.key).startsWith('remote:');
+		const cwd = it.cwd || digestFolder(it.digest, p.root);
+		const droppedBefore = ctx.lookups.dropped;
+		let facts = [];
+		try { facts = await check.factsFor(`${it.text}\n${it.context || ''}`, { run, state: ctx.lookups, cwd: local ? cwd : null, local }); } catch (_) { facts = []; }
+		// Not every lookup fitted into this run, so the item's facts are not
+		// all there. It waits for a run that has them: half the facts would be
+		// another evidence, and the model would be asked about both.
+		if (ctx.lookups.dropped > droppedBefore) { cut++; out.set(it.id, { skipped: 'its lookups did not fit into this run' }); continue; }
+		const own = ownOf(it);
+		const messages = pool ? check.related(it, pool, { own }) : [];
+		// The extract that filed the item read the chat's own end with its last
+		// report in view and filed it all the same. Only an item from before
+		// that extract is held against its own chat once more.
+		const ownEnd = it.extract >= EXTRACT_VERSION ? '' : endOfText(own);
+		if (!facts.length && !messages.length && !ownEnd) { out.set(it.id, { skipped: 'nothing to hold it against' }); continue; }
+		const ev = { ownEnd, ownReport: lastReportIn(ownEnd), own, facts, messages };
+		const hash = check.evidenceHash(ev);
+		if (!force && it.checked && it.checked.hash === hash) { out.set(it.id, { skipped: 'nothing new since the last check', seen: hash }); continue; }
+		todo.push({ item: it, ev, hash });
+	}
+	if (cut) ctx.log(`archive: ${cut} item(s) wait for the next run, over the limit of ${ctx.lookups.calls} lookups in one run`);
+	const settle = ({ item, ev, hash }, v) => {
+		if (v && v.done && check.quoteHolds(v.quote, ev, item)) out.set(item.id, { done: true, hash, why: oneLine(`${v.reason} ("${oneLine(v.quote).slice(0, 300)}")`).slice(0, 600) });
+		else out.set(item.id, { hash, unproven: !!(v && v.done) });
+	};
+	// What this run asked already, a dry run before the real one included.
+	const ask = [];
+	for (const entry of todo) {
+		const known = ctx.verdicts.get(`${entry.item.id}:${entry.hash}`);
+		if (known) settle(entry, known); else ask.push(entry);
+	}
+	for (let i = 0; i < ask.length; i += CHECK_BATCH) {
+		if (ctx.batches >= MAX_CHECK_BATCHES) {
+			for (const { item } of ask.slice(i)) out.set(item.id, { skipped: 'over the limit of one run' });
+			ctx.log(`archive: ${ask.length - i} item(s) wait for the next run, over the limit of ${MAX_CHECK_BATCHES * CHECK_BATCH} checked items in one run`);
+			break;
+		}
+		ctx.batches++;
+		const batch = ask.slice(i, i + CHECK_BATCH);
+		const answer = await askClaude({ exe: ctx.exe, model: ctx.model, effort: 'medium', prompt: check.buildCheckPrompt(batch, check.dayOf(ctx.now())), readDirs: [], cwd: p.runDir, spawnImpl: ctx.spawnImpl, timeoutMs: CHECK_TIMEOUT_MS });
+		if (!answer.ok) {
+			ctx.log(`archive: the check of ${batch.length} item(s) failed (${answer.error}); they stay open`);
+			for (const { item } of batch) out.set(item.id, { failed: answer.error });
+			if (LIMIT_ERROR.test(String(answer.error || ''))) {
+				for (const { item } of ask.slice(i + CHECK_BATCH)) out.set(item.id, { failed: answer.error });
+				break;
+			}
+			continue;
+		}
+		ctx.costUsd += answer.costUsd;
+		const verdicts = check.parseVerdicts(answer.text);
+		if (!verdicts) {
+			// An answer nobody can read says nothing about the items: asked again next run.
+			ctx.log(`archive: the check of ${batch.length} item(s) gave no readable answer; they stay open`);
+			for (const { item } of batch) out.set(item.id, { failed: 'no readable answer' });
+			continue;
+		}
+		for (const entry of batch) {
+			const v = verdicts.get(entry.item.id);
+			// Left out of the answer: nothing was said about it, so it is asked again.
+			if (!v) { out.set(entry.item.id, { failed: 'not in the answer' }); continue; }
+			ctx.verdicts.set(`${entry.item.id}:${entry.hash}`, v);
+			settle(entry, v);
+		}
+	}
+	return out;
+}
+
+// Goes over the open items of chats and closes what is settled. With dryRun
+// the list stays as it is and the result says what would close.
+async function recheckItems({ claudeDir, exe, model, spawnImpl, toolSpawnImpl, now = () => Date.now(), log = () => {}, dryRun = false, force = false, skipFile = null, ctx = null }) {
+	const p = pathsIn(claudeDir);
+	const startedAt = now();
+	const context = ctx || checkContext({ claudeDir, exe, model, spawnImpl, toolSpawnImpl, now, log, skipFile });
+	const costBefore = context.costUsd;
+	// A list that cannot be read is no empty list: the pass stops and says so.
+	const open = readItemsToChange(p.items).items.filter((it) => it.status === 'open' && CHAT_KEY.test(String(it.key)));
+	const verdicts = await judgeItems(open, context, { force });
+	const brief = (it) => ({ id: it.id, chat: it.chat || it.key, section: it.section || null, text: it.text });
+	const closed = [];
+	const held = [];
+	let looked = 0;
+	let failed = 0;
+	for (const it of open) {
+		const v = verdicts.get(it.id) || {};
+		if (v.held) held.push({ ...brief(it), until: check.dayOf(v.held) });
+		if (v.failed) failed++;
+		if (v.hash) looked++;
+		if (v.done) closed.push({ ...brief(it), why: v.why });
+	}
+	if (!dryRun && (closed.length || looked || open.some((it) => (verdicts.get(it.id) || {}).seen))) {
+		const at = now();
+		withItemsLock(p.items, () => {
+			const state = readItemsToChange(p.items);
+			let changed = false;
+			for (const it of state.items) {
+				const v = verdicts.get(it.id);
+				if (!v || it.status !== 'open' || it.noAutoClose) continue;
+				// Looked at and nothing new: only the time of the look moves on.
+				if (v.seen && it.checked && it.checked.hash === v.seen) { it.checked.at = at; changed = true; }
+				if (!v.hash) continue;
+				if (v.done) Object.assign(it, { status: 'done', closedAt: at, closedBy: 'recheck', closedWhy: v.why });
+				it.checked = { hash: v.hash, at };
+				changed = true;
+			}
+			if (changed) writeItems(p.items, state, at);
+		});
+		for (const key of new Set(open.filter((it) => (verdicts.get(it.id) || {}).done).map((it) => it.key))) {
+			try { dropDigestIfUnused(p.items, key); } catch (_) { /* the next worker run sweeps it */ }
+		}
+	}
+	const result = { startedAt, at: now(), dryRun, open: open.length, looked, closed, held, failed, stillOpen: open.length - (dryRun ? 0 : closed.length), costUsd: context.costUsd - costBefore };
+	try { writeTextAtomic(dryRun ? p.recheckDry : p.recheckResult, JSON.stringify(result, null, '\t')); } catch (_) { /* the caller still gets it */ }
+	log(`archive: recheck${dryRun ? ' (dry run)' : ''} of ${open.length} open item(s): ${looked} looked at, ${closed.length} ${dryRun ? 'would close' : 'closed'}, ${held.length} wait for a later day${failed ? `, ${failed} could not be checked` : ''}`);
+	return result;
+}
+
+// A recheck someone asks for: the worker runs it after the queue. Returns the
+// time of the request; a result that started at or after it answers it.
+function requestRecheck(claudeDir, { dryRun = false } = {}, now = Date.now()) {
+	const p = pathsIn(claudeDir);
+	const pending = pendingRecheck(claudeDir) || {};
+	// A request that waits already keeps what it asked for.
+	writeTextAtomic(p.recheckRequest, JSON.stringify({ at: now, real: !dryRun || pending.real === true, dry: dryRun || pending.dry === true }));
+	return now;
+}
+
+function pendingRecheck(claudeDir) {
+	try {
+		const req = JSON.parse(fs.readFileSync(pathsIn(claudeDir).recheckRequest, 'utf8'));
+		return req && Number.isFinite(req.at) ? req : null;
+	} catch (_) { return null; }
+}
+
+function lastRecheck(claudeDir, dryRun = false) {
+	const p = pathsIn(claudeDir);
+	try { return JSON.parse(fs.readFileSync(dryRun ? p.recheckDry : p.recheckResult, 'utf8')); } catch (_) { return null; }
+}
+
 // ── The worker ──────────────────────────────────────────────────────────
 
-async function handleJob(job, { claudeDir, exe, model, spawnImpl, sshSpawnImpl, now }) {
+async function handleJob(job, { claudeDir, exe, model, spawnImpl, sshSpawnImpl, now, checks = null }) {
 	const p = pathsIn(claudeDir);
 	const started = Date.now();
 	const base = { at: now(), key: job.key, name: job.name || null, section: job.section || null, scope: job.scope || null };
@@ -749,20 +1094,38 @@ async function handleJob(job, { claudeDir, exe, model, spawnImpl, sshSpawnImpl, 
 		// A chat that ran on a host names a folder there, not one on this machine.
 		const ownDir = job.kind === 'remote' ? null : (read.cwd || job.cwd);
 		const readDirs = [...new Set([ownDir, ...(job.readDirs || [])].filter(Boolean))];
-		const prompt = buildPrompt({ digest: fitDigest(read.parts, MAX_PROMPT_CHARS), readDirs: readDirs.filter((d) => fs.existsSync(d)), today: dayOf(now()), lastDay: dayOf(read.lastAt) });
+		const finalReport = endOf(read.parts, FINAL_REPORT_CHARS, true);
+		const prompt = buildPrompt({ digest: fitDigest(read.parts, MAX_PROMPT_CHARS), readDirs: readDirs.filter((d) => fs.existsSync(d)), today: dayOf(now()), lastDay: dayOf(read.lastAt), finalReport });
 		const result = await extract({ exe, model, prompt, readDirs, cwd: p.runDir, spawnImpl });
 		if (!result.ok) return { ...kept, status: 'failed', error: result.error };
+		// What a machine can look up, or another chat wrote since, may settle
+		// an item before it is filed: the release it waits for is out already.
+		let settled = 0;
+		const body = result.answer.items.length ? fitDigest(read.parts, MAX_DIGEST_CHARS) : '';
+		if (checks && result.answer.items.length) {
+			try {
+				const fresh = result.answer.items.map((raw) => ({ ...raw, id: itemId(job.key, raw.text), key: job.key, chat: job.name || null, addedAt: now(), cwd: ownDir, extract: EXTRACT_VERSION, own: body }));
+				const verdicts = await judgeItems(fresh, checks);
+				result.answer.items = result.answer.items.map((raw, i) => {
+					const v = verdicts.get(fresh[i].id) || {};
+					if (v.done) { settled++; return { ...raw, closedBy: 'archive', closedWhy: v.why }; }
+					return v.hash ? { ...raw, checked: { hash: v.hash, at: now() } } : raw;
+				});
+			} catch (err) { checks.log(`archive: the check of ${job.name || job.key} failed (${err && err.message ? err.message : err}); its items stay open`); }
+		}
 		// The digest is written only for a chat that left something open, and
 		// before the items, so an item never points to a file not there yet.
 		const digestFile = path.join(p.digests, `${fileNameOf(job.key)}.txt`);
 		if (result.answer.items.length) {
 			const summary = result.answer.summary ? `summary: ${result.answer.summary}\n\n` : '';
-			writeTextAtomic(digestFile, `${digestHeader(job, read)}${summary}${fitDigest(read.parts, MAX_DIGEST_CHARS)}\n`);
+			writeTextAtomic(digestFile, `${digestHeader(job, read)}${summary}${body}\n`);
 		}
-		const added = mergeChatItems(p.items, job, result.answer.items, { digest: digestFile }, now());
+		const added = mergeChatItems(p.items, job, result.answer.items, { digest: digestFile, cwd: ownDir, extract: EXTRACT_VERSION }, now());
 		// Every item it found was closed before: nothing to keep the digest for.
 		const keptDigest = !dropDigestIfUnused(p.items, job.key) && fs.existsSync(digestFile);
-		return { ...kept, digest: keptDigest ? digestFile : null, status: 'ok', items: added, summary: result.answer.summary, model: model || 'opus', costUsd: result.costUsd, ms: Date.now() - started };
+		// The last report stays in the log: it is what a later check holds
+		// other chats' items against once this transcript is gone.
+		return { ...kept, digest: keptDigest ? digestFile : null, status: 'ok', items: added, settled, summary: result.answer.summary, final: endOf(read.parts, 1500, true) || null, model: model || 'opus', costUsd: result.costUsd, ms: Date.now() - started };
 	} finally {
 		if (fetched) { try { fs.unlinkSync(fetched); } catch (_) { /* already gone */ } }
 	}
@@ -770,10 +1133,14 @@ async function handleJob(job, { claudeDir, exe, model, spawnImpl, sshSpawnImpl, 
 
 // Drains the queue. One worker at a time: a second one finds the lock and
 // returns at once. Returns what it did, for the caller's log and the tests.
-async function runWorker({ claudeDir, exe, model, spawnImpl, sshSpawnImpl, log = () => {}, now = () => Date.now() }) {
+// checkModel is the small model that decides whether an item is settled;
+// checkSpawnImpl and toolSpawnImpl stand in for it and for gh and git in tests.
+async function runWorker({ claudeDir, exe, model, checkModel, spawnImpl, checkSpawnImpl, toolSpawnImpl, sshSpawnImpl, skipFile = null, log = () => {}, now = () => Date.now() }) {
 	const p = pathsIn(claudeDir);
 	const token = takeLock(p.lock, now());
 	if (!token) return { ran: false, handled: [] };
+	const checks = checkContext({ claudeDir, exe, model: checkModel, spawnImpl: checkSpawnImpl || spawnImpl, toolSpawnImpl, now, log, skipFile });
+	const rechecks = {};
 	try { const n = pruneDigests(claudeDir); if (n) log(`archive: ${n} digest(s) without an open item removed`); } catch (_) { /* tried again next run */ }
 	// Touches the lock while the worker runs. A missed beat costs nothing: the
 	// lock is taken over only when this process is gone.
@@ -790,7 +1157,7 @@ async function runWorker({ claudeDir, exe, model, spawnImpl, sshSpawnImpl, log =
 			seenThisRun.add(job.key);
 			let row;
 			try {
-				row = await handleJob(job, { claudeDir, exe, model, spawnImpl, sshSpawnImpl, now });
+				row = await handleJob(job, { claudeDir, exe, model, spawnImpl, sshSpawnImpl, now, checks });
 			} catch (err) {
 				row = { at: now(), key: job.key, name: job.name || null, status: 'failed', error: String(err && err.message ? err.message : err).slice(0, 300) };
 			}
@@ -823,23 +1190,47 @@ async function runWorker({ claudeDir, exe, model, spawnImpl, sshSpawnImpl, log =
 			if (mine) { try { fs.unlinkSync(queueFile); } catch (_) { /* already taken out */ } }
 			appendLog(claudeDir, row);
 			handled.push(row);
-			log(`archive: ${job.name || job.key}: ${row.status}${row.status === 'ok' ? `, ${row.items} open item(s)` : row.error ? ` (${row.error})` : ''}`);
+			log(`archive: ${job.name || job.key}: ${row.status}${row.status === 'ok' ? `, ${row.items} open item(s)${row.settled ? `, ${row.settled} settled already` : ''}` : row.error ? ` (${row.error})` : ''}`);
+		}
+		// The items already on the list: a chat that was just read may have
+		// settled one of them, and so may anything that happened since the
+		// last run. Also when chats.mjs asked for it. Not at a usage limit.
+		const asked = pendingRecheck(claudeDir);
+		const readOne = handled.some((row) => row.status === 'ok' && !row.retry);
+		if ((asked || readOne) && !handled.some((row) => row.limit) && ownsLock(p.lock, token)) {
+			const options = { claudeDir, now, log, ctx: checks };
+			// One that stops with an error still answers whoever asked for it:
+			// the result file says why, so nobody waits for a run that is over.
+			const attempt = async (dryRun) => {
+				const startedAt = now();
+				try { rechecks[dryRun ? 'dry' : 'real'] = await recheckItems({ ...options, dryRun }); } catch (err) {
+					const error = String(err && err.message ? err.message : err).slice(0, 300);
+					log(`archive: the recheck${dryRun ? ' (dry run)' : ''} stopped: ${error}`);
+					try { writeTextAtomic(dryRun ? p.recheckDry : p.recheckResult, JSON.stringify({ startedAt, at: now(), dryRun, error }, null, '\t')); } catch (_) { /* whoever asked runs into its own time limit */ }
+				}
+			};
+			if (asked && asked.dry) await attempt(true);
+			if (readOne || (asked && asked.real)) await attempt(false);
+			const still = asked && pendingRecheck(claudeDir);
+			if (still && still.at === asked.at) { try { fs.unlinkSync(p.recheckRequest); } catch (_) { /* asked again meanwhile */ } }
+			if (rechecks.real && rechecks.real.looked) appendLog(claudeDir, { at: now(), status: 'recheck', open: rechecks.real.open, looked: rechecks.real.looked, closed: rechecks.real.closed.map((it) => it.id), costUsd: rechecks.real.costUsd });
 		}
 	} finally {
 		clearInterval(beat);
 		releaseLock(p.lock, token);
 	}
-	return { ran: true, handled };
+	return { ran: true, handled, rechecks };
 }
 
 // Starts the worker as a process of its own, so a long digest never holds up
 // the window and a closed window does not stop the run. nodePath is the
 // editor's own binary, run as plain Node.
-function startWorker({ claudeDir, exe, model, nodePath, spawnImpl, now = Date.now() }) {
-	if (workerAlive(claudeDir, now) || !queued(claudeDir).some((job) => !(job.notBefore && job.notBefore > now))) return false;
+function startWorker({ claudeDir, exe, model, checkModel, nodePath, spawnImpl, now = Date.now() }) {
+	if (workerAlive(claudeDir, now)) return false;
+	if (!pendingRecheck(claudeDir) && !queued(claudeDir).some((job) => !(job.notBefore && job.notBefore > now))) return false;
 	try {
 		const child = (spawnImpl || require('child_process').spawn)(nodePath || process.execPath,
-			[__filename, '--worker', claudeDir, exe || 'claude', model || 'opus'],
+			[__filename, '--worker', claudeDir, exe || 'claude', model || 'opus', checkModel || 'haiku'],
 			{ env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, detached: true, windowsHide: true, stdio: 'ignore' });
 		if (child && typeof child.unref === 'function') child.unref();
 		return true;
@@ -847,7 +1238,7 @@ function startWorker({ claudeDir, exe, model, nodePath, spawnImpl, now = Date.no
 }
 
 if (require.main === module && process.argv[2] === '--worker') {
-	const [, , , claudeDir, exe, model] = process.argv;
+	const [, , , claudeDir, exe, model, checkModel] = process.argv;
 	const p = pathsIn(claudeDir || path.join(os.homedir(), '.claude'));
 	const log = (line) => {
 		try {
@@ -856,7 +1247,7 @@ if (require.main === module && process.argv[2] === '--worker') {
 			fs.appendFileSync(p.workerLog, `${new Date().toISOString()} ${line}\n`);
 		} catch (_) { /* a log line is not worth a crash */ }
 	};
-	runWorker({ claudeDir: claudeDir || path.join(os.homedir(), '.claude'), exe, model, log })
+	runWorker({ claudeDir: claudeDir || path.join(os.homedir(), '.claude'), exe, model, checkModel, log })
 		.catch((err) => log(`archive: worker stopped: ${err && err.stack ? err.stack : err}`))
 		.finally(() => process.exit(0));
 }
@@ -865,6 +1256,7 @@ module.exports = {
 	pathsIn, fileNameOf, enqueue, forgetChat, queued, handledKeys, workerAlive, startWorker, runWorker,
 	readItems, mergeChatItems, setItemStatus, itemId,
 	readParts, fitDigest, renderParts, buildPrompt, parseAnswer, extract,
+	recheckItems, requestRecheck, pendingRecheck, lastRecheck, holdUntil: check.holdUntil,
 	writeTextAtomic,
-	_internal: { takeLock, releaseLock, lockState, handleJob, pruneDigests, dropDigestIfUnused, cleanUserText, LEVELS, MAX_ITEMS_PER_CHAT, LOCK_STALE_MS, LOCK_MAX_AGE_MS, RETRY_AFTER_MS, LIMIT_WAIT_MS, MAX_TRIES },
+	_internal: { endOf, parserFor, judgeItems, checkContext, lastReportIn, EXTRACT_VERSION, takeLock, releaseLock, lockState, handleJob, pruneDigests, dropDigestIfUnused, cleanUserText, LEVELS, MAX_ITEMS_PER_CHAT, LOCK_STALE_MS, LOCK_MAX_AGE_MS, RETRY_AFTER_MS, LIMIT_WAIT_MS, MAX_TRIES },
 };

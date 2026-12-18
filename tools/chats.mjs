@@ -17,6 +17,20 @@
 //   node chats.mjs move --chat "<name or session id>" (--section "<section>" | --no-section)
 //   node chats.mjs archive --chat "<name or session id>"
 //   node chats.mjs fork --chat "<name or id>" [--name "<name>"] [--section "<section>" | --no-section] [--message-file <file>]
+//   node chats.mjs items list [--open] [--all]
+//   node chats.mjs items done <id> | dismiss <id> | reopen <id>
+//   node chats.mjs items recheck [--dry-run]
+//
+// items is the list of open items in the Chats view: what archived chats left
+// open. list shows this workspace's items with their ids, closed ones with
+// who closed them and why; --open leaves the closed ones out, --all adds
+// other workspaces. done and dismiss tick an item off, as the buttons in the
+// view do, and reopen brings one back (Agent View then never closes it by
+// itself again). An id may be shortened to its first characters. recheck
+// holds every open item against what happened since (the end of its chat,
+// pull requests and releases, what other chats wrote) and closes what is
+// settled; it also runs by itself after each archived chat. --dry-run only
+// says what it would close. Exit 4 when the recheck still runs after 4 minutes.
 //
 // archive does what the Archive click in the Chats view does. A chat that
 // works, or that waits for an answer, stays; a chat never archives itself.
@@ -42,7 +56,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 const PROTOCOL = 1;
-const TIMEOUT_MS = { list: 20000, new: 60000, 'new-antigravity': 60000, rename: 20000, move: 20000, archive: 20000, send: 30000, read: 20000, fork: 180000 };
+const TIMEOUT_MS = { items: 20000, list: 20000, new: 60000, 'new-antigravity': 60000, rename: 20000, move: 20000, archive: 20000, send: 30000, read: 20000, fork: 180000 };
 // wait asks for the chat's state this often, and wants the same answer
 // twice: a message queued behind a turn starts a moment after that turn ends.
 const WAIT_POLL_MS = 5000;
@@ -68,6 +82,9 @@ function usage(message) {
 		'  node chats.mjs move --chat "<name or session id>" (--section "<section>" | --no-section)',
 		'  node chats.mjs archive --chat "<name or session id>"',
 		'  node chats.mjs fork --chat "<name or id>" [--name "<name>"] [--section "<section>" | --no-section] [--message-file <file>]',
+		'  node chats.mjs items list [--open] [--all]                           (the open items of archived chats)',
+		'  node chats.mjs items done <id> | dismiss <id> | reopen <id>',
+		'  node chats.mjs items recheck [--dry-run]                             (close what got settled since)',
 		'  add --json for the raw answer',
 		'',
 	].join('\n'));
@@ -77,17 +94,23 @@ function usage(message) {
 function parseArgs(argv) {
 	const op = argv[0];
 	const opts = { json: false };
+	// What follows items without dashes: its command and an item's id.
+	const rest = [];
 	for (let i = 1; i < argv.length; i++) {
 		const a = argv[i];
 		if (a === '--json') opts.json = true;
 		else if (a === '--no-section') opts.noSection = true;
 		else if (a === '--archived') opts.archived = true;
+		else if (a === '--open') opts.open = true;
+		else if (a === '--all') opts.all = true;
+		else if (a === '--dry-run') opts.dryRun = true;
+		else if (op === 'items' && !a.startsWith('--')) rest.push(a);
 		else if (['--name', '--section', '--chat', '--kind', '--model', '--message-file', '--last', '--until', '--timeout'].includes(a)) {
 			if (i + 1 >= argv.length) usage(`${a} needs a value`);
 			opts[a.slice(2).replace(/-(\w)/g, (_, c) => c.toUpperCase())] = argv[++i];
 		} else usage(`unknown argument ${a}`);
 	}
-	return { op, opts };
+	return { op, opts, rest };
 }
 
 function claudeDir() {
@@ -201,8 +224,52 @@ function printList(answer) {
 	process.stdout.write(`${lines.join('\n')}\n`);
 }
 
-const { op, opts } = parseArgs(process.argv.slice(2));
-if (!op || !['list', 'new', 'send', 'read', 'wait', 'rename', 'move', 'archive', 'fork'].includes(op)) usage(op ? `unknown command ${op}` : null);
+const dayOf = (at) => (at ? new Date(at).toISOString().slice(0, 10) : '');
+function itemLines(it) {
+	const where = [it.section, it.chat].filter(Boolean).join(' | ');
+	const state = it.status === 'open'
+		? (it.heldUntil ? `  waits until ${it.heldUntil}` : it.reopened ? '  opened again by hand' : '')
+		: `  ${it.status}${it.closedBy ? ` by ${it.closedBy}` : ''}${it.closedAt ? ` ${dayOf(it.closedAt)}` : ''}`;
+	const lines = [`  ${it.id}  ${pad(it.kind, 9)}${it.date || '          '}  ${where}${state}`, `      ${it.text}`];
+	if (it.status !== 'open' && it.closedWhy) lines.push(`      why: ${it.closedWhy}`);
+	return lines;
+}
+
+function printItems(a) {
+	const lines = [];
+	const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+	if (a.action === 'list') {
+		const open = (a.items || []).filter((it) => it.status === 'open');
+		const closed = (a.items || []).filter((it) => it.status !== 'open');
+		lines.push(`Open items: ${open.length}`);
+		for (const it of open) lines.push(...itemLines(it));
+		if (closed.length) {
+			lines.push(`Closed: ${closed.length}`);
+			for (const it of closed) lines.push(...itemLines(it));
+		}
+		if (a.elsewhere && !opts.all) lines.push(`${count(a.elsewhere, 'open item', 'open items')} of other workspaces left out; --all shows them.`);
+	} else if (a.action === 'recheck') {
+		if (a.running) {
+			process.stdout.write('The recheck still runs. items list shows what it closed once it is through.\n');
+			process.exit(4);
+		}
+		const closed = a.closed || [];
+		const held = a.held || [];
+		const stay = a.open - closed.length - held.length;
+		lines.push(`Rechecked ${count(a.open, 'open item', 'open items')}: ${closed.length} ${a.dryRun ? 'would close' : 'closed'}, ${count(held.length, 'waits', 'wait')} for a later day, ${count(stay, 'stays', 'stay')} open.`);
+		for (const it of closed) lines.push(`  ${it.id}  ${[it.section, it.chat].filter(Boolean).join(' | ')}`, `      ${it.text}`, `      why: ${it.why}`);
+		if (a.failed) lines.push(`${count(a.failed, 'item', 'items')} could not be checked, because the model run failed, and stayed open.`);
+		if (closed.length && !a.dryRun) lines.push('An item closed by mistake comes back with: items reopen <id>');
+	} else {
+		const it = a.item || {};
+		const word = a.action === 'done' ? 'done' : a.action === 'dismiss' ? 'dismissed' : 'open again';
+		lines.push(a.already ? `Item ${it.id} was ${a.action === 'reopen' ? 'open' : word} already.` : `Item ${it.id} is ${word}: ${it.text}`);
+	}
+	process.stdout.write(`${lines.join('\n')}\n`);
+}
+
+const { op, opts, rest } = parseArgs(process.argv.slice(2));
+if (!op || !['list', 'new', 'send', 'read', 'wait', 'rename', 'move', 'archive', 'fork', 'items'].includes(op)) usage(op ? `unknown command ${op}` : null);
 
 // The text of --message-file: a file, or - for standard input.
 function messageFrom(file) {
@@ -216,7 +283,7 @@ function messageFrom(file) {
 const allowed = {
 	list: ['archived'], new: ['name', 'section', 'noSection', 'kind', 'model', 'messageFile'], send: ['chat', 'messageFile'],
 	read: ['chat', 'last'], wait: ['chat', 'until', 'timeout'], rename: ['chat', 'name'], move: ['chat', 'section', 'noSection'], archive: ['chat'],
-	fork: ['chat', 'name', 'section', 'noSection', 'messageFile'],
+	fork: ['chat', 'name', 'section', 'noSection', 'messageFile'], items: ['open', 'all', 'dryRun'],
 };
 for (const key of Object.keys(opts)) {
 	if (key === 'json' || allowed[op].includes(key)) continue;
@@ -285,6 +352,20 @@ if (op === 'fork') {
 	else if (opts.section) args.section = opts.section.trim();
 	if (opts.messageFile) args.message = messageFrom(opts.messageFile);
 }
+if (op === 'items') {
+	const action = rest[0] || 'list';
+	if (!['list', 'done', 'dismiss', 'reopen', 'recheck'].includes(action)) usage(`unknown items command ${action}`);
+	const takesId = action === 'done' || action === 'dismiss' || action === 'reopen';
+	if (takesId && rest.length !== 2) usage(`items ${action} needs the id of one item; items list shows the ids`);
+	if (!takesId && rest.length > 1) usage(`items ${action} takes no ${rest[1]}`);
+	if ((opts.open || opts.all) && action !== 'list') usage('--open and --all go with items list');
+	if (opts.dryRun && action !== 'recheck') usage('--dry-run goes with items recheck');
+	args = { action };
+	if (takesId) args.id = rest[1];
+	if (opts.open) args.open = true;
+	if (opts.all) args.all = true;
+	if (opts.dryRun) args.dryRun = true;
+}
 // wait: the chat's state again and again, through read, until it is done
 // twice in a row, stopped without an answer twice in a row, asks a question,
 // or the time is up. After the first answer it asks by the chat's id, so a
@@ -322,7 +403,7 @@ if (op === 'list' && answer.ok && !opts.archived && Array.isArray(answer.chats))
 }
 if (opts.json) {
 	process.stdout.write(`${JSON.stringify(answer, null, 2)}\n`);
-	process.exit(!answer.ok ? 1 : (op === 'fork' && answer.messageError ? 6 : exitCode));
+	process.exit(!answer.ok ? 1 : (op === 'fork' && answer.messageError ? 6 : (op === 'items' && answer.running ? 4 : exitCode)));
 }
 if (!answer.ok) {
 	process.stderr.write(`Agent View: ${answer.error}\n`);
@@ -337,6 +418,7 @@ const stateLine = (a) => {
 	return `"${a.name}" ${what} (${a.runState || 'no run state'}).`;
 };
 if (op === 'list') printList(answer);
+if (op === 'items') printItems(answer);
 if (op === 'new' && answer.kind === 'antigravity') {
 	const where = answer.section ? `in section ${answer.section}` : 'outside any section';
 	process.stdout.write(`Opened the Antigravity chat "${answer.name}" ${where} (id ${answer.id}${answer.model ? `, model ${answer.model}` : ''}).\n`);

@@ -3471,8 +3471,8 @@ const openItems = {
 		for (const list of out.values()) list.sort((a, b) => (a.addedAt || 0) - (b.addedAt || 0));
 		return out;
 	},
-	setStatus(id, status) {
-		const ok = archiveItems.setItemStatus(this.file(), id, status);
+	setStatus(id, status, by = 'user') {
+		const ok = archiveItems.setItemStatus(this.file(), id, status, Date.now(), { by });
 		this.cache = { mtimeMs: -1, size: -1, items: [] };
 		return ok;
 	},
@@ -5736,8 +5736,10 @@ function register(context) {
 	};
 	const startArchiveWorker = () => {
 		try {
-			const model = vscode.workspace.getConfiguration('openEditorsTools').get('archive.openItemsModel', 'opus') || 'opus';
-			if (archiveItems.startWorker({ claudeDir: claudeConfigDir(), exe: claudeExecutable(), model })) log('archive: worker started');
+			const cfg = vscode.workspace.getConfiguration('openEditorsTools');
+			const model = cfg.get('archive.openItemsModel', 'opus') || 'opus';
+			const checkModel = cfg.get('archive.recheckModel', 'haiku') || 'haiku';
+			if (archiveItems.startWorker({ claudeDir: claudeConfigDir(), exe: claudeExecutable(), model, checkModel })) log('archive: worker started');
 		} catch (err) { log(`archive: could not start the worker: ${err && err.message ? err.message : err}`); }
 	};
 	// The worker writes the list of open items; this window repaints when it
@@ -6219,9 +6221,85 @@ function register(context) {
 		throw new Error(`"${from}" is a ${kind} chat; Claude and Antigravity chats can be forked`);
 	};
 
+	// The open items for an agent (chats.mjs items ...): a chat that steers
+	// others reads the list, ticks an item off and asks for a recheck, without
+	// editing the file. The list is this workspace's, as in the Chats view.
+	const RECHECK_WAIT_MS = 4 * 60000;
+	const itemForAgent = (it, now) => {
+		const until = it.status === 'open' ? archiveItems.holdUntil(it, now) : 0;
+		return {
+			id: it.id, status: it.status, kind: it.kind === 'question' ? 'question' : 'task', text: it.text, context: it.context || null,
+			date: it.date || null, chat: it.chat || it.key, section: it.section || null,
+			heldUntil: until ? new Date(until).toISOString().slice(0, 10) : null,
+			closedAt: it.closedAt || null, closedBy: it.closedBy || null, closedWhy: it.closedWhy || null,
+			...(it.noAutoClose ? { reopened: true } : {}),
+		};
+	};
+	const itemsForAgent = async (args) => {
+		const action = String(args.action || 'list');
+		const all = archiveItems.readItems(openItems.file()).items;
+		const scope = archiveScope();
+		const mine = (it) => args.all === true || it.scope === '*' || (it.scope || null) === (scope || null);
+		if (action === 'list') {
+			const now = Date.now();
+			const rank = (it) => (it.status === 'open' ? 0 : 1);
+			const shown = all.filter(mine).filter((it) => !args.open || it.status === 'open')
+				.sort((a, b) => rank(a) - rank(b) || (a.addedAt || 0) - (b.addedAt || 0));
+			return { action, items: shown.map((it) => itemForAgent(it, now)), elsewhere: all.filter((it) => !mine(it) && it.status === 'open').length };
+		}
+		if (action === 'done' || action === 'dismiss' || action === 'reopen') {
+			const id = String(args.id || '').trim().toLowerCase();
+			if (!id) throw new Error(`items ${action} needs the id of an item; items list shows the ids`);
+			const exact = all.filter((it) => String(it.id).toLowerCase() === id);
+			const found = exact.length || id.length < 4 ? exact : all.filter((it) => String(it.id).toLowerCase().startsWith(id));
+			if (!found.length) throw new Error(`no item has the id "${args.id}"; items list shows the ids`);
+			if (found.length > 1) throw new Error(`"${args.id}" fits ${found.length} items; give more of the id`);
+			const it = found[0];
+			const status = action === 'done' ? 'done' : action === 'dismiss' ? 'dismissed' : 'open';
+			if (it.status === status) return { action, already: true, item: itemForAgent(it, Date.now()) };
+			if (!openItems.setStatus(it.id, status, 'agent')) throw new Error(`the item "${it.id}" is gone from the list`);
+			provider.refresh();
+			log(`agent chat: open item ${it.id} set to ${status}`);
+			const after = archiveItems.readItems(openItems.file()).items.find((x) => x.id === it.id) || { ...it, status };
+			return { action, already: false, item: itemForAgent(after, Date.now()) };
+		}
+		if (action === 'recheck') {
+			const dryRun = args.dryRun === true;
+			const asked = archiveItems.requestRecheck(claudeConfigDir(), { dryRun });
+			watchOpenItems();
+			const deadline = Date.now() + RECHECK_WAIT_MS;
+			for (let i = 0; ; i++) {
+				// The worker runs it after its queue. One that just ended did not
+				// see the request, so a new one is started until one answers.
+				// The request is read before the result: the worker writes its
+				// result first and takes the request off after, so a request that
+				// is gone here has its result in the next line.
+				const waits = archiveItems.pendingRecheck(claudeConfigDir());
+				const res = archiveItems.lastRecheck(claudeConfigDir(), dryRun);
+				if (res && Number(res.startedAt) >= asked && res.error) throw new Error(`the recheck stopped: ${res.error}`);
+				if (res && Number(res.startedAt) >= asked) {
+					openItems.cache = { mtimeMs: -1, size: -1, items: [] };
+					provider.refresh();
+					log(`agent chat: recheck${dryRun ? ' (dry run)' : ''} of the open items: ${(res.closed || []).length} of ${res.open} settled`);
+					return { action, dryRun, running: false, open: res.open, looked: res.looked, closed: res.closed || [], held: res.held || [], failed: res.failed || 0 };
+				}
+				if (Date.now() > deadline) return { action, dryRun, running: true };
+				if (i % 3 === 0) {
+					// A worker that finished an earlier request at this very moment
+					// may have taken this one off with it: asked again, it runs.
+					if (!waits || !(dryRun ? waits.dry : waits.real)) archiveItems.requestRecheck(claudeConfigDir(), { dryRun });
+					startArchiveWorker();
+				}
+				await new Promise((r) => setTimeout(r, 1000));
+			}
+		}
+		throw new Error(`unknown items command "${action}"`);
+	};
+
 	const handleAgentRequest = async (req) => {
 		const fromSid = req.from && req.from.sessionId ? String(req.from.sessionId) : null;
 		const args = req.args || {};
+		if (req.op === 'items') return itemsForAgent(args);
 		// Its own request name: a window from before 0.16.21 answers "unknown
 		// request" instead of opening a Claude chat.
 		if (req.op === 'new-antigravity') return newAntigravityForAgent(args, fromSid);

@@ -63,7 +63,21 @@ its chat has an open item. The run uses your Claude account, has read-only tools
 only the workspace folders and the project's notes, and writes nothing into
 your project. A chat you take back out of the archive takes its items with
 it. **Collect Open Items from Archived Chats…** in the command palette does
-the same for chats you archived earlier. An item that a tool files for every
+the same for chats you archived earlier.
+
+Items close themselves once they are settled, so the list does not only grow.
+After each archived chat, and when a chat runs `chats.mjs items recheck`,
+every open item is held against three things: the last report of its own
+chat, facts a machine can look up (the state of a pull request, a release or
+a branch on GitHub through `gh`, whether a path the item names exists), and
+what your other chats wrote since. A small model
+(`openEditorsTools.archive.recheckModel`, Haiku unless set) closes an item
+only with words copied from that evidence; everything else stays open. An
+item that names a later day ("from 30.12.") is not looked at before that day.
+`chats.mjs items list` shows each closed item with the reason, and an item
+you open again with `items reopen` is never closed automatically again.
+
+An item that a tool files for every
 workspace, such as the weekly tidy of the project files, also comes once as a
 VS Code notification; when it carries a pull request link, its button opens it.
 
@@ -103,6 +117,9 @@ node ~/.claude/agent-view/chats.mjs send --chat "<name or id>" --message-file <f
 node ~/.claude/agent-view/chats.mjs read --chat "<name or id>" [--last N]
 node ~/.claude/agent-view/chats.mjs wait --chat "<name or id>" [--until idle] [--timeout <minutes>]
 node ~/.claude/agent-view/chats.mjs fork --chat "<name or id>" [--name "<name>"] [--section "<section>" | --no-section] [--message-file <file>]
+node ~/.claude/agent-view/chats.mjs items list [--open] [--all]
+node ~/.claude/agent-view/chats.mjs items done <id> | dismiss <id> | reopen <id>
+node ~/.claude/agent-view/chats.mjs items recheck [--dry-run]
 ```
 
 - **new** opens a normal Claude tab, the same one **New Claude Chat** opens,
@@ -118,6 +135,13 @@ node ~/.claude/agent-view/chats.mjs fork --chat "<name or id>" [--name "<name>"]
   that setting is on. A Claude or Antigravity chat that is working, waits for
   an answer or waits for its background agents stays, and the tool says why.
   The asking chat cannot archive itself.
+- **items** is the list of open items. `items list` shows this workspace's
+  items with their ids, and the closed ones with who closed them and why
+  (`--open` leaves those out, `--all` adds other workspaces). `items done` and
+  `items dismiss` tick an item off like the buttons in the panel, and
+  `items reopen` brings one back; an id may be shortened to its first
+  characters. `items recheck` closes what got settled since and prints each
+  closed item with its reason; `--dry-run` only says what it would close.
 - **Antigravity chats** are steered through Antigravity's local hub, without
   opening them in Antigravity's window. `new --kind antigravity` opens a
   conversation under the name, in the section and in the Antigravity project
@@ -649,7 +673,10 @@ Everything runs locally. Concretely, the extension:
   on your own account, and keeps the digest in `~/.claude/agent-view/archive/digests` while the chat
   has an open item. A chat on a
   remote host is read over your ssh login first. The list of open items and a log line per chat stay
-  in the same folder;
+  in the same folder. The check that closes settled items reads the last part of your recent Claude
+  transcripts on this machine, sends the passages that speak of an open item to Claude in the same
+  kind of run, and asks GitHub through your `gh` login for the pull requests, releases and branches
+  an item names;
 - sends nothing anywhere else.
 
 ## Trademarks

@@ -3,7 +3,7 @@
   "displayName": "Agent View",
   "description": "One panel for every Claude Code, Codex and Antigravity chat: live status, context, cost, running subagents and account usage.",
   "publisher": "tuscheteam",
-  "version": "0.16.22",
+  "version": "0.16.23",
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -204,6 +204,12 @@
           "type": "string",
           "default": "opus",
           "markdownDescription": "Model for the run that collects open items from an archived chat: an alias or a model id that `claude --model` accepts.",
+          "scope": "application"
+        },
+        "openEditorsTools.archive.recheckModel": {
+          "type": "string",
+          "default": "haiku",
+          "markdownDescription": "Model for the check that closes open items once they are settled: after each archived chat, and on `chats.mjs items recheck`, every open item is held against the end of its chat, the state of pull requests and releases it names, and what other chats wrote since. An alias or a model id that `claude --model` accepts.",
           "scope": "application"
         },
         "openEditorsTools.accounts.enabled": {
