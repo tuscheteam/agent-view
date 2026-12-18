@@ -172,7 +172,10 @@ function hubPost(hub, rpcPath, body = {}, { timeoutMs = HUB_TIMEOUT_MS } = {}) {
 				res.on('error', (err) => finish({ ok: false, status: 0, error: err && err.message ? err.message : String(err) }));
 				res.on('end', () => {
 					if (res.statusCode !== 200) {
-						finish({ ok: false, status: res.statusCode, error: `HTTP ${res.statusCode}` });
+						// A Connect error carries its reason as {code, message}.
+						let why = '';
+						try { const e = JSON.parse(raw); why = e && typeof e.message === 'string' ? e.message.slice(0, 300) : ''; } catch (_) { /* no JSON body */ }
+						finish({ ok: false, status: res.statusCode, error: `HTTP ${res.statusCode}${why ? `: ${why}` : ''}` });
 						return;
 					}
 					const ct = String(res.headers['content-type'] || '').toLowerCase();
@@ -725,6 +728,24 @@ class AntigravityIndex {
 			deliveryStrategy: 'MESSAGE_DELIVERY_STRATEGY_WHEN_IDLE',
 		}, { timeoutMs: HUB_SEND_TIMEOUT_MS });
 		return res && res.ok ? null : `the Antigravity hub refused the message (${(res && res.error) || 'no answer'})`;
+	}
+
+	// A new conversation that carries the source's steps up to atStep, the
+	// hub's own fork (ForkConversation, tried 2026-12-18): the fork keeps the
+	// source's title and project and waits for a message. The hub refuses a
+	// step that is a user message. Returns { id } or { error }.
+	async forkConversation(sourceId, atStep) {
+		if (!sourceId || !Number.isInteger(atStep) || atStep < 0) return { error: 'no conversation or no step to fork at' };
+		const hub = this.findHub(this.dataDir()) || this.hub;
+		if (!hub) return { error: 'Antigravity is not running' };
+		const res = await this.post(hub, '/exa.language_server_pb.LanguageServerService/ForkConversation', {
+			sourceCascadeId: String(sourceId),
+			forkAtStepIndex: atStep,
+		}, { timeoutMs: HUB_SEND_TIMEOUT_MS });
+		const id = res && res.ok && res.data && (res.data.newCascadeId || res.data.newConversationId);
+		if (!id) return { error: `the Antigravity hub did not fork the conversation (${(res && res.error) || 'no new conversation in its answer'})` };
+		this.hub = hub;
+		return { id: String(id) };
 	}
 
 	// The models the conversation picker offers: [{ id, label }], or null

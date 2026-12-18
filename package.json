@@ -3,7 +3,7 @@
   "displayName": "Agent View",
   "description": "One panel for every Claude Code, Codex and Antigravity chat: live status, context, cost, running subagents and account usage.",
   "publisher": "tuscheteam",
-  "version": "0.16.21",
+  "version": "0.16.22",
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -565,6 +565,11 @@
         "category": "Agent View"
       },
       {
+        "command": "openEditorsTools.forkChat",
+        "title": "Fork",
+        "category": "Agent View"
+      },
+      {
         "command": "openEditorsTools.markChatUnread",
         "title": "Mark as Unread",
         "category": "Agent View"
@@ -853,6 +858,10 @@
         {
           "command": "openEditorsTools.copyOpenItems",
           "when": "false"
+        },
+        {
+          "command": "openEditorsTools.forkChat",
+          "when": "false"
         }
       ],
       "webview/context": [
@@ -882,6 +891,11 @@
           "command": "openEditorsTools.openChatInSidePanel",
           "when": "view == openEditorsTools.chats && viewItem =~ /^(claudeChat|closedClaudeChat|codexChat|closedCodexChat)$/",
           "group": "open@2"
+        },
+        {
+          "command": "openEditorsTools.forkChat",
+          "when": "view == openEditorsTools.chats && viewItem =~ /^(claudeChat|closedClaudeChat|antigravityChat|claudeChatArchived|closedClaudeChatArchived|antigravityChatArchived)$/",
+          "group": "open@3"
         },
         {
           "command": "openEditorsTools.renameChat",

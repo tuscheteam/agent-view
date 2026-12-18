@@ -67,6 +67,14 @@ the same for chats you archived earlier. An item that a tool files for every
 workspace, such as the weekly tidy of the project files, also comes once as a
 VS Code notification; when it carries a pull request link, its button opens it.
 
+**Fork** (right-click a Claude or Antigravity chat) opens a new chat that
+carries the whole conversation so far and goes on by itself; the original stays
+as it is. The fork sits in the same section under "<name> (Fork)" and opens in
+front. A chat that is working is forked at its last finished answer. A Claude
+fork is a copy of the chat's transcript under a new session id, the copy Claude
+Code's own fork writes, with its subagent transcripts and the file backups that
+rewind uses; an Antigravity fork comes from Antigravity's hub.
+
 **New Section** in the view's title bar creates one. Right-click a section to
 rename or delete it; deleting a section puts its chats back in the history and
 touches nothing else. A section outlives its chats: close a chat and reopen it
@@ -94,6 +102,7 @@ node ~/.claude/agent-view/chats.mjs new --kind antigravity --name "<name>" [--se
 node ~/.claude/agent-view/chats.mjs send --chat "<name or id>" --message-file <file>
 node ~/.claude/agent-view/chats.mjs read --chat "<name or id>" [--last N]
 node ~/.claude/agent-view/chats.mjs wait --chat "<name or id>" [--until idle] [--timeout <minutes>]
+node ~/.claude/agent-view/chats.mjs fork --chat "<name or id>" [--name "<name>"] [--section "<section>" | --no-section] [--message-file <file>]
 ```
 
 - **new** opens a normal Claude tab, the same one **New Claude Chat** opens,
@@ -122,6 +131,20 @@ node ~/.claude/agent-view/chats.mjs wait --chat "<name or id>" [--until idle] [-
   runs a long `wait` as a background command, or passes `--timeout 9` or
   less, because its shell commands end after 10 minutes. A file name `-`
   reads the message from standard input.
+- **fork** does what **Fork** does, for a Claude or an Antigravity chat: the
+  fork lands in the original's section under "<name> (Fork)" unless `--name`,
+  `--section` or `--no-section` say otherwise, and the tab you were on stays
+  in front. With `--message-file` the fork starts on that message at once;
+  when the message did not arrive, the tool says why and ends with exit 6.
+  The answer names the fork's id and, for a Claude fork, its SendMessage
+  address. Afterwards the fork is a chat like any other.
+  A Claude fork gets its first message through a SessionStart hook: Claude
+  Code hands the chat's own message socket only to the chat's child
+  processes, so the first fork with a message adds one entry to
+  `~/.claude/settings.json` that runs `~/.claude/agent-view/fork-start.mjs`.
+  For every other chat it ends at once; uninstalling Agent View removes it.
+  A settings file with comments gets no hook: the fork still comes, and the
+  answer says its message could not go.
 
 The tool talks to the Agent View of an open VS Code window, so it answers only
 while one runs. A chat opened by a `vscode://anthropic.claude-code/open` link

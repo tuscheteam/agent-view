@@ -19,6 +19,7 @@ const { LeaderboardViewProvider, infoLines } = require('./leaderboardView');
 const { AntigravityIndex, AntigravityWorkspaceState, antigravityStateOf, antigravityDir, transcriptFileOf, readReplies } = require('./antigravity');
 const agentRequests = require('./agentRequests');
 const archiveItems = require('./archiveItems');
+const chatFork = require('./chatFork');
 
 // A CHATS tree of our own, because the built-in OPEN EDITORS rows cannot carry
 // extra information: Claude chats are createWebviewPanel("claudeVSCodePanel")
@@ -6051,6 +6052,173 @@ function register(context) {
 		};
 	};
 
+	// ── Forking a chat (chatFork.js) ────────────────────────────────────────
+	// A fork carries the chat's conversation so far and goes on by itself; the
+	// original stays as it is. A chat at work is forked at its last finished
+	// answer. A fork's first message reaches a Claude chat through a
+	// SessionStart hook (tools/fork-start.mjs), an Antigravity chat through the
+	// hub, like send.
+	// Longer than fork-start.mjs keeps trying (60 s), so a message that comes
+	// late is never reported as lost.
+	const FORK_RECEIPT_WAIT_MS = 70000;
+	const forkHookReady = () => {
+		const claudeDir = claudeConfigDir();
+		const script = chatFork.installHookScript(path.join(__dirname, 'tools', 'fork-start.mjs'), claudeDir);
+		const node = chatFork.findNode();
+		const command = node ? chatFork.hookCommand(node, script, false) : chatFork.hookCommand(process.execPath, script, true);
+		if (chatFork.ensureForkHook(claudeDir, command)) log(`fork: added the SessionStart hook that gives a fork its first message (${command})`);
+	};
+	// The registry record of the fork's process: the session id is new, so
+	// the first live record that carries it is the fork's.
+	const waitForSessionId = async (sessionId, waitMs = NEW_CHAT_WAIT_MS) => {
+		const until = Date.now() + waitMs;
+		while (Date.now() < until) {
+			const rec = sessionRecords().find((r) => r.sessionId === sessionId && r.pid && processTools.alive(r.pid));
+			if (rec) return rec;
+			await sleep(200);
+		}
+		return null;
+	};
+	const waitForReceipt = async (sessionId) => {
+		const until = Date.now() + FORK_RECEIPT_WAIT_MS;
+		while (Date.now() < until) {
+			const r = chatFork.forkMessageReceipt(claudeConfigDir(), sessionId);
+			if (r) return r;
+			await sleep(300);
+		}
+		return null;
+	};
+	// Opens the fork's transcript in a Claude tab, under its name, the way a
+	// new chat for an agent opens (newChatForAgent): the name is in the
+	// shared setting only while this one process starts.
+	const openClaudeFork = (sessionId, name, { keepScreen }) => serializeLaunch(async () => {
+		if (!vscode.extensions.getExtension('Anthropic.claude-code')) throw new Error('the Claude Code extension is not installed in this window');
+		const release = await agentRequests.acquireLaunchLock(launchLock);
+		let rec = null;
+		let tab = null;
+		let prevTab = null;
+		try {
+			const beforeTabs = new Set(claudeTabs().map((t) => t.tab));
+			const groups = vscode.window.tabGroups.all;
+			const prevGroup = groups.findIndex((g) => g.isActive);
+			prevTab = prevGroup === -1 ? null : groups[prevGroup].activeTab;
+			await withSessionNameEnv(name, async () => {
+				const column = claudeColumn();
+				if (column !== null) await focusGroup(column);
+				await vscode.commands.executeCommand('claude-vscode.editor.open', sessionId);
+				const fresh = await waitNewTab(claudeTabs, beforeTabs);
+				tab = fresh ? claudeTabs().find((t) => t.tab === fresh) || null : null;
+				rec = await waitForSessionId(sessionId);
+			}, log);
+			// As in newChatForAgent: a process that starts after the name left
+			// the setting could take another chat's name, so the tab goes. The
+			// fork stays in the list as a closed chat.
+			if (!rec && tab && vscode.window.tabGroups.close) {
+				await Promise.resolve(vscode.window.tabGroups.close(tab.tab)).catch(() => {});
+				log(`fork: closed the tab of "${name}": no Claude process registered within ${Math.round(NEW_CHAT_WAIT_MS / 1000)} seconds`);
+				tab = null;
+			}
+		} finally {
+			release();
+		}
+		if (tab) boundTabs.set(tab.tab, sessionId);
+		if (keepScreen && prevTab) {
+			const g = vscode.window.tabGroups.all.findIndex((x) => x.tabs.includes(prevTab));
+			const i = g === -1 ? -1 : vscode.window.tabGroups.all[g].tabs.indexOf(prevTab);
+			if (i !== -1) await activateTab(g, i).catch(() => {});
+		}
+		return { rec, tab };
+	});
+	// undefined: the original's section; null: none; a name: that section.
+	const forkSectionFor = (x, value, fromSid) => {
+		if (value === undefined) return sectionStore.sectionOf(x.key) || null;
+		return sectionFor(value, fromSid);
+	};
+	// x: a row of the list. Returns what the tool prints.
+	const forkChat = async (x, { name, section, message, fromSid = null, keepScreen = false, openAntigravity = false }) => {
+		// The full name: a tab label is cut short.
+		const from = chatNames.get(x.key) || (x.row.data && x.row.data.title) || labelText(x.label);
+		const kind = kindOf(x.row);
+		const forkNameText = String(name || chatFork.forkName(from)).replace(/\s+/g, ' ').trim();
+		if (!forkNameText) throw new Error('a fork needs a name');
+		if (forkNameText.length > 80) throw new Error('a chat name has at most 80 characters');
+		const text = message === undefined || message === null ? null : agentText(message, 'the first message');
+		const sectionId = forkSectionFor(x, section, fromSid);
+		const working = !!workingState(x.row, liveSessionIds());
+		if (kind === 'claude') {
+			const data = x.row.data || {};
+			if (!data.file) throw new Error(`"${from}" has no transcript to fork yet`);
+			// Without the hook the fork still comes; the answer says why its
+			// first message could not go.
+			let hookError = null;
+			if (text) {
+				try { forkHookReady(); } catch (err) { hookError = err.message; }
+			}
+			chatFork.sweepForkMessages(claudeConfigDir());
+			const forked = await chatFork.forkClaudeTranscript({ srcFile: data.file, name: forkNameText, cut: working });
+			const sessionId = forked.sessionId;
+			const key = `claude:${sessionId}`;
+			chatNames.set(key, forkNameText);
+			if (sectionId) sectionStore.assign(key, sectionId);
+			if (text && !hookError) chatFork.writeForkMessage(claudeConfigDir(), sessionId, text);
+			log(`fork: "${from}" -> "${forkNameText}" as ${sessionId} (${forked.messages} messages${forked.cut ? ', cut at the last finished answer' : ''}${forked.subagents ? `, ${forked.subagents} subagent transcripts` : ''}${forked.backups ? `, ${forked.backups} file backups` : ''})`);
+			let opened;
+			try {
+				opened = await openClaudeFork(sessionId, forkNameText, { keepScreen });
+			} catch (err) {
+				if (text) chatFork.dropForkMessage(claudeConfigDir(), sessionId);
+				throw new Error(`the fork was written, but its tab did not open: ${err.message}`);
+			}
+			provider.refresh();
+			if (!opened.rec) {
+				if (text) chatFork.dropForkMessage(claudeConfigDir(), sessionId);
+				throw new Error(`the fork "${forkNameText}" was written and is in the list as a closed chat, but its Claude process did not start within ${Math.round(NEW_CHAT_WAIT_MS / 1000)} seconds${text ? '; its first message was not sent' : ''}`);
+			}
+			let started = false;
+			let messageError = hookError;
+			if (text && !hookError) {
+				const receipt = await waitForReceipt(sessionId);
+				started = receipt === 'sent';
+				if (!started) messageError = receipt ? receipt.replace(/^failed:\s*/, '') : 'the first message was not confirmed in time';
+				// Also when unconfirmed: a later start of the fork must not bring
+				// an old message, and a delivery still trying stops once the
+				// message is gone.
+				chatFork.dropForkMessage(claudeConfigDir(), sessionId);
+			}
+			if (messageError) log(`fork: first message for "${forkNameText}": ${messageError}`);
+			return {
+				kind: 'claude', id: sessionId, sessionId, name: forkNameText, from, section: sectionName(sectionId),
+				address: opened.rec ? (opened.rec.name || null) : null, cut: forked.cut, started, messageError,
+			};
+		}
+		if (kind === 'antigravity') {
+			const id = rowIdOf(x.row);
+			const entry = x.row.data || {};
+			const agWorking = working || entry.runState === 'RUN_STATE_RUNNING' || entry.runState === 'RUN_STATE_CANCELLING' || !!entry.waitingQuestion;
+			const step = chatFork.antigravityForkStep(transcriptFileOf(id, provider.antigravity.dataDir()), agWorking);
+			if (step < 0) throw new Error(`"${from}" has no finished answer yet; fork it once it has answered`);
+			await provider.antigravity.refresh().catch(() => {});
+			const res = await provider.antigravity.forkConversation(id, step);
+			if (res.error) throw new Error(res.error);
+			const newKey = `antigravity:${res.id}`;
+			applyRename({ key: newKey, remote: null, data: null }, forkNameText);
+			if (sectionId) sectionStore.assign(newKey, sectionId);
+			provider.antigravity.noteChange();
+			let started = false;
+			let messageError = null;
+			if (text) {
+				const failed = await provider.antigravity.sendMessage(res.id, text);
+				started = !failed;
+				messageError = failed || null;
+			}
+			log(`fork: Antigravity "${from}" -> "${forkNameText}" as ${res.id} at step ${step}${text ? (started ? ', first message sent' : `, first message failed: ${messageError}`) : ''}`);
+			if (openAntigravity) await openAntigravityConversation(res.id);
+			provider.refresh();
+			return { kind: 'antigravity', id: res.id, name: forkNameText, from, section: sectionName(sectionId), cut: agWorking, step, started, messageError };
+		}
+		throw new Error(`"${from}" is a ${kind} chat; Claude and Antigravity chats can be forked`);
+	};
+
 	const handleAgentRequest = async (req) => {
 		const fromSid = req.from && req.from.sessionId ? String(req.from.sessionId) : null;
 		const args = req.args || {};
@@ -6121,6 +6289,12 @@ function register(context) {
 			log(`agent chat: archived "${name}" (${x.key})${queued ? ', queued for its digest' : ''}`);
 			return { name, id, already: false, collecting: queued > 0 };
 		}
+		// args.section: absent for the original's section, null for none.
+		if (req.op === 'fork') {
+			const x = await findChat(args.chat);
+			const section = Object.prototype.hasOwnProperty.call(args, 'section') ? args.section : undefined;
+			return forkChat(x, { name: args.name, section, message: args.message, fromSid, keepScreen: true });
+		}
 		throw new Error(`unknown request "${req.op}"`);
 	};
 	const requests = new agentRequests.AgentRequests({
@@ -6158,6 +6332,11 @@ function register(context) {
 			}));
 		}
 		if (!agentRequests.installTool(path.join(__dirname, 'tools', 'chats.mjs'), claudeConfigDir())) log('agent chat: could not install the chats tool');
+		// The fork hook runs the installed copy: it follows this version too.
+		try {
+			const settings = JSON.parse(fs.readFileSync(path.join(claudeConfigDir(), 'settings.json'), 'utf8').replace(/^\uFEFF/, ''));
+			if (chatFork.hasForkHook(settings)) forkHookReady();
+		} catch (_) { /* no settings, or not plain JSON: no hook of ours */ }
 		requests.start();
 	}
 
@@ -6459,6 +6638,25 @@ function register(context) {
 			provider.seen.markUnread(sessionId, provider.tabLabels.get(sessionId));
 			provider.seen.flush();
 			provider.refresh();
+		}),
+
+		// Fork: a new chat with this chat's conversation so far, in the same
+		// section, named "<name> (Fork)", opened in front.
+		vscode.commands.registerCommand('openEditorsTools.forkChat', async (item) => {
+			const key = item && item.rowKey;
+			if (!key) return;
+			const x = (await provider.currentListing()).find((e) => e.key === key);
+			if (!x) return;
+			const from = labelText(x.label);
+			const busy = typeof vscode.window.setStatusBarMessage === 'function' ? vscode.window.setStatusBarMessage(`Agent View: forking "${from}"…`) : null;
+			try {
+				const r = await forkChat(x, { openAntigravity: true });
+				if (r.cut) vscode.window.showInformationMessage(`"${from}" is working, so its fork "${r.name}" ends at its last finished answer.`);
+			} catch (err) {
+				vscode.window.showErrorMessage(`Could not fork "${from}": ${err && err.message ? err.message : err}`);
+			} finally {
+				if (busy && typeof busy.dispose === 'function') busy.dispose();
+			}
 		}),
 
 		vscode.commands.registerCommand('openEditorsTools.archiveChat', async (item) => {

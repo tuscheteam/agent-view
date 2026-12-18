@@ -15,6 +15,8 @@
 //   vendor model stays);
 // - env.CLAUDE_CODE_OAUTH_TOKEN in ~/.claude/settings.json when the Accounts
 //   panel wrote it (~/.agent-view/accounts-written.json holds its fingerprint);
+// - the SessionStart hook in ~/.claude/settings.json that runs
+//   agent-view/fork-start.mjs (a fork's first message);
 // A settings file that does not parse as plain JSON (JSONC comments) is left
 // untouched; the README's manual steps cover that case.
 const fs = require('fs');
@@ -94,11 +96,40 @@ function stripPickerRows() {
 	return true;
 }
 
+// The SessionStart hook chatFork.js adds for a fork's first message; its
+// script under ~/.claude/agent-view goes with the extension's other files there.
+function stripForkHook() {
+	const file = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'settings.json');
+	let settings;
+	try { settings = readJson(file); } catch (_) { return false; }
+	const list = settings.hooks && settings.hooks.SessionStart;
+	if (!Array.isArray(list)) return false;
+	const ours = (h) => h && typeof h.command === 'string' && h.command.includes('agent-view/fork-start.mjs');
+	let wrote = false;
+	const kept = [];
+	for (const m of list) {
+		if (m && Array.isArray(m.hooks) && m.hooks.some(ours)) {
+			wrote = true;
+			const rest = m.hooks.filter((h) => !ours(h));
+			if (rest.length) kept.push({ ...m, hooks: rest });
+		} else kept.push(m);
+	}
+	if (!wrote) return false;
+	if (kept.length) settings.hooks.SessionStart = kept;
+	else {
+		delete settings.hooks.SessionStart;
+		if (!Object.keys(settings.hooks).length) delete settings.hooks;
+	}
+	fs.writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`);
+	return true;
+}
+
 try {
 	for (const file of userSettingsFiles()) {
 		try { if (stripRouterEnv(file)) console.log(`agent-view uninstall: removed router environment entries from ${file}`); } catch (_) { /* locked or read-only */ }
 	}
 	try { if (stripPickerRows()) console.log('agent-view uninstall: removed Agent View rows from the Claude Code model menu'); } catch (_) { /* locked or read-only */ }
+	try { if (stripForkHook()) console.log('agent-view uninstall: removed the SessionStart hook that gave forks their first message'); } catch (_) { /* locked or read-only */ }
 	// An added Claude account the Accounts panel put into Claude Code's
 	// settings: back to the /login account. A token the user set by hand stays.
 	try {

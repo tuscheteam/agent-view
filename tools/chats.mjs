@@ -16,10 +16,19 @@
 //   node chats.mjs rename --chat "<name or session id>" --name "<new name>"
 //   node chats.mjs move --chat "<name or session id>" (--section "<section>" | --no-section)
 //   node chats.mjs archive --chat "<name or session id>"
+//   node chats.mjs fork --chat "<name or id>" [--name "<name>"] [--section "<section>" | --no-section] [--message-file <file>]
 //
 // archive does what the Archive click in the Chats view does. A chat that
 // works, or that waits for an answer, stays; a chat never archives itself.
 // list leaves archived chats out; --archived shows them, marked.
+//
+// fork opens a new chat that carries the whole conversation of a Claude or
+// Antigravity chat so far and goes on by itself; the original stays as it
+// is. A chat at work is forked at its last finished answer. The fork lands in
+// the original's section under "<name> (Fork)" unless --section, --no-section
+// or --name say otherwise. With --message-file the fork starts on that
+// message at once (exit 6 when that message did not arrive). Afterwards it is
+// a chat like any other: SendMessage or send reach it, archive files it away.
 //
 // A new Claude chat opens empty; give it its first message with SendMessage
 // to the address the answer names. Antigravity chats take their messages
@@ -33,7 +42,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 const PROTOCOL = 1;
-const TIMEOUT_MS = { list: 20000, new: 60000, 'new-antigravity': 60000, rename: 20000, move: 20000, archive: 20000, send: 30000, read: 20000 };
+const TIMEOUT_MS = { list: 20000, new: 60000, 'new-antigravity': 60000, rename: 20000, move: 20000, archive: 20000, send: 30000, read: 20000, fork: 180000 };
 // wait asks for the chat's state this often, and wants the same answer
 // twice: a message queued behind a turn starts a moment after that turn ends.
 const WAIT_POLL_MS = 5000;
@@ -58,6 +67,7 @@ function usage(message) {
 		'  node chats.mjs rename --chat "<name or session id>" --name "<new name>"',
 		'  node chats.mjs move --chat "<name or session id>" (--section "<section>" | --no-section)',
 		'  node chats.mjs archive --chat "<name or session id>"',
+		'  node chats.mjs fork --chat "<name or id>" [--name "<name>"] [--section "<section>" | --no-section] [--message-file <file>]',
 		'  add --json for the raw answer',
 		'',
 	].join('\n'));
@@ -192,7 +202,7 @@ function printList(answer) {
 }
 
 const { op, opts } = parseArgs(process.argv.slice(2));
-if (!op || !['list', 'new', 'send', 'read', 'wait', 'rename', 'move', 'archive'].includes(op)) usage(op ? `unknown command ${op}` : null);
+if (!op || !['list', 'new', 'send', 'read', 'wait', 'rename', 'move', 'archive', 'fork'].includes(op)) usage(op ? `unknown command ${op}` : null);
 
 // The text of --message-file: a file, or - for standard input.
 function messageFrom(file) {
@@ -206,6 +216,7 @@ function messageFrom(file) {
 const allowed = {
 	list: ['archived'], new: ['name', 'section', 'noSection', 'kind', 'model', 'messageFile'], send: ['chat', 'messageFile'],
 	read: ['chat', 'last'], wait: ['chat', 'until', 'timeout'], rename: ['chat', 'name'], move: ['chat', 'section', 'noSection'], archive: ['chat'],
+	fork: ['chat', 'name', 'section', 'noSection', 'messageFile'],
 };
 for (const key of Object.keys(opts)) {
 	if (key === 'json' || allowed[op].includes(key)) continue;
@@ -264,6 +275,16 @@ if (op === 'archive') {
 	if (!opts.chat || !opts.chat.trim()) usage('archive needs --chat');
 	args = { chat: opts.chat.trim() };
 }
+if (op === 'fork') {
+	if (!opts.chat || !opts.chat.trim()) usage('fork needs --chat');
+	if (opts.section && opts.noSection) usage('give --section or --no-section, not both');
+	if (opts.name !== undefined && !opts.name.trim()) usage('--name is empty');
+	args = { chat: opts.chat.trim() };
+	if (opts.name) args.name = opts.name.trim();
+	if (opts.noSection) args.section = null;
+	else if (opts.section) args.section = opts.section.trim();
+	if (opts.messageFile) args.message = messageFrom(opts.messageFile);
+}
 // wait: the chat's state again and again, through read, until it is done
 // twice in a row, stopped without an answer twice in a row, asks a question,
 // or the time is up. After the first answer it asks by the chat's id, so a
@@ -301,7 +322,7 @@ if (op === 'list' && answer.ok && !opts.archived && Array.isArray(answer.chats))
 }
 if (opts.json) {
 	process.stdout.write(`${JSON.stringify(answer, null, 2)}\n`);
-	process.exit(answer.ok ? exitCode : 1);
+	process.exit(!answer.ok ? 1 : (op === 'fork' && answer.messageError ? 6 : exitCode));
 }
 if (!answer.ok) {
 	process.stderr.write(`Agent View: ${answer.error}\n`);
@@ -350,5 +371,16 @@ if (op === 'rename') process.stdout.write(`Renamed "${answer.from}" to "${answer
 if (op === 'archive') {
 	if (answer.already) process.stdout.write(`"${answer.name}" was archived already.\n`);
 	else process.stdout.write(`Archived "${answer.name}".${answer.collecting ? ' Its digest and open items are collected in the background.' : ''}\n`);
+}
+if (op === 'fork') {
+	const where = answer.section ? `in section ${answer.section}` : 'outside any section';
+	const kindName = answer.kind === 'antigravity' ? 'Antigravity chat' : 'Claude chat';
+	process.stdout.write(`Forked "${answer.from}" into the ${kindName} "${answer.name}" ${where} (id ${answer.id}).\n`);
+	if (answer.cut) process.stdout.write(`"${answer.from}" was working: the fork ends at its last finished answer.\n`);
+	if (answer.started) process.stdout.write('It works on its first message.\n');
+	else if (answer.messageError) process.stdout.write(`Its first message did not arrive: ${answer.messageError}.\n`);
+	if (answer.kind === 'antigravity') process.stdout.write('Reach it with send, read and wait.\n');
+	else process.stdout.write(answer.address ? `SendMessage reaches it as "${answer.address}".\n` : 'Its process has no address yet; run list in a few seconds.\n');
+	if (answer.messageError) process.exit(6);
 }
 if (op === 'move') process.stdout.write(`Moved "${answer.name}" ${answer.section ? `to section ${answer.section}` : 'out of its section'}.\n`);
