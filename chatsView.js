@@ -5841,20 +5841,36 @@ function register(context) {
 	// Off unless the user turns it on: each archived chat costs one headless
 	// Claude run.
 	const collectOpenItemsOn = () => vscode.workspace.getConfiguration('openEditorsTools').get('archive.collectOpenItems', false) === true;
-	// What the worker needs to read one chat: where its transcript is, and the
-	// folders Claude may look into to see what was settled since.
+	// The memory notes that facts from an archived chat go into: those of the
+	// chat's own project beside its transcript, else those of the workspace.
+	// A chat in a git worktree has none of its own; Claude Code keeps one
+	// memory folder per repository. Only a folder that is there counts.
+	const memoryDirFor = (transcript) => {
+		if (vscode.workspace.getConfiguration('openEditorsTools').get('archive.saveFacts', true) === false) return null;
+		const own = transcript ? path.join(path.dirname(transcript), 'memory') : null;
+		if (own && fs.existsSync(own)) return own;
+		const first = (vscode.workspace.workspaceFolders || [])[0];
+		const project = first && first.uri && first.uri.fsPath ? projectDirFor(first.uri.fsPath) : null;
+		const shared = project ? path.join(project, 'memory') : null;
+		return shared && fs.existsSync(shared) ? shared : null;
+	};
+	// What the worker needs to read one chat: where its transcript is, the
+	// folders Claude may look into to see what was settled since, and the
+	// memory notes facts go into.
 	const archiveJobOf = (x) => {
 		const row = x && x.row;
 		if (!row || !x.key) return null;
 		const sectionId = sectionStore.sectionOf(x.key) || null;
 		const folders = (vscode.workspace.workspaceFolders || []).map((f) => f && f.uri && f.uri.fsPath).filter(Boolean).slice(0, 3);
 		const at = archivedChats.archivedAt(x.key);
+		const data = row.data || {};
+		const isClaude = row.kind === 'claude' || row.kind === 'claude-closed';
+		const memoryDir = memoryDirFor(isClaude ? data.file : null);
 		const job = {
 			key: x.key, name: labelText(x.label), sectionId, section: sectionName(sectionId), scope: archiveScope(),
-			archivedAt: Number.isFinite(at) ? at : Date.now(), readDirs: folders,
+			archivedAt: Number.isFinite(at) ? at : Date.now(), readDirs: folders, ...(memoryDir ? { memoryDir } : {}),
 		};
-		const data = row.data || {};
-		if (row.kind === 'claude' || row.kind === 'claude-closed') {
+		if (isClaude) {
 			if (!data.file) return null;
 			// Claude's notes for the project sit beside its transcripts.
 			return { ...job, kind: 'claude', file: data.file, readDirs: [...folders, path.join(path.dirname(data.file), 'memory')] };
@@ -7006,10 +7022,13 @@ function register(context) {
 		// off. Each one costs a Claude run, so the user picks how far back.
 		vscode.commands.registerCommand('openEditorsTools.collectOpenItems', async () => {
 			const handled = archiveItems.handledKeys(claudeConfigDir());
-			const waiting = new Set(archiveItems.queued(claudeConfigDir()).map((job) => job.key));
+			const inQueue = archiveItems.queued(claudeConfigDir());
+			const waiting = new Set(inQueue.map((job) => job.key));
+			// A chat that waits only for its fact check was read already.
+			const reading = inQueue.filter((job) => !Array.isArray(job.pendingFacts)).length;
 			const todo = (await provider.currentListing()).filter((x) => x.key && x.archived && !handled.has(x.key) && !waiting.has(x.key) && archiveJobOf(x));
 			if (!todo.length) {
-				vscode.window.showInformationMessage(waiting.size ? `${waiting.size} archived chat(s) are being read already.` : 'Every archived chat whose transcript is still there has been read.');
+				vscode.window.showInformationMessage(reading ? `${reading} archived chat(s) are being read already.` : 'Every archived chat whose transcript is still there has been read.');
 				return;
 			}
 			const within = (ms) => todo.filter((x) => Date.now() - archivedChats.archivedAt(x.key) < ms);

@@ -565,7 +565,7 @@ because each archived chat costs one Claude run.
   workspace folders and the project's notes to drop what was settled since.
   `--permission-mode manual` keeps the read tools inside those folders even when the user's own
   default is auto mode: a headless run cannot ask, so a read anywhere else is refused (checked live:
-  a file in an added folder was read, one beside it was refused). It lists at most six items. A
+  a file in an added folder was read, one beside it was refused). It lists at most fifteen items. A
   failed run leaves the chat queued, waits 30 minutes and gives up after three tries. A usage limit
   stops the whole run instead: every queued chat waits an hour and none loses a try. A remote
   transcript comes over ssh with compression and a 15 minute limit.
@@ -587,9 +587,8 @@ because each archived chat costs one Claude run.
   what was found, where the digest is, what the run cost.
 - **Tree.** A section's first child is "N open items", closed until opened, with one row per item.
   It is not a chat row: the spinner skips it, a drop on it does nothing, and it has no row key.
-- **Not done on purpose.** The run writes no file in the project and no memory note. A wrong fact
-  written automatically does more harm than a missing one, and the measurement showed the facts
-  were there already.
+- **Not done on purpose.** The run writes no file in the project. Up to 0.16.24 it wrote no memory
+  note either; since 0.16.25 it saves checked facts (see "Whole chats and their facts").
 - **Tests.** `tests/archiveitemstest.js`; Claude and ssh are stand-in processes.
 
 ### Open items close themselves (0.16.23)
@@ -713,6 +712,95 @@ user's go. Three causes, each with its own fix.
   section.
 - **Tests.** `tests/sectionnesttest.js` (store, tree, drop, commands, selection),
   `tests/sectionstest.js` case o5, and `tests/agentchatstest.js` (the section commands).
+
+### Whole chats and their facts (0.16.25)
+
+An audit on 2026-12-18 read 42 archived chats in full with independent agents and checked every
+finding. The archive run had found about half of the items that were really still open. Most of the
+missed ones were in text the run never saw: the digest cut each agent reply after 1500 characters,
+and long chats lost their middle. The rest were kinds the prompt did not name: work the user said
+they would do themselves, a defect the agent left as "separate issue, not blocking", and work built
+on a branch or preview that was never merged or deployed. The audit also found facts that existed
+only in the chats, such as settings that work, causes found and decisions stated.
+
+- **Whole chat.** The first rendering level keeps every message whole. A chat that does not fit in
+  one prompt (`MAX_PROMPT_CHARS`, 250,000 characters) is cut at message borders (`chunkParts`) and
+  read in parts, oldest first. Each part's run gets what the runs before it returned (`<so_far>`)
+  and returns the whole list again, updated. Only the run for the last part has the read tools and
+  the agent's last report. A single message longer than half a part is shortened. A part whose run
+  fails fails the whole chat, which is then tried again like any failed run; what the runs before
+  it cost stays in the queue entry (`spentUsd`) and goes into the log line at the end. A chat of
+  more than `MAX_PARTS` (12) parts, as much as the digest keeps, is read from its last 12, and
+  the log line says how many were left out (`skippedParts`); without that cap one very long chat
+  could hold the queue for hours.
+- **Prompt.** The task list names the kinds the audit found missing, and a step the agent handed
+  to the user that the result waits for (a purchase, a setting only the user can reach, a test on
+  another machine). It leaves out a known limit or caveat the agent reported without a promise to
+  fix it ("Grenzen", "not checked", "P3"); a test on 2026-12-19 found such notes were most of the
+  items that were no items at all. It lists at most fifteen items and twelve facts: a long chat
+  read in full had ten real items and the old cap of ten cut some off.
+- **Item check.** A test on 2026-12-19 read the 42 chats again and a judge compared the result
+  with the audit: the extract found about 85% of the real items, but about a third of what it
+  filed had been settled after the chat (the project parked, a card moved to Done, the code
+  changed). The extract looks only briefly. `checkItems` runs a second `claude -p` at high effort
+  with the same read tools, which tries to refute each item in the memory notes, the project state
+  and plan files and the code. It settles an item only on a line it quotes from a file, and
+  `lineHolds` checks that the line stands in that file and that the file lies in a folder the run
+  could read (drive letters compared without case). A quote under 20 characters settles nothing,
+  and neither does a line that carries this chat's own fact mark: the facts are written after the
+  items are filed, but a chat archived a second time finds its first facts in the notes. A
+  settled item is filed as done (`closedBy: 'archive'`) with the file and the line as the reason,
+  so it is on record and the user can open it again. A failed check leaves every item open. The
+  older settle check (`judgeItems`, other chats and lookups) then runs on what is left.
+- **Facts.** Only with a memory folder in the job (`memoryDir`) and `archive.saveFacts` on. The
+  folder is the project's own beside the transcript, else the workspace's (a chat in a git worktree
+  has none of its own). Codex, Antigravity and remote chats have no Claude memory folder, so their
+  facts go into the workspace's: the Chats view lists only the workspace's chats, and the
+  workspace's Claude chats are the ones that read them. Each fact carries a quote, and
+  `evidenceHolds` drops a fact whose quote is not in the chat: a model that invents a quote has invented the fact too. A second `claude -p` run
+  at high effort, with read tools on the memory folder and the workspace, tries to refute each fact
+  and says where a kept one goes: an existing note, or a new note listed in an `area-*.md` note or
+  in `MEMORY.md`. The check sees each quote with 1500 characters of the chat on either side
+  (`contextOf`). With the quote alone it dropped correct facts in the first test run, because a
+  fact said more than its few quoted words. When the chat supports only part of a fact, the check
+  returns that part as `text`, and the part is saved. The check also searches READMEs, skills and
+  code comments, and drops the result of one task (a count, a list, a one-off fix) unless a later
+  chat must not do it again: in the test, about a third of the saved facts were written in the
+  code already and some were of use for that day only. Facts are written after the items are
+  checked and filed. A fact or quote with a key, a token or a password in it (`SECRET`) never
+  reaches the check. A check that does not answer (a usage limit, no JSON) leaves the facts in
+  the queue entry (`pendingFacts`): the chat counts as read, and a later worker run repeats only
+  the fact check, up to three times, then logs `facts-failed`. `writeFact` accepts only a plain
+  file name inside the memory folder. `MEMORY.md` and the `area-*.md` notes are indexes
+  (`isIndexName`): a fact the check puts into one gets a note of its own listed there, and no new
+  note gets an index's name. It appends to an existing note, writes a new note with `wx`, and
+  skips a fact whose text any note holds already. Descriptions are written as JSON strings, which
+  YAML reads with their backslashes and quotes intact. A folder without `MEMORY.md`
+  gets one, because Claude Code loads a note only through it. Two facts that the check puts into
+  the same new note share that note. A note the check names that is not there is created under
+  that name; without any name the note is named after the fact's first words. Every saved fact
+  goes to `facts.jsonl` with its quote, and the log line counts them.
+- **Memory size.** Every chat loads `MEMORY.md`, and Claude Code reads only its first 200 lines;
+  a note that keeps getting facts would grow without end. Three rules keep both in bounds. A new
+  note is listed in the `area-*.md` note the check names. Without one it goes into `MEMORY.md`
+  only while the folder has no area notes and the index has fewer than `INDEX_ROOM_LINES` (100)
+  lines; else into `area-archived-chats.md`, the archive's own area note, which `MEMORY.md`
+  names once (`indexFor`). In a `MEMORY.md` of 190 lines or more that line goes to the top, where
+  Claude Code still reads it. A note the archive writes carries `source: agent-view-archive` in its
+  frontmatter. When a fact would push such a note past `NOTE_MAX_CHARS` (6000), `condenseNote`
+  has Claude write the note's text again, shorter: repeats merged, a fact dropped only when a
+  later one replaces it, every name, path, number, date and link kept. The new fact is added
+  after that text word for word, so the run cannot drop it. The old note goes to `notes-backup/`
+  in the archive folder first. Nothing changes when the answer is too long, shorter than a third
+  of the old text (at most 1500 characters asked), misses a link `](x.md)` of the old text, or
+  when the note changed on disk while the run worked; the fact then gets a note of its own. An
+  index is never shortened: in the review of this release a test answer of a few lines passed
+  the old checks and would have dropped most links of the archive's own index. A note
+  without the mark was written by hand and is never rewritten: when a fact would overfill it,
+  its facts from archived chats go into one note beside it (`<name>-more.md`), which carries the
+  mark and is kept short like any note of the archive. In a test against a copy of the real
+  memory folder, `MEMORY.md` stayed unchanged and every new note was listed in an area note.
+- **Tests.** `tests/archiveitemstest.js` cases g7b, z and zz (zz17 to zz25 for the review fixes).
 
 ## Most-recent-first ordering
 

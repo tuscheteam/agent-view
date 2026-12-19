@@ -3,7 +3,7 @@
   "displayName": "Agent View",
   "description": "One panel for every Claude Code, Codex and Antigravity chat: live status, context, cost, running subagents and account usage.",
   "publisher": "tuscheteam",
-  "version": "0.16.24",
+  "version": "0.16.25",
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -197,7 +197,13 @@
         "openEditorsTools.archive.collectOpenItems": {
           "type": "boolean",
           "default": false,
-          "markdownDescription": "When a chat is archived, keep a digest of it and collect the questions nobody answered and the work left for later. They appear as **N open items** under the chat's section. Each archived chat costs one headless Claude run on your account, with read-only tools. Digests and the list stay on this machine under `~/.claude/agent-view/archive`.",
+          "markdownDescription": "When a chat is archived, keep a digest of it and collect the questions nobody answered and the work left for later. They appear as **N open items** under the chat's section. Each archived chat costs a few headless Claude runs on your account, with read-only tools: a long chat is read in parts, and what it found is checked once more. Digests and the list stay on this machine under `~/.claude/agent-view/archive`.",
+          "scope": "application"
+        },
+        "openEditorsTools.archive.saveFacts": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "With **collectOpenItems** on: also keep what an archived chat found out or decided that is written down nowhere else (a cause found, a setting that works, a decision you stated). Each fact must quote the chat word for word, and a second run checks it against the memory notes and the project before it is added to Claude Code's memory notes of the project. Every saved fact is listed in `~/.claude/agent-view/archive/facts.jsonl`.",
           "scope": "application"
         },
         "openEditorsTools.archive.openItemsModel": {

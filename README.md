@@ -65,6 +65,24 @@ your project. A chat you take back out of the archive takes its items with
 it. **Collect Open Items from Archived Chats…** in the command palette does
 the same for chats you archived earlier.
 
+The whole chat is read, a long one in parts. A second run looks in the
+memory notes, the project's plans and the code for each item before it is
+filed: an item settled after the chat (the work done, dropped or overtaken)
+is filed as done, with the line that shows it. The same run also keeps what
+the chat found out or decided that is written down nowhere else, such as a
+cause found, a setting that works or a decision you stated. A fact is kept
+only when it quotes the chat word for word, and a second run checks it
+against the memory notes and the project before it goes into Claude Code's
+memory notes for the project, so later chats know it. Every saved fact is
+listed in `~/.claude/agent-view/archive/facts.jsonl`. The memory stays
+small enough to load: a new note is listed in an area note, not in
+`MEMORY.md`, and a note the archive wrote that would grow past about 6000
+characters is written again shorter (the old one is kept under
+`~/.claude/agent-view/archive/notes-backup`). Notes you wrote yourself,
+`MEMORY.md` and the area notes are never rewritten. A fact with a key, a
+token or a password in it is never saved.
+`openEditorsTools.archive.saveFacts` turns this off.
+
 Items close themselves once they are settled, so the list does not only grow.
 After each archived chat, and when a chat runs `chats.mjs items recheck`,
 every open item is held against three things: the last report of its own
@@ -638,7 +656,8 @@ running there.
 | --- | --- | --- |
 | `openEditorsTools.codexClosedDays` | `30` | Codex chats quiet for this many days collapse into one "older Codex chats hidden" row (click it to show all). `0` lists every Codex chat |
 | `openEditorsTools.remoteHosts` | `[]` | ssh hosts whose Claude Code chats join this list. Read once a minute in the background; a click opens `claude --resume` there |
-| `openEditorsTools.archive.collectOpenItems` | `false` | Read each archived chat once in the background, keep a digest of it and list its unanswered questions and follow-ups under its section. One headless Claude run per archived chat |
+| `openEditorsTools.archive.collectOpenItems` | `false` | Read each archived chat once in the background, keep a digest of it and list its unanswered questions and follow-ups under its section. A few headless Claude runs per archived chat (a long chat in parts, then a check of what it found) |
+| `openEditorsTools.archive.saveFacts` | `true` | With collectOpenItems on: also keep facts that exist only in the archived chat (quoted from it and checked) in Claude Code's memory notes of the project |
 | `openEditorsTools.archive.openItemsModel` | `opus` | Model for that run, as `claude --model` takes it |
 | `openEditorsTools.closedChatHours` | `720` | How long closed Claude chats stay listed. 720 hours (30 days) matches how long Claude Code keeps a transcript. `0` hides them |
 | `openEditorsTools.recentFirst` | `false` | Move the editor you just activated to the top of its group |
@@ -695,7 +714,7 @@ Everything runs locally. Concretely, the extension:
   `https://api.anthropic.com/api/oauth/profile` and `/api/oauth/usage` for its name and usage.
   The model router stores the rate-limit figures of replies per token fingerprint (never the
   token) in `~/.agent-view/account-usage.json`;
-- with open items on: sends a digest of each archived chat to Claude in one headless `claude -p` run
+- with open items on: sends each archived chat to Claude in headless `claude -p` runs (a long chat in parts, then a check of the items and facts it found)
   on your own account, and keeps the digest in `~/.claude/agent-view/archive/digests` while the chat
   has an open item. A chat on a
   remote host is read over your ssh login first. The list of open items and a log line per chat stay
