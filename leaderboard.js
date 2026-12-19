@@ -519,8 +519,10 @@ function visibleRows(rows, { showDeepSeek = false, routedModels = [] } = {}) {
 		const base = String(m).toLowerCase().split('/').pop().replace(/\[[^\]]*\]$/, '');
 		bases.add(base);
 		bases.add(base.replace(/-\d{4}$/, ''));
-		// "deepseek-v4.1-flash" is the "deepseek-v4-flash" of the board.
+		// "deepseek-v4.1-flash" and "deepseek-v4.1-flash-1214" are the
+		// "deepseek-v4-flash" of the board.
 		bases.add(base.replace(/\.\d+/, ''));
+		bases.add(base.replace(/-\d{4}$/, '').replace(/\.\d+/, ''));
 	}
 	return (Array.isArray(rows) ? rows : []).filter((row) => {
 		if (row.provider !== 'deepseek') return true;

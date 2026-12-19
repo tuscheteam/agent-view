@@ -16,7 +16,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { execFile } = require('child_process');
-const { ModelRouter, DEFAULT_PORT } = require('./router');
+const { ModelRouter, DEFAULT_PORT, resolveAliasedModel } = require('./router');
 const ranking = require('./providerRanking');
 
 const SECRET_KEY = 'openEditorsTools.openRouterKey';
@@ -38,11 +38,12 @@ const PICKER_MARK = 'via Agent View';
 // OpenRouter's own fallbacks.
 const DEFAULT_IGNORED_PROVIDERS = ['deepseek', 'tencent', 'baidu', 'nex-agi', 'xiaomi', 'streamlake', 'alibaba',
 	'moonshotai', 'minimax', 'z-ai', 'siliconflow', 'seed', 'stepfun', 'novita', 'phala'];
-// v4.1-flash reads images (orchestrator chats); 0731 is the cheaper text-only
-// flash that bare "deepseek" subagents run. Both listed, so the default-model
-// guard also catches a 0731 pick.
+// v4.1-flash-1214 reads images (orchestrator chats; it replaced the first
+// v4.1-flash on 2026-12-19, and the router maps that older id to it); 0731 is
+// the cheaper text-only flash that bare "deepseek" subagents run. Both listed,
+// so the default-model guard also catches a 0731 pick.
 // v4-pro is text only: images and PDFs in a pro chat become a note.
-const DEFAULT_PICKER_MODELS = ['deepseek/deepseek-v4.1-flash', 'deepseek/deepseek-v4-flash-0731', 'deepseek/deepseek-v4-pro'];
+const DEFAULT_PICKER_MODELS = ['deepseek/deepseek-v4.1-flash-1214', 'deepseek/deepseek-v4-flash-0731', 'deepseek/deepseek-v4-pro'];
 
 function readRegistryEnv(name) {
 	if (process.platform !== 'win32') return Promise.resolve('');
@@ -91,12 +92,13 @@ function ignoredProviders() {
 	return Array.isArray(list) ? list.filter((s) => typeof s === 'string' && s.trim()).map((s) => s.trim()) : DEFAULT_IGNORED_PROVIDERS;
 }
 
-// provider object for one OpenRouter request. Qualified providers only, in
-// cost order, so a chat stays on one provider and its cache stays warm. With
-// no qualified provider the request is refused: OpenRouter's own choice would
-// be bound by the ignore list alone, which misses providers whose
-// headquarters OpenRouter does not list.
-async function routerPolicy(model, rankingImpl = ranking) {
+// provider object for one OpenRouter request. Qualified providers only,
+// fastest first by OpenRouter's live figures (Tom, 2026-12-19: highest tokens
+// per second, as in Agora); the router keeps a chat on the provider that
+// served it while its cache is warm. With no qualified provider the request
+// is refused: OpenRouter's own choice would be bound by the ignore list alone,
+// which misses providers whose headquarters OpenRouter does not list.
+async function routerPolicy(model, rankingImpl = ranking, { key = null } = {}) {
 	const ignore = ignoredProviders();
 	const zdr = config().get('modelRouter.requireZeroDataRetention', true);
 	const policy = { data_collection: 'deny', ignore, allow_fallbacks: true };
@@ -121,7 +123,7 @@ async function routerPolicy(model, rankingImpl = ranking) {
 		throw new Error(`no qualified provider for ${model} yet. Run "Agent View: Model Router: Re-check OpenRouter Providers"`);
 	}
 	policy.only = ranked;
-	policy.order = ranked;
+	policy.order = typeof rankingImpl.fastestFirst === 'function' ? await rankingImpl.fastestFirst(model, ranked, { key, noCache: rank.noCache }) : ranked;
 	return policy;
 }
 
@@ -259,7 +261,14 @@ function register(context, log, version) {
 		try { settings = readSettingsJson(file); } catch (_) { return; }
 		const current = typeof settings.model === 'string' ? settings.model : null;
 		const models = config().get('modelRouter.pickerModels', DEFAULT_PICKER_MODELS);
-		const routed = current && Array.isArray(models) && models.includes(current.replace(/\[1m\]$/i, ''));
+		// An older id the router maps to a menu model counts as that model
+		// (deepseek/deepseek-v4.1-flash runs on 1214 since 2026-12-19).
+		const isRouted = (value) => {
+			if (!value || !Array.isArray(models)) return false;
+			const bare = value.replace(/\[1m\]$/i, '');
+			return models.includes(bare) || models.includes(resolveAliasedModel(bare));
+		};
+		const routed = isRouted(current);
 		if (!routed) {
 			// Remember what a sane default looks like, including "no line" —
 			// also while the guard itself is off, so switching it on later
@@ -270,7 +279,11 @@ function register(context, log, version) {
 		if (!config().get('modelRouter.defaultModelGuard', true)) return;
 		guardBusy = true;
 		try {
-			const safe = context.globalState.get(SAFE_MODEL_KEY);
+			// A remembered value that is itself routed (an alias such as
+			// "deepseek", stored before it counted as routed) is not put back:
+			// the guard would rewrite the file it watches forever.
+			const stored = context.globalState.get(SAFE_MODEL_KEY);
+			const safe = stored && !isRouted(stored) ? stored : '';
 			if (safe) settings.model = safe; else delete settings.model;
 			fs.writeFileSync(file, `${JSON.stringify(settings, null, 2)}\n`);
 			log(`model router: default model guard put ${file} back to ${safe || '(no default)'} after a menu pick set ${current}`);
@@ -302,7 +315,9 @@ function register(context, log, version) {
 
 	const policyFor = async (model) => {
 		maybeQualify(model);
-		return routerPolicy(model);
+		let key = null;
+		try { key = await getKey(); } catch (_) { key = null; }
+		return routerPolicy(model, ranking, { key });
 	};
 
 	const baseUrl = (port) => `http://127.0.0.1:${port}`;

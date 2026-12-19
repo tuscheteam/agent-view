@@ -375,9 +375,14 @@ to Anthropic unchanged. Requests for `vendor/model` names go to OpenRouter with:
 - providers headquartered in China, Hong Kong or Singapore excluded, and providers
   without a known headquarters, plus `openEditorsTools.modelRouter.ignoredProviders`;
 - only providers that passed a live check: reasoning stays out of the answer, tool
-  calls work, prompt cache hits. They are ordered by cost for coding work (mostly
-  cache reads), and each chat stays on one provider so its cache stays warm. The
-  check re-runs weekly in the background (a few cents).
+  calls work, prompt cache hits. The check runs on the 16 cheapest providers for
+  coding work (mostly cache reads) and re-runs weekly in the background (a few
+  cents). Each request lists the qualified providers fastest first, by OpenRouter's
+  median output tokens per second of the last 30 minutes (refreshed every ten
+  minutes; providers without a figure come last). A provider whose prompt cache
+  never hit in the check comes after all others. A chat stays on the provider that
+  served it while that provider's cache is warm, so a new fastest provider takes
+  over only after a pause.
 
 The composer's effort level reaches the provider as `reasoning.effort`.
 Claude Code sends it as `output_config.effort`, a field OpenRouter ignores, so the
@@ -597,7 +602,7 @@ subagent patch (standard VS Code, Insiders and VSCodium installs).
   blocks stay with Claude, DeepSeek's stay with DeepSeek), and a model that cannot read
   images gets a one-line note in place of each image for that request. The transcript
   keeps the original, so switching back to a Claude model shows the image again.
-- **DeepSeek V4.1 Flash reads images and PDFs**; the cheaper 0731 flash used for
+- **DeepSeek V4.1 Flash 1214 reads images**; the cheaper 0731 flash used for
   subagents reads text only, and so does DeepSeek V4 Pro.
 - **Your own OpenRouter key.** A shared key bills its owner.
 - **The DeepSeek subagent option needs a patch** to Claude Code's own binary, which
@@ -614,7 +619,10 @@ subagent patch (standard VS Code, Insiders and VSCodium installs).
 
 Three DeepSeek models sit in Claude Code's model menu while the router is on:
 
-- **DeepSeek V4.1 Flash** reads images and PDFs. Use it for chats.
+- **DeepSeek V4.1 Flash 1214** reads images. Use it for chats. It replaced the
+  first V4.1 Flash on 2026-12-19; a chat or setting that still names
+  `deepseek/deepseek-v4.1-flash` runs on 1214, and so does a subagent requested as
+  `deepseek-v4.1-flash`.
 - **DeepSeek V4 Flash 0731** is cheaper and text-only. A subagent requested as
   plain `deepseek` runs on it.
 - **DeepSeek V4 Pro** is text-only and billed higher per token than either
@@ -678,7 +686,7 @@ running there.
 | `openEditorsTools.claudeCodeAutoRepair` | `true` | Re-apply the chat-rename fix to new Claude Code installs at startup |
 | `openEditorsTools.accounts.enabled` | `false` | Accounts panel: switch all Claude Code chats between several Claude subscriptions |
 | `openEditorsTools.modelRouter.enabled` | `false` | Run the model router (OpenRouter models in Claude Code) |
-| `openEditorsTools.modelRouter.pickerModels` | `["deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4-flash-0731", "deepseek/deepseek-v4-pro"]` | OpenRouter models listed in Claude Code's model menu |
+| `openEditorsTools.modelRouter.pickerModels` | `["deepseek/deepseek-v4.1-flash-1214", "deepseek/deepseek-v4-flash-0731", "deepseek/deepseek-v4-pro"]` | OpenRouter models listed in Claude Code's model menu |
 | `openEditorsTools.modelRouter.requireZeroDataRetention` | `true` | `false` also admits non-ZDR providers into the ranking and probes (re-check provider order for it to take effect) |
 | `openEditorsTools.modelRouter.ignoredProviders` | Chinese / HK / SG providers | OpenRouter provider slugs never used |
 | `openEditorsTools.modelRouter.subagentModel` | `deepseek/deepseek-v4-flash-0731` | Default model for a subagent that does not name one |

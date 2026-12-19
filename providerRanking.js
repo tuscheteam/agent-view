@@ -4,13 +4,15 @@
 // retention, its headquarters are outside China (Singapore and Hong Kong
 // count, since several Chinese labs route through them), it is not on the
 // user's ignore list, and a live probe showed it keeps reasoning out of the
-// visible answer. Qualified providers are ordered by effective cost for a
-// coding-agent workload, which is almost all cache reads: a provider whose
-// prompt cache never hit is priced at its full input rate.
+// visible answer. The probes run on the cheapest candidates by effective cost
+// for a coding-agent workload, which is almost all cache reads: a provider
+// whose prompt cache never hit is priced at its full input rate.
 //
-// The router sends the result as provider.only + provider.order, so a chat
-// stays on one provider (its cache stays warm) and falls back only to other
-// qualified ones.
+// Each request then orders the qualified providers by their live speed
+// (fastestFirst: OpenRouter's median output tokens per second of the last 30
+// minutes; Tom, 2026-12-19). The router sends the result as provider.only +
+// provider.order, so a chat stays on one provider while its cache is warm and
+// falls back only to other qualified ones.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -39,9 +41,20 @@ const REJECT_TTL_MS = 14 * 24 * 3600e3;
 // starts a live qualification that replaces it.
 //   v4-flash-0731 (subagents): probed 2026-10-01, three providers leaked
 //     reasoning into the answer.
-//   v4.1-flash (vision, orchestrator chats): ZDR price order 2026-10-01, not
-//     yet probed.
+//   v4.1-flash (vision, orchestrator chats until 2026-12-19): ZDR price order
+//     2026-10-01, not yet probed.
+//   v4.1-flash-1214 (vision, orchestrator chats): the 16 cheapest ZDR
+//     providers probed 2026-12-19, all clean; fireworks/spot left unprobed
+//     (HTTP 429); the prompt cache of together/spot and krea/fp8 never hit.
+//     Requests order them by live speed (fastestFirst).
 const SEED = {
+	'deepseek/deepseek-v4.1-flash-1214': {
+		at: '2026-12-19T14:47:38.961Z',
+		source: 'seed',
+		ranked: ['fireworks/spot/flex', 'modelrun/fp4', 'cloudflare', 'sail-research/fp4/us', 'sail-research/fp4', 'pareto-inference/fp8', 'fireworks/flex', 'doubleword/fp4/us', 'doubleword/fp4', 'pearl-research/fp4', 'fireworks/us/spot', 'relace', 'featherless/fp8', 'together/spot', 'krea/fp8'],
+		noCache: ['together/spot', 'krea/fp8'],
+		excluded: {},
+	},
 	'deepseek/deepseek-v4-flash-0731': {
 		at: '2026-10-01T09:00:00.000Z',
 		source: 'seed',
@@ -240,8 +253,11 @@ async function withRetry(fn, delayMs) {
 
 // Live check of the cheapest candidates: two plain calls with the same
 // ~9k-token prefix (reasoning kept out of the answer, cache hit) and one tool
-// call. Costs well under a cent per provider.
-async function qualify(model, key, { fetchImpl = globalThis.fetch, ignore = [], requireZdr = true, top = 8, log = () => {}, retryDelayMs = 5000 } = {}) {
+// call. Costs well under a cent per provider. Sixteen candidates, since the
+// fastest of them gets the requests: V4.1 Flash 1214 has about 50 zero data
+// retention endpoints, and the eight cheapest ran at 60 to 165 tokens per
+// second on 2026-12-19, the next eight up to 240.
+async function qualify(model, key, { fetchImpl = globalThis.fetch, ignore = [], requireZdr = true, top = 16, log = () => {}, retryDelayMs = 5000 } = {}) {
 	const { eligible, excluded } = await candidates(model, { fetchImpl, ignore, requireZdr });
 	const rejected = rejectionsFor(model);
 	Object.assign(excluded, rejected);
@@ -281,6 +297,8 @@ async function qualify(model, key, { fetchImpl = globalThis.fetch, ignore = [], 
 		source: 'probe',
 		zdr: requireZdr,
 		ranked: tested.map((t) => t.slug).filter((slug) => !late[slug]),
+		// Providers whose prompt cache never hit: fastestFirst puts them last.
+		noCache: tested.filter((t) => !t.cacheWorks).map((t) => t.slug).filter((slug) => !late[slug]),
 		excluded: { ...excluded, ...late },
 		unprobed,
 		rejectedAt,
@@ -353,6 +371,7 @@ async function rankingFor(model, { fetchImpl = globalThis.fetch, ignore = [], re
 // it (the card was read once, 2026-11-01).
 const KNOWN_MEDIA = {
 	'deepseek/deepseek-v4.1-flash': { images: true, documents: false },
+	'deepseek/deepseek-v4.1-flash-1214': { images: true, documents: false },
 };
 const infoCache = new Map();
 async function modelInfo(model, { fetchImpl = globalThis.fetch, now = Date.now(), key = null } = {}) {
@@ -372,4 +391,62 @@ async function modelInfo(model, { fetchImpl = globalThis.fetch, now = Date.now()
 	}
 }
 
-module.exports = { candidates, qualify, rankingFor, demote, modelInfo, score, SEED, STORE, EXCLUDED_HQ, LINKED, MIX, REJECT_TTL_MS, _internal: { infoCache, priceCache, listCache, writeStore, readStore, KNOWN_HQ } };
+// Live speed per endpoint: OpenRouter's median output tokens per second over
+// the last 30 minutes, from the model's endpoint list. OpenRouter sends these
+// figures only with an API key. Kept for ten minutes; an older list is served
+// at once while a fresh one loads, so a chat request waits on the download
+// only when no list exists yet, and then at most SPEED_TIMEOUT_MS.
+const SPEED_MAX_AGE_MS = 600e3;
+const SPEED_TIMEOUT_MS = 4000;
+const speedCache = new Map();
+function loadSpeeds(model, fetchImpl, key) {
+	return (async () => {
+		const res = await fetchImpl(`${API}/models/${model}/endpoints`, { headers: key ? { Authorization: `Bearer ${key}` } : {}, signal: AbortSignal.timeout(SPEED_TIMEOUT_MS) });
+		if (!res.ok) throw new Error(`endpoints of ${model} -> HTTP ${res.status}`);
+		const body = await res.json();
+		const tps = {};
+		for (const ep of (body && body.data && body.data.endpoints) || []) {
+			const slug = String(ep.tag || ep.provider_slug || ep.provider_name);
+			const t = ep.throughput_last_30m;
+			const p50 = Number(t && typeof t === 'object' ? t.p50 : t);
+			if (Number.isFinite(p50) && p50 > 0) tps[slug] = p50;
+		}
+		return tps;
+	})();
+}
+async function speeds(model, { fetchImpl = globalThis.fetch, key = null, now = Date.now() } = {}) {
+	let hit = speedCache.get(model);
+	if (!hit) {
+		hit = { tps: null, at: 0, loading: null, tried: false };
+		speedCache.set(model, hit);
+	}
+	if (!hit.loading && now - hit.at >= SPEED_MAX_AGE_MS) {
+		const entry = hit;
+		entry.loading = loadSpeeds(model, fetchImpl, key)
+			// A failed download keeps the last list and is tried again after a
+			// minute.
+			.then((tps) => { entry.tps = tps; entry.at = now; }, () => { entry.at = now - SPEED_MAX_AGE_MS + 60e3; })
+			.finally(() => { entry.loading = null; entry.tried = true; });
+	}
+	// Only the first download is waited for; after a failed one, requests go
+	// out in ranking order while the next attempt runs.
+	if (!hit.tps && hit.loading && !hit.tried) await hit.loading;
+	return hit.tps || {};
+}
+
+// The qualified providers, fastest first. A provider whose prompt cache never
+// hit in the check (noCache) comes after all others, since a coding chat
+// would pay its whole context at the full input price on every turn there.
+// Within each group a provider without a figure (too little traffic in the
+// last 30 minutes) follows the measured ones in the ranking's own order; with
+// no figures at all the ranking stays as it is.
+async function fastestFirst(model, ranked, opts = {}) {
+	const list = Array.isArray(ranked) ? ranked : [];
+	const noCache = new Set(Array.isArray(opts.noCache) ? opts.noCache : []);
+	let tps = {};
+	try { tps = await speeds(model, opts); } catch (_) { tps = {}; }
+	const bySpeed = (group) => group.filter((s) => tps[s] > 0).sort((a, b) => tps[b] - tps[a]).concat(group.filter((s) => !(tps[s] > 0)));
+	return bySpeed(list.filter((s) => !noCache.has(s))).concat(bySpeed(list.filter((s) => noCache.has(s))));
+}
+
+module.exports = { candidates, qualify, rankingFor, demote, modelInfo, fastestFirst, score, SEED, STORE, EXCLUDED_HQ, LINKED, MIX, REJECT_TTL_MS, _internal: { infoCache, priceCache, listCache, speedCache, writeStore, readStore, KNOWN_HQ } };

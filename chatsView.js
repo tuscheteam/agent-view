@@ -9,6 +9,7 @@ const execFileAsync = promisify(require('child_process').execFile);
 const { UsageCache, watchCredentials } = require('./usage');
 const { RemoteChats, shellQuote, renameCommand } = require('./remoteChats');
 const { writePins, fingerprintOfText } = require('./modelPins');
+const { resolveAliasedModel } = require('./router');
 const restyle = require('./restyle');
 const claudeFix = require('./claudeFix');
 const { UsageViewProvider } = require('./usageView');
@@ -68,14 +69,17 @@ function settingOn(key) {
 // These rates only fill in for a reply the log has not recorded yet.
 const OPENROUTER_FALLBACK_RATES = { in: 0.1, out: 0.3, cacheRead: 0.02, ctx: 1000000 };
 
-// A model the router serves: listed in modelRouter.pickerModels. Other
-// "vendor/model" ids (OpenRouter used directly, Bedrock ARNs) keep the
-// Claude rates they had before the router existed.
+// A model the router serves: listed in modelRouter.pickerModels, or an older
+// id the router maps to a listed one (deepseek/deepseek-v4.1-flash runs on
+// 1214 since 2026-12-19). Other "vendor/model" ids (OpenRouter used
+// directly, Bedrock ARNs) keep the Claude rates they had before the router
+// existed.
 function isRoutedModel(model) {
 	if (!model || !model.includes('/')) return false;
 	let list = ['deepseek/deepseek-v4-flash-0731'];
 	try { list = vscode.workspace.getConfiguration('openEditorsTools').get('modelRouter.pickerModels', list); } catch (_) { /* tests without config */ }
-	return Array.isArray(list) && list.includes(model.replace(/\[1m\]$/i, ''));
+	const bare = model.replace(/\[1m\]$/i, '');
+	return Array.isArray(list) && (list.includes(bare) || list.includes(resolveAliasedModel(bare)));
 }
 
 function ratesFor(model) {
@@ -1590,6 +1594,9 @@ function pickerModelIds() {
 }
 
 const bareModelId = (m) => String(m || '').replace(/\[[^\]]*\]$/, '');
+// The menu row a transcript model belongs to: the same id, or the id the
+// router maps it to (an older DeepSeek id to its successor).
+const samePickerModel = (row, model) => bareModelId(row) === bareModelId(model) || bareModelId(row) === resolveAliasedModel(bareModelId(model));
 
 // The model a chat runs on right now, which can differ from the model of its
 // last reply. The latest of three events wins: the last reply, the last
@@ -3843,7 +3850,7 @@ class ChatsProvider {
 			if (!isRoutedModel(model)) { pins.sessions[row.data.sessionId] = null; if (fp) pins.chats[fp] = null; continue; }
 			// The picker id carries the context window ("[1m]"); the transcript
 			// only knows what the provider answered with.
-			const picker = pickerModelIds().find((m) => bareModelId(m) === bareModelId(model));
+			const picker = pickerModelIds().find((m) => samePickerModel(m, model));
 			pins.sessions[row.data.sessionId] = picker || model;
 			if (fp) pins.chats[fp] = picker || model;
 		}
@@ -5284,9 +5291,9 @@ class ChatsProvider {
 		}
 		md.appendMarkdown(`| API-equivalent cost | **${formatCost(totalCost)}** |\n\n`);
 		md.appendMarkdown(`_Cost is what these tokens would bill at list API rates — cache reads at 0.1x input, writes at 1.25x (5m) / 2x (1h). A Claude subscription is not billed this way._`);
-		if (restarted && routed(data.model) && bareModelId(data.model) !== bareModelId(nowModel)) {
+		if (restarted && routed(data.model) && !samePickerModel(nowModel, data.model)) {
 			// The menu row's id keeps the "[1m]" suffix, and with it the 1M window.
-			const id = pickerModelIds().find((m) => bareModelId(m) === bareModelId(data.model)) || data.model;
+			const id = pickerModelIds().find((m) => samePickerModel(m, data.model)) || data.model;
 			md.appendMarkdown(`\n\n_Claude Code restarted this chat on its default model (it keeps no model per chat). Type \`/model ${id}\` in the chat to continue on ${bareModelId(data.model).split('/').pop()}._`);
 		}
 		item.tooltip = md;
@@ -7495,7 +7502,7 @@ function register(context) {
 module.exports = {
 	register,
 	_internal: {
-		readTranscript, currentModelOf, claudeDefaultModel, pickerModelIds, codexInWindow, projectDirFor, ratesFor, usageContribution, isRoutedModel, formatAge, formatTokens, formatCost,
+		readTranscript, currentModelOf, claudeDefaultModel, pickerModelIds, codexInWindow, projectDirFor, ratesFor, usageContribution, isRoutedModel, samePickerModel, formatAge, formatTokens, formatCost,
 		stateOf, withBackground, userRecordEffect, DECORATION, PARSE_STATE_VERSION, liveSessionIds, CodexIndex, codexConversationId,
 		liveSessionRecord, endClaudeProcess, claudeProcessOwner, processTools, sideColumnSessions, sideColumnIndex, claudeColumn, loadSideColumn, codexViewColumn, newCodexInTab, claudeState, ClaudeCodeState, titleMatches,
 		chatRowKey, isMasterName, placementTarget, sectionStore, pendingSections, PendingSectionQueue, SECTIONS_KEY, remoteNames, chatNames, archivedChats, openItems, archiveScope, openItemText, notifyToolItems, RemoteChats, shellQuote, renameCommand,

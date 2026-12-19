@@ -4,7 +4,7 @@
 // Requests for OpenRouter models ("vendor/model", e.g.
 // deepseek/deepseek-v4-flash-0731) go to OpenRouter's Anthropic-format
 // endpoint with the user's OpenRouter key and a provider policy: zero data
-// retention, no training, excluded providers, cheapest first.
+// retention, no training, excluded providers, fastest first.
 // /model in a Claude Code chat therefore switches that one chat between
 // Anthropic and OpenRouter.
 const http = require('http');
@@ -39,7 +39,7 @@ const STICKY_MS = 10 * 60 * 1000;
 // An OpenRouter model id always carries its vendor ("deepseek/..."); a Claude
 // model id never does.
 function routeFor(model) {
-	return typeof model === 'string' && (model.includes('/') || RESOLVE_ALIASES[model]) ? 'openrouter' : 'anthropic';
+	return typeof model === 'string' && (model.includes('/') || RESOLVE_ALIASES[bareModel(model)]) ? 'openrouter' : 'anthropic';
 }
 
 // Bare aliases subagents can request (the harness model enum is family
@@ -53,7 +53,16 @@ function pinsFile() {
 	return path.join(os.homedir(), '.agent-view', 'model-pins.json');
 }
 
-const RESOLVE_ALIASES = { deepseek: 'deepseek/deepseek-v4-flash-0731' };
+// V4.1 Flash 1214 replaced the first V4.1 Flash on 2026-12-19: a chat pinned
+// to the older id, a settings default and the short name that DeepSeek chats
+// give vision subagents all reach 1214.
+const FLASH_1214 = 'deepseek/deepseek-v4.1-flash-1214';
+const RESOLVE_ALIASES = {
+	deepseek: 'deepseek/deepseek-v4-flash-0731',
+	'deepseek-v4.1-flash': FLASH_1214,
+	'deepseek-v4.1-flash-1214': FLASH_1214,
+	'deepseek/deepseek-v4.1-flash': FLASH_1214,
+};
 
 function resolveAliasedModel(model) {
 	return RESOLVE_ALIASES[model] || model;
@@ -328,10 +337,18 @@ const errorText = (buf) => errorInfo(buf).text;
 // The reply names its provider ("Sail Research"); the order holds slugs
 // ("sail-research/us"). Matched without separators and case.
 function slugForProvider(name, slugs) {
-	if (!name || !Array.isArray(slugs)) return null;
+	return slugsForProvider(name, slugs)[0] || null;
+}
+
+// Every slug of the named provider, in the order given. One provider can run
+// several endpoints of a model ("fireworks/us/spot", "fireworks/flex"), and
+// the reply does not say which of them answered.
+function slugsForProvider(name, slugs) {
+	if (!name || !Array.isArray(slugs)) return [];
 	const norm = (s) => String(s).toLowerCase().replace(/[^a-z0-9]/g, '');
 	const n = norm(name);
-	return slugs.find((x) => norm(x.split('/')[0]) === n) || slugs.find((x) => n.startsWith(norm(x.split('/')[0]))) || null;
+	const exact = slugs.filter((x) => norm(x.split('/')[0]) === n);
+	return exact.length ? exact : slugs.filter((x) => n.startsWith(norm(x.split('/')[0])));
 }
 
 // Cost, provider, cache reads and id of an OpenRouter reply, streamed or not.
@@ -792,13 +809,19 @@ class ModelRouter {
 				// An error that names no provider is OpenRouter's own (account
 				// 429, gateway 5xx): it is retried on the same order, but no
 				// provider is blamed, cooled or dropped for it.
-				const culprit = error.provider ? slugForProvider(error.provider, order) : null;
-				const retryable = (status === 400 || status === 408 || status === 429 || status >= 500) && attempt < 2 && order.length > 1 && (!error.provider || culprit);
+				// A provider with one endpoint in the order is blamed for it.
+				// With several, the error does not say which endpoint failed:
+				// all of them leave this request, and none is cooled or dropped.
+				const named = error.provider ? slugsForProvider(error.provider, order) : [];
+				const culprit = named.length === 1 ? named[0] : null;
+				const retryable = (status === 400 || status === 408 || status === 429 || status >= 500) && attempt < 2 && order.length > Math.max(1, named.length) && (!error.provider || named.length > 0);
 				if (retryable && !aborted) {
 					if (culprit) {
 						failed.push({ slug: culprit, status, error: error.text });
 						if (status !== 400) this._cool(model, culprit);
-						policy = { ...policy, order: order.filter((s) => s !== culprit), ...(Array.isArray(policy.only) ? { only: policy.only.filter((s) => s !== culprit) } : {}) };
+					}
+					if (named.length) {
+						policy = { ...policy, order: order.filter((s) => !named.includes(s)), ...(Array.isArray(policy.only) ? { only: policy.only.filter((s) => !named.includes(s)) } : {}) };
 					}
 					this.log(`model router: ${model} -> ${status} ${error.text}; retrying on ${policy.order[0]}`);
 					continue;
@@ -864,25 +887,30 @@ class ModelRouter {
 
 	// A chat stays with the provider that served it while that provider's
 	// prompt cache is warm. OpenRouter's own stickiness is off whenever an
-	// order is sent, and busy cheap providers otherwise make a chat hop and
-	// re-pay its whole context at full input price.
+	// order is sent, and a new fastest provider or a busy one would otherwise
+	// make a chat hop and re-pay its whole context at full input price.
 	_stickyFirst(sessionId, model, policy) {
 		if (!sessionId || !Array.isArray(policy.order) || policy.order.length < 2) return policy;
 		const s = this.sticky.get(`${sessionId}|${model}`);
-		if (!s || s.until < Date.now() || !policy.order.includes(s.slug) || policy.order[0] === s.slug) return policy;
-		return { ...policy, order: [s.slug, ...policy.order.filter((x) => x !== s.slug)] };
+		if (!s || s.until < Date.now()) return policy;
+		// All endpoints of the provider that served the chat move up together,
+		// in their own order: the reply did not say which one answered.
+		const pinned = Array.isArray(s.slugs) ? s.slugs : [s.slug];
+		const front = policy.order.filter((x) => pinned.includes(x));
+		if (!front.length || front.every((x, i) => policy.order[i] === x)) return policy;
+		return { ...policy, order: [...front, ...policy.order.filter((x) => !front.includes(x))] };
 	}
 
 	// Pin the serving provider only when its cache actually hit, or when it is
-	// the cheapest ranked one anyway. A pricier fallback that served one turn
-	// with a cold cache must not hold the chat.
+	// the first ranked one (the fastest) anyway. A slower fallback that served
+	// one turn with a cold cache must not hold the chat.
 	_rememberProvider(sessionId, model, info, policy, ranked) {
 		if (!sessionId) return;
 		const key = `${sessionId}|${model}`;
-		const slug = slugForProvider(info.provider, policy.order);
-		if (!slug) return;
-		if (info.cacheRead > 0 || slug === ranked[0]) {
-			this.sticky.set(key, { slug, until: Date.now() + STICKY_MS });
+		const slugs = slugsForProvider(info.provider, policy.order);
+		if (!slugs.length) return;
+		if (info.cacheRead > 0 || slugs.includes(ranked[0])) {
+			this.sticky.set(key, { slug: slugs[0], slugs, until: Date.now() + STICKY_MS });
 		} else {
 			this.sticky.delete(key);
 		}
@@ -971,9 +999,10 @@ module.exports = {
 	ROUTER_ID,
 	HEALTH_PATH,
 	DEFAULT_PORT,
+	resolveAliasedModel,
 	_internal: {
 		routeFor, bareModel, resolveAliasedModel, RESOLVE_ALIASES, filterThinking, anthropicBody, openRouterBody, transformForOpenRouter, sessionIdOf, usageOf,
-		isServerToolRequest, serverToolRequest, stripPatterns, errorText, errorInfo, slugForProvider, replaceMedia,
+		isServerToolRequest, serverToolRequest, stripPatterns, errorText, errorInfo, slugForProvider, slugsForProvider, replaceMedia,
 		ToolIdRewriter, rewriteToolIdsInMessage, toolIdFor,
 	},
 };

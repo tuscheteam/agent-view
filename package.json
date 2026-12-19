@@ -3,7 +3,7 @@
   "displayName": "Agent View",
   "description": "One panel for every Claude Code, Codex and Antigravity chat: live status, context, cost, running subagents and account usage.",
   "publisher": "tuscheteam",
-  "version": "0.16.26",
+  "version": "0.16.27",
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -106,7 +106,7 @@
         "openEditorsTools.modelRouter.enabled": {
           "type": "boolean",
           "default": false,
-          "markdownDescription": "Run the model router: Claude Code chats can switch to OpenRouter models (e.g. `deepseek/deepseek-v4.1-flash`) with `/model`, while Claude models keep using your Claude login. Needs an OpenRouter key (**Agent View: Set OpenRouter API Key** or the `OPENROUTER_API_KEY` environment variable). Applies to chats opened after switching it on.",
+          "markdownDescription": "Run the model router: Claude Code chats can switch to OpenRouter models (e.g. `deepseek/deepseek-v4.1-flash-1214`) with `/model`, while Claude models keep using your Claude login. Needs an OpenRouter key (**Agent View: Set OpenRouter API Key** or the `OPENROUTER_API_KEY` environment variable). Applies to chats opened after switching it on.",
           "scope": "application"
         },
         "openEditorsTools.modelRouter.defaultModelGuard": {
@@ -172,7 +172,7 @@
             "type": "string"
           },
           "default": [
-            "deepseek/deepseek-v4.1-flash",
+            "deepseek/deepseek-v4.1-flash-1214",
             "deepseek/deepseek-v4-flash-0731",
             "deepseek/deepseek-v4-pro"
           ],
