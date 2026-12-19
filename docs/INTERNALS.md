@@ -410,7 +410,8 @@ the list jumped back to that chat at once, even with its section closed.
   keeps a row's open state per id and builds an unknown row from its `collapsibleState`, so a chat
   whose first subagent starts is a new row and opens without a reveal. Child row ids keep the base
   id. A subagent list the user closed is remembered per chat for the window's life
-  (`provider.collapsedRows`) and built closed.
+  (`provider.collapsedRows`) and built closed. Since 0.16.26 these rows are built closed and
+  `collapsedRows` is gone (see "Master chats and closed subagent lists").
 - **Trade-off.** When the open chat's row gains or loses child rows, VS Code builds it anew and its
   selection mark is gone until the next tab switch. Marking it again would scroll the list.
 
@@ -585,7 +586,8 @@ because each archived chat costs one Claude run.
   real list. A second run for the same
   chat replaces what was open and leaves closed items closed. `log.jsonl` has one line per chat:
   what was found, where the digest is, what the run cost.
-- **Tree.** A section's first child is "N open items", closed until opened, with one row per item.
+- **Tree.** A section's first child is "N open items" (since 0.16.26 below its master chats),
+  closed until opened, with one row per item.
   It is not a chat row: the spinner skips it, a drop on it does nothing, and it has no row key.
 - **Not done on purpose.** The run writes no file in the project. Up to 0.16.24 it wrote no memory
   note either; since 0.16.25 it saves checked facts (see "Whole chats and their facts").
@@ -801,6 +803,43 @@ only in the chats, such as settings that work, causes found and decisions stated
   mark and is kept short like any note of the archive. In a test against a copy of the real
   memory folder, `MEMORY.md` stayed unchanged and every new note was listed in an area note.
 - **Tests.** `tests/archiveitemstest.js` cases g7b, z and zz (zz17 to zz25 for the review fixes).
+
+### Master chats and closed subagent lists (0.16.26)
+
+Request from 2026-12-19: a section with a master chat showed the status colours of every chat the
+master chat runs, the master chat sat somewhere in the middle of its section, and every chat with a
+subagent opened its subagent list by itself.
+
+- **Master chat.** `isMasterName()` reads the row's label: the word MASTER in capitals at the start
+  ("MASTER BACKEND"). "Master data cleanup", "MASTERPLAN" and "BACKEND MASTER" are no master chats. The
+  chat must be filed in a section, must not be archived and must be open: a tab in this window, a
+  chat that runs without a tab, or an Antigravity chat, which has no tab. A closed master chat is
+  listed for as long as `closedChatHours` says and runs nothing in that time. A master chat at the
+  root of the list changes nothing.
+- **First row.** `buildSection()` in `_buildRoot()` puts the master chats of a section first, above
+  the open items, the sections inside and the other chats. Several master chats keep their order
+  by last activity among themselves.
+- **No colour for the chats it runs.** A chat counts as run by a master chat when its section, or a
+  section around it, holds one. `ChatDecorations.replace(pairs, muted)` stores the status of such a
+  chat with the suffix `|muted`, and `provideFileDecoration()` then returns the badge and the
+  tooltip without a colour, so VS Code draws the name and the badge in the list's text colour. The
+  suffix makes a chat that gains or loses its master chat a changed row, which is repainted. A
+  master chat always keeps its colour, also below another master chat. `decorations.replace()` moved
+  below the section assignment in `_buildRoot()`, because the sections decide the colour now.
+- **Subagent lists start closed.** Every chat row with child rows (subagents, cross-provider
+  threads, background tasks) is built `Collapsed`. A row with child rows has the id suffix `#rows`
+  (see 0.16.12), so a chat whose first subagent starts is a new row and stays closed. A list the
+  user opens stays open while the row keeps its child rows. A new tree builds it closed again.
+  `provider.collapsedRows` is gone: there is nothing left to remember.
+- **Watchdog.** A root row counted for the broken-tree watchdog when it was built `Expanded`. A
+  chat row at the root is built closed now, so it counts once the user opened it (`expandedIds`
+  in `register()`, cleared with each new tree). A row that left the root is forgotten there and in
+  `fetchedIds`: a chat whose subagents ended and started again is a new, closed row, and the id
+  from before made the watchdog rebuild a healthy tree (found in the review). A list with no open
+  section and no opened subagent list gives the watchdog nothing to check; a broken tree is then
+  noticed by the reveal that fails on the next tab switch.
+- **Tests.** `tests/mastertest.js`; `tests/sectioncollapsetest.js` cases s1 and s2;
+  `tests/rebuildtest.js` cases r0, r1 and r7.
 
 ## Most-recent-first ordering
 

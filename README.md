@@ -15,7 +15,7 @@ your account's rate-limit windows drawn as bars above them.
 | blue `●` badge | The agent is working right now: from your message on (also while it still thinks before the first word), through tool calls, retries and hook feedback, and while background agents, workflows or monitors it waits for still run |
 | orange `?` badge | The agent asked a question (or shows a plan to approve) and is blocked on your answer. Answered questions clear at once |
 | green `●` badge | The agent replied and you have not read it yet. Clears when you look at the tab, or when you reply. Right-click an open chat → **Mark as Unread** makes a read chat green again, to answer later: it stays green until you open it again (after switching to another tab) or reply in it |
-| `⠹` child rows | Subagents working in the last 2 minutes, named by their spawn description, with model, total tokens, age and cost. Codex subagents appear the same way, named by the nickname Codex gave them |
+| `⠹` child rows | Subagents working in the last 2 minutes, named by their spawn description, with model, total tokens, age and cost. Codex subagents appear the same way, named by the nickname Codex gave them. The rows start closed: the chat's own line says how many agents run, and the arrow in front of the chat shows them |
 | `🕘` rows | Chats whose tab was closed; click to reopen the session. A chat still running without a tab here reads "open elsewhere", or "in Claude's side panel" when Claude Code's own side panel shows it. Tabs in the side column read "side panel" |
 | "N tabs without a transcript" | Open Claude tabs with nothing to list: a new chat with no message sent yet, or a chat whose transcript is no longer on this machine (Claude Code deletes chats idle longer than `cleanupPeriodDays`, 30 days unless set). Click to show or hide them |
 
@@ -42,6 +42,14 @@ chat onto a section node, or right-click it and pick **Move to Section…**, and
 the chat leaves the flat list and sits under that section. Every other chat
 stays where it was, so a list without sections looks exactly as before.
 
+**Master chats.** A chat whose name starts with the word MASTER in capitals
+("MASTER BACKEND") runs the other chats of its section while it is open. It is
+always the first row of that section. The chats it runs, also those in
+sections inside, keep their status badge and lose its colour: their names stay
+in the list's text colour, and a master chat's row is the only one that turns
+blue, green or orange. Close or archive the master chat, or move it out of the
+section, and the colours are back.
+
 **Archive Chat** (right-click) takes a chat out of the list. A row at the bottom,
 "N archived chats", shows them again; right-click one and choose **Unarchive
 Chat** to keep it. An archived chat also comes back by itself when you type a
@@ -56,7 +64,7 @@ after 30 days, archived or not, so a question the agent asked and nobody
 answered goes with it. With `openEditorsTools.archive.collectOpenItems` on,
 each chat you archive is read once in the background: Claude lists which
 questions and follow-ups are still open. They appear as an "N open items" row
-at the top of the chat's section. Click an item to read a digest of its chat
+at the top of the chat's section, below a master chat if the section has one. Click an item to read a digest of its chat
 (your messages in full, the agent's shortened, tool calls as one line); tick
 it off, dismiss it, or copy it into a new chat. The digest is kept only while
 its chat has an open item. The run uses your Claude account, has read-only tools that reach
@@ -126,8 +134,8 @@ and says so before it starts.
 
 VS Code's tree for the list can break: stale rows sit over a black gap, and a
 click answers "Actual command not found". Agent View notices when the list
-stops loading its child rows, or when it cannot select the open chat, and
-rebuilds the tree. Running chats keep running, and no window reload is needed.
+stops loading the rows of an open section or an open subagent list, or when it
+cannot select the open chat, and rebuilds the tree. Running chats keep running, and no window reload is needed.
 **Rebuild Chats View** in the view's `...` menu does the same by hand.
 
 ## Chats an agent opens

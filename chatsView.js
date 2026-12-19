@@ -3048,6 +3048,17 @@ const DECORATION = {
 	},
 };
 
+// A chat whose name starts with the word MASTER in capitals ("MASTER BACKEND")
+// runs the other chats of its section. It sits first in the section, and the
+// chats it runs lose the colour of their status: the master reports for them.
+function isMasterName(label) {
+	return /^MASTER(?:\s|$)/.test(String(label || '').trim());
+}
+
+// The status of a chat whose colour is switched off carries this suffix, so a
+// chat that gains or loses its master is repainted like any other change.
+const MUTED_SUFFIX = '|muted';
+
 class ChatDecorations {
 	constructor() {
 		this.states = new Map();
@@ -3055,10 +3066,11 @@ class ChatDecorations {
 		this.onDidChangeFileDecorations = this._onDidChangeFileDecorations.event;
 	}
 
-	replace(pairs) {
+	// muted: the ids whose badge stays and whose colour goes.
+	replace(pairs, muted) {
 		const next = new Map();
 		for (const [sessionId, state] of pairs) {
-			if (sessionId) next.set(sessionId, state);
+			if (sessionId) next.set(sessionId, state && muted && muted.has(sessionId) ? `${state}${MUTED_SUFFIX}` : state);
 		}
 		// Fire only for rows that actually changed, so an unrelated refresh
 		// doesn't repaint the whole tree.
@@ -3077,14 +3089,14 @@ class ChatDecorations {
 
 	provideFileDecoration(uri) {
 		if (uri.scheme !== CHAT_SCHEME) return undefined;
-		const spec = DECORATION[this.states.get(uri.path.replace(/^\//, ''))];
+		const state = String(this.states.get(uri.path.replace(/^\//, '')) || '');
+		const muted = state.endsWith(MUTED_SUFFIX);
+		const spec = DECORATION[muted ? state.slice(0, -MUTED_SUFFIX.length) : state];
 		if (!spec) return undefined;
-		return {
-			badge: spec.badge,
-			color: new vscode.ThemeColor(spec.color),
-			tooltip: spec.tooltip,
-			propagate: false,
-		};
+		const decoration = { badge: spec.badge, tooltip: spec.tooltip, propagate: false };
+		// Without a colour VS Code draws the name and the badge in the list's own text colour.
+		if (!muted) decoration.color = new vscode.ThemeColor(spec.color);
+		return decoration;
 	}
 }
 
@@ -3799,9 +3811,6 @@ class ChatsProvider {
 		this._fullRender = false;
 		this._rootSeq = 0;
 		this._parkTimer = null;
-		// Chat rows whose child list the user closed, by row key (see
-		// PARENT_ID_SUFFIX); register() keeps it from the tree's events.
-		this.collapsedRows = new Set();
 		// "N open items" rows the user opened, by row id; they start closed.
 		this.openGroupsExpanded = new Set();
 		// Counted for the 10-minute line in the Agent View log.
@@ -4379,9 +4388,11 @@ class ChatsProvider {
 		if (agyHidden.length) rows.push({ kind: 'antigravity-hidden', count: agyHidden.length, entries: agyHidden, days: agyDays });
 		this.hasRunningSubagents = this.hasRunningSubagents || rows.some((r) => r.kind === 'antigravity' && r.subs && r.subs.length);
 		this.hasRunningAntigravity = rows.some((r) => r.kind === 'antigravity' && (r.state === 'running' || r.state === 'question'));
-		this.decorations.replace(rows.map((r) => (r.kind === 'antigravity'
+		// Handed to the decorations further down, once the sections say which
+		// chats a master chat runs.
+		const decorationPairs = rows.map((r) => (r.kind === 'antigravity'
 			? [`antigravity:${r.conversationId}`, r.state]
-			: [r.kind === 'claude' && r.data ? r.data.sessionId : null, r.state])));
+			: [r.kind === 'claude' && r.data ? r.data.sessionId : null, r.state]));
 
 		// Chats from the hosts in openEditorsTools.remoteHosts join the history
 		// before it is sorted, so they take their place by age like any other
@@ -4434,15 +4445,12 @@ class ChatsProvider {
 			item.expandable = Boolean(item.subagentItems && item.subagentItems.length);
 			// A row with child rows (subagents, background tasks) carries an id
 			// of its own. VS Code keeps a row's open state per id and builds a
-			// row it does not know from its collapsibleState, so a chat whose
-			// first subagent starts opens by itself. Up to 0.16.11 the
-			// selection opened it through reveal(), which also scrolled the
-			// list back to that chat on every update. A list the user closed
-			// stays closed for this window's life.
-			if (item.expandable) {
-				item.id = `${item.id}${PARENT_ID_SUFFIX}`;
-				if (this.collapsedRows.has(chatRowKey(row) || item.id)) item.collapsibleState = vscode.TreeItemCollapsibleState.Collapsed;
-			}
+			// row it does not know from its collapsibleState, and every chat
+			// row says Collapsed: a chat whose first subagent starts is a new
+			// row and stays closed. A list the user opens stays open while
+			// the row keeps its child rows. A new tree, or the next subagent
+			// after the last one ended, builds it closed again.
+			if (item.expandable) item.id = `${item.id}${PARENT_ID_SUFFIX}`;
 			return { item, tab: row.tab };
 		});
 		// Auto-file newly created chats started from a section before building the
@@ -4471,7 +4479,7 @@ class ChatsProvider {
 				x.item.contextValue = `${x.item.contextValue}Archived`;
 				x.item.description = ['archived', x.item.description].filter(Boolean).join(' · ');
 			}
-			return { item: x.item, key };
+			return { item: x.item, key, row };
 		});
 		// Archived chats leave the list unless the title bar asks for them; a
 		// row at the bottom says how many there are and shows them on a click.
@@ -4479,20 +4487,49 @@ class ChatsProvider {
 		// Nothing left to show: the next archive starts hidden again.
 		if (!archivedCount) archivedChats.shown = false;
 		const visible = archivedChats.shown ? keyed : keyed.filter((k) => !archivedChats.has(k.key));
+		// The master chats (see isMasterName) and the sections they sit in. A
+		// master chat runs its section while it is open: it has a tab in this
+		// window, it runs without one, or it is an Antigravity chat, which has
+		// no tab. A closed or archived master chat runs nothing and is a chat
+		// like the others, also while the archive is shown.
+		const sectionOf = (key) => (key && sections.assign[key] && sectionStore.byId(sections.assign[key]) ? sections.assign[key] : null);
+		const isOpen = (row) => Boolean(row) && (row.kind === 'claude' || row.kind === 'codex' || row.kind === 'codex-live'
+			|| row.kind === 'antigravity' || (row.kind === 'claude-closed' && Boolean(row.live)));
+		const masterKeys = new Set(visible.filter((k) => sectionOf(k.key) && isOpen(k.row) && !archivedChats.has(k.key) && isMasterName(k.item.label)).map((k) => k.key));
+		const masterSections = new Set([...masterKeys].map(sectionOf));
+		// A master chat runs the chats of its section and of the sections
+		// inside it. Their status keeps its badge and loses its colour; a master
+		// chat always keeps its own.
+		const underMaster = (key) => {
+			const seen = new Set();
+			for (let at = sectionOf(key); at && !seen.has(at); at = (sectionStore.byId(at) || {}).parent) {
+				if (masterSections.has(at)) return true;
+				seen.add(at);
+			}
+			return false;
+		};
+		const muted = new Set(keyed.filter((k) => k.key && !masterKeys.has(k.key) && underMaster(k.key))
+			.map((k) => (k.key.startsWith('claude:') ? k.key.slice('claude:'.length) : k.key)));
+		this.decorations.replace(decorationPairs, muted);
 		const placed = new Set();
-		// What archived chats left open sits first in its section, so a section
-		// whose chats are all archived still shows what they left behind.
+		// What archived chats left open sits above the chats of its section (only
+		// a master chat sits higher), so a section whose chats are all archived
+		// still shows what they left behind.
 		const openBySection = openItems.bySection(archiveScope(), (id) => !!sectionStore.byId(id));
-		// A section holds, in this order, what its archived chats left open,
-		// the sections inside it, and its chats. Only the top level goes to the
-		// root; every other section sits in its parent once.
+		// A section holds, in this order, its master chats, what its archived
+		// chats left open, the sections inside it, and its other chats. Only the
+		// top level goes to the root; every other section sits in its parent once.
 		const built = new Set();
 		const buildSection = (sec) => {
 			built.add(sec.id);
-			const children = visible.filter((k) => k.key && sections.assign[k.key] === sec.id).map((k) => { placed.add(k.key); return k.item; });
+			const inSection = visible.filter((k) => k.key && sections.assign[k.key] === sec.id);
+			for (const k of inSection) placed.add(k.key);
+			const masters = inSection.filter((k) => masterKeys.has(k.key)).map((k) => k.item);
+			const children = [...masters, ...inSection.filter((k) => !masterKeys.has(k.key)).map((k) => k.item)];
 			const group = this._openItemsGroup(openBySection.get(sec.id), sec.id);
 			const inner = sectionStore.childrenOf(sec.id).filter((s) => !built.has(s.id)).map(buildSection);
-			const kids = [...(group ? [group] : []), ...inner, ...children];
+			// A master chat is the first row of its section, above everything else.
+			const kids = [...masters, ...(group ? [group] : []), ...inner, ...children.slice(masters.length)];
 			const open = sectionStore.isCollapsed(sec.id) ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.Expanded;
 			const node = new vscode.TreeItem(sec.name, kids.length ? open : vscode.TreeItemCollapsibleState.None);
 			node.id = `section:${sec.id}`;
@@ -4757,7 +4794,7 @@ class ChatsProvider {
 		const xprovSubs = row.xprovSubs || [];
 		const allSubs = [...(subs || []), ...xprovSubs.map((xs) => ({ ...xs, isXprov: true }))];
 		const item = new vscode.TreeItem(data.title, allSubs.length
-			? vscode.TreeItemCollapsibleState.Expanded
+			? vscode.TreeItemCollapsibleState.Collapsed
 			: vscode.TreeItemCollapsibleState.None);
 		item.id = `codex-live:${conversationId}`;
 		item.conversationId = conversationId;
@@ -4916,7 +4953,7 @@ class ChatsProvider {
 		const hasSubs = Boolean(subs && subs.length);
 		const label = chatNames.get(`antigravity:${conversationId}`) || data.title;
 		const item = new vscode.TreeItem(label, hasSubs
-			? vscode.TreeItemCollapsibleState.Expanded
+			? vscode.TreeItemCollapsibleState.Collapsed
 			: vscode.TreeItemCollapsibleState.None);
 		item.id = `antigravity:${conversationId}`;
 		item.conversationId = conversationId;
@@ -4995,7 +5032,7 @@ class ChatsProvider {
 		const xprovSubs = row.xprovSubs || [];
 		const allSubs = [...(subs || []), ...xprovSubs.map((xs) => ({ ...xs, isXprov: true }))];
 		const item = new vscode.TreeItem(tab.label, allSubs.length
-			? vscode.TreeItemCollapsibleState.Expanded
+			? vscode.TreeItemCollapsibleState.Collapsed
 			: vscode.TreeItemCollapsibleState.None);
 		item.id = `codex:${conversationId || `new:${groupIndex}:${tabIndex}`}`;
 		item.conversationId = conversationId;
@@ -5072,7 +5109,7 @@ class ChatsProvider {
 		const tasks = row.tasks || [];
 		const hasSubs = (subs && subs.length > 0) || xprovSubs.length > 0 || tasks.length > 0;
 		const collapse = hasSubs
-			? vscode.TreeItemCollapsibleState.Expanded
+			? vscode.TreeItemCollapsibleState.Collapsed
 			: vscode.TreeItemCollapsibleState.None;
 		const given = chatNames.get(chatRowKey(row));
 		const item = new vscode.TreeItem(given || tab.label, collapse);
@@ -5429,6 +5466,7 @@ function register(context) {
 	// Rows the user collapsed, and expandable rows VS Code fetched children for
 	// at least once in this tree's life (see the watchdog below).
 	const collapsedIds = new Set();
+	const expandedIds = new Set();
 	const fetchedIds = new Set();
 	const makeView = () => {
 		view = vscode.window.createTreeView('openEditorsTools.chats', {
@@ -5438,25 +5476,24 @@ function register(context) {
 		});
 		provider.view = view;
 		fetchedIds.clear();
-		// A section remembers being closed for good (see sectionStore); a chat
-		// row's subagent list only for this window's life.
+		expandedIds.clear();
+		// A section remembers being closed for good (see sectionStore). A chat
+		// row's subagent list starts closed in every new tree.
 		if (typeof view.onDidCollapseElement === 'function') {
 			viewDisposables.push(
 				view.onDidCollapseElement((e) => {
 					if (!e || !e.element) return;
-					if (e.element.id) collapsedIds.add(e.element.id);
+					if (e.element.id) { collapsedIds.add(e.element.id); expandedIds.delete(e.element.id); }
 					if (e.element.contextValue === 'openItems') { provider.openGroupsExpanded.delete(e.element.id); return; }
 					// The open chat may sit in the section just closed: its row
 					// becomes the target while it is still on screen, so marking
 					// it scrolls nothing.
-					if (e.element.sectionId) { if (sectionStore.setCollapsed(e.element.sectionId, true)) setTimeout(() => syncSelection(), 0); }
-					else if (e.element.expandable) provider.collapsedRows.add(e.element.rowKey || e.element.id);
+					if (e.element.sectionId && sectionStore.setCollapsed(e.element.sectionId, true)) setTimeout(() => syncSelection(), 0);
 				}),
 				view.onDidExpandElement((e) => {
 					if (!e || !e.element) return;
-					if (e.element.id) collapsedIds.delete(e.element.id);
+					if (e.element.id) { collapsedIds.delete(e.element.id); expandedIds.add(e.element.id); }
 					if (e.element.contextValue === 'openItems') { provider.openGroupsExpanded.add(e.element.id); return; }
-					if (!e.element.sectionId) provider.collapsedRows.delete(e.element.rowKey || e.element.id);
 					// The open chat may sit in the section just opened: mark it.
 					if (e.element.sectionId && sectionStore.setCollapsed(e.element.sectionId, false)) setTimeout(() => syncSelection(), 0);
 				}),
@@ -5505,8 +5542,14 @@ function register(context) {
 		if (element && element.id) fetchedIds.add(element.id);
 	};
 	provider.onRootRendered = (items) => {
+		// A row that left the root is a new row when it comes back, and VS Code
+		// builds it closed: a chat whose subagents ended and started again must
+		// not count as open from the time before.
+		const rootIds = new Set(items.map((it) => it.id));
+		for (const id of [...expandedIds]) if (!rootIds.has(id)) { expandedIds.delete(id); fetchedIds.delete(id); }
 		if (!view || view.visible === false || rebuilding) return;
-		const expected = items.some((it) => it.collapsibleState === vscode.TreeItemCollapsibleState.Expanded
+		// A chat row is built closed, so it counts only once the user opened it.
+		const expected = items.some((it) => (it.collapsibleState === vscode.TreeItemCollapsibleState.Expanded || expandedIds.has(it.id))
 			&& it.subagentItems && it.subagentItems.length && fetchedIds.has(it.id) && !collapsedIds.has(it.id));
 		if (!expected) return;
 		const g = ++renderGen;
@@ -7455,7 +7498,7 @@ module.exports = {
 		readTranscript, currentModelOf, claudeDefaultModel, pickerModelIds, codexInWindow, projectDirFor, ratesFor, usageContribution, isRoutedModel, formatAge, formatTokens, formatCost,
 		stateOf, withBackground, userRecordEffect, DECORATION, PARSE_STATE_VERSION, liveSessionIds, CodexIndex, codexConversationId,
 		liveSessionRecord, endClaudeProcess, claudeProcessOwner, processTools, sideColumnSessions, sideColumnIndex, claudeColumn, loadSideColumn, codexViewColumn, newCodexInTab, claudeState, ClaudeCodeState, titleMatches,
-		chatRowKey, placementTarget, sectionStore, pendingSections, PendingSectionQueue, SECTIONS_KEY, remoteNames, chatNames, archivedChats, openItems, archiveScope, openItemText, notifyToolItems, RemoteChats, shellQuote, renameCommand,
+		chatRowKey, isMasterName, placementTarget, sectionStore, pendingSections, PendingSectionQueue, SECTIONS_KEY, remoteNames, chatNames, archivedChats, openItems, archiveScope, openItemText, notifyToolItems, RemoteChats, shellQuote, renameCommand,
 		boundTabs, sessionRecords, waitForNewSession, withSessionNameEnv, dropSessionNameEnv, healSessionNameEnv, hasSessionNameEnv, ownClaudeProcess, openClaudeChatByHand, SESSION_NAME_ENV,
 		serializeState, hydrateState, freshParseState,
 		backgroundLaunch, finishedTaskIds, liveBackgroundTasks, formatSpan, BG_TASK_MAX_AGE_MS,
