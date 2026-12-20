@@ -8,8 +8,8 @@
 // Agent View that answers.
 //
 //   node chats.mjs list [--archived]
-//   node chats.mjs new --name "review studio" [--section "CAD ENGINE" | --no-section]
-//   node chats.mjs new --kind antigravity --name "<name>" [--section ... | --no-section] [--model "<model>"] [--message-file <file>]
+//   node chats.mjs new --name "review studio" [--section "CAD ENGINE" | --no-section] [--model "<model>"] [--effort <effort>]
+//   node chats.mjs new --kind antigravity --name "<name>" [--section ... | --no-section] [--model "<model>" [--effort <effort>]] [--message-file <file>]
 //   node chats.mjs send --chat "<name or id>" --message-file <file>
 //   node chats.mjs read --chat "<name or id>" [--last N]
 //   node chats.mjs wait --chat "<name or id>" [--until idle] [--timeout <minutes>]
@@ -58,6 +58,19 @@
 // message at once (exit 6 when that message did not arrive). Afterwards it is
 // a chat like any other: SendMessage or send reach it, archive files it away.
 //
+// A new chat starts on the model and effort the settings give every chat,
+// unless --model and --effort say otherwise. A Claude chat takes a model of
+// its model menu by id or label ("Fable 5.2"), a family name (fable, opus,
+// sonnet, haiku) or a Claude model id, and an effort of low, medium, high,
+// xhigh or max. The chat can still switch with /model and /effort, and its
+// subagents keep the effort they are spawned with. Max is the exception:
+// Claude Code allows it only for one process, so it holds for the chat's
+// whole process and for every subagent it starts. A window reload starts
+// the chat again on the defaults. An Antigravity model carries its effort in
+// its name: "Gemini Carbon (High)", or "Gemini Carbon" with --effort high.
+// list shows what each chat runs on, from its newest answer. Agent View
+// 0.16.31 or later answers these.
+//
 // A new Claude chat opens empty; give it its first message with SendMessage
 // to the address the answer names. Antigravity chats take their messages
 // through send (a chat at work gets it when its turn ends), read gives their
@@ -70,7 +83,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 const PROTOCOL = 1;
-const TIMEOUT_MS = { items: 20000, list: 20000, new: 60000, 'new-antigravity': 60000, rename: 20000, move: 20000, archive: 20000, section: 20000, send: 30000, read: 20000, fork: 180000 };
+const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const TIMEOUT_MS = { items: 20000, list: 20000, new: 60000, 'new-claude': 60000, 'new-antigravity': 60000, 'new-antigravity-effort': 60000, rename: 20000, move: 20000, archive: 20000, section: 20000, send: 30000, read: 20000, fork: 180000 };
 // wait asks for the chat's state this often, and wants the same answer
 // twice: a message queued behind a turn starts a moment after that turn ends.
 const WAIT_POLL_MS = 5000;
@@ -87,8 +101,12 @@ function usage(message) {
 	process.stderr.write([
 		'usage:',
 		'  node chats.mjs list [--archived]',
-		'  node chats.mjs new --name "<name>" [--section "<section>" | --no-section]',
-		'  node chats.mjs new --kind antigravity --name "<name>" [--section "<section>" | --no-section] [--model "<model>"] [--message-file <file>]',
+		'  node chats.mjs new --name "<name>" [--section "<section>" | --no-section] [--model "<model>"] [--effort <effort>]',
+		'      --model: a model of the model menu by id or label ("Fable 5.2"), fable, opus, sonnet, haiku, or a Claude model id',
+		'      --effort: low, medium, high, xhigh or max; the chat can still switch with /model and /effort,',
+		'               except at max, which also holds for every subagent of the chat',
+		'  node chats.mjs new --kind antigravity --name "<name>" [--section "<section>" | --no-section] [--model "<model>" [--effort <effort>]] [--message-file <file>]',
+		'      --model "Gemini Carbon (High)", or --model "Gemini Carbon" --effort high',
 		'  node chats.mjs send --chat "<name or id>" --message-file <file>      (Antigravity chats)',
 		'  node chats.mjs read --chat "<name or id>" [--last N]                 (Antigravity chats)',
 		'  node chats.mjs wait --chat "<name or id>" [--until idle] [--timeout <minutes>]   (Antigravity chats)',
@@ -125,7 +143,7 @@ function parseArgs(argv) {
 		else if (a === '--dry-run') opts.dryRun = true;
 		else if (a === '--top') opts.top = true;
 		else if ((op === 'items' || op === 'section') && !a.startsWith('--')) rest.push(a);
-		else if (['--name', '--section', '--parent', '--chat', '--kind', '--model', '--message-file', '--last', '--until', '--timeout'].includes(a)) {
+		else if (['--name', '--section', '--parent', '--chat', '--kind', '--model', '--effort', '--message-file', '--last', '--until', '--timeout'].includes(a)) {
 			if (i + 1 >= argv.length) usage(`${a} needs a value`);
 			opts[a.slice(2).replace(/-(\w)/g, (_, c) => c.toUpperCase())] = argv[++i];
 		} else usage(`unknown argument ${a}`);
@@ -217,6 +235,9 @@ function describe(chat) {
 	} else {
 		parts.push(`${chat.kind} chat, SendMessage cannot reach it`);
 	}
+	// What it runs on, from its newest answer (Agent View 0.16.31 or later).
+	const on = [chat.model ? `model ${chat.model}` : null, chat.effort ? `effort ${chat.effort}` : null].filter(Boolean).join(', ');
+	if (on) parts.push(on);
 	if (chat.id) parts.push(`id ${chat.id}`);
 	if (chat.archived) parts.push('archived');
 	if (chat.self) parts.push('this is you');
@@ -305,7 +326,7 @@ function messageFrom(file) {
 	return text;
 }
 const allowed = {
-	list: ['archived'], new: ['name', 'section', 'noSection', 'kind', 'model', 'messageFile'], send: ['chat', 'messageFile'],
+	list: ['archived'], new: ['name', 'section', 'noSection', 'kind', 'model', 'effort', 'messageFile'], send: ['chat', 'messageFile'],
 	read: ['chat', 'last'], wait: ['chat', 'until', 'timeout'], rename: ['chat', 'name'], move: ['chat', 'section', 'noSection'], archive: ['chat'],
 	fork: ['chat', 'name', 'section', 'noSection', 'messageFile'], items: ['open', 'all', 'dryRun'], section: ['name', 'section', 'parent', 'top'],
 };
@@ -321,11 +342,15 @@ if (op === 'new') {
 	if (opts.section && opts.noSection) usage('give --section or --no-section, not both');
 	const kind = opts.kind ? opts.kind.trim().toLowerCase() : 'claude';
 	if (kind !== 'claude' && kind !== 'antigravity') usage('--kind is claude or antigravity');
-	if (kind === 'claude' && (opts.model || opts.messageFile)) usage('--model and --message-file go with --kind antigravity; a Claude chat gets its first message by SendMessage');
+	if (kind === 'claude' && opts.messageFile) usage('--message-file goes with --kind antigravity; a Claude chat gets its first message by SendMessage');
+	if (opts.model !== undefined && !opts.model.trim()) usage('--model is empty');
+	if (opts.effort !== undefined && !EFFORTS.includes(opts.effort.trim().toLowerCase())) usage(`--effort is one of ${EFFORTS.join(', ')}`);
+	if (kind === 'antigravity' && opts.effort && !opts.model) usage('an Antigravity chat takes its effort with its model: give --model too, e.g. --model "Gemini Carbon" --effort high');
 	args = { name: opts.name.trim(), section: opts.noSection ? null : (opts.section ? opts.section.trim() : undefined) };
+	if (opts.model) args.model = opts.model.trim();
+	if (opts.effort) args.effort = opts.effort.trim().toLowerCase();
 	if (kind === 'antigravity') {
 		args.kind = 'antigravity';
-		if (opts.model) args.model = opts.model.trim();
 		if (opts.messageFile) args.message = messageFrom(opts.messageFile);
 	}
 }
@@ -428,9 +453,23 @@ let answer;
 let exitCode = 0;
 if (op === 'wait') ({ answer, code: exitCode } = await waitFor());
 // Its own request name: a window from before 0.16.21 refuses it instead of
-// opening a Claude chat.
-else if (op === 'new' && args.kind === 'antigravity') answer = await ask('new-antigravity', args);
-else answer = await ask(op, args);
+// opening a Claude chat. With an effort it is new-antigravity-effort: a
+// window from before 0.16.31 reads no effort and would open the chat on the
+// model as named.
+else if (op === 'new' && args.kind === 'antigravity' && args.effort) {
+	answer = await ask('new-antigravity-effort', args);
+	if (!answer.ok && /unknown request "new-antigravity-effort"/.test(String(answer.error))) {
+		answer.error = 'the Agent View window that answered is older than 0.16.31 and reads no --effort; reload that window after the update, or name the full model such as --model "Gemini Carbon (High)"';
+	}
+} else if (op === 'new' && args.kind === 'antigravity') answer = await ask('new-antigravity', args);
+// The same for a Claude chat on a model or an effort: a window from before
+// 0.16.31 would open it on the defaults.
+else if (op === 'new' && (args.model || args.effort)) {
+	answer = await ask('new-claude', args);
+	if (!answer.ok && /unknown request "new-claude"/.test(String(answer.error))) {
+		answer.error = 'the Agent View window that answered is older than 0.16.31 and cannot start a chat on a model or an effort; reload that window after the update, or leave out --model and --effort';
+	}
+} else answer = await ask(op, args);
 // Archived chats stay out of the list unless asked for, as in the Chats view.
 if (op === 'list' && answer.ok && !opts.archived && Array.isArray(answer.chats)) {
 	const kept = answer.chats.filter((c) => !c.archived);
@@ -461,7 +500,10 @@ if (op === 'new' && answer.kind === 'antigravity') {
 	process.stdout.write(answer.started ? 'It works on its first message; wait and read give its answer.\n' : 'It waits for its first message: use send.\n');
 } else if (op === 'new') {
 	const where = answer.section ? `in section ${answer.section}` : 'outside any section';
-	process.stdout.write(`Opened the Claude chat "${answer.name}" ${where} (session ${answer.sessionId}).\n`);
+	const on = [answer.model ? `model ${answer.model}` : null, answer.effort ? `effort ${answer.effort}` : null].filter(Boolean).map((s) => `, ${s}`).join('');
+	process.stdout.write(`Opened the Claude chat "${answer.name}" ${where} (session ${answer.sessionId}${on}).\n`);
+	if (answer.warning) process.stdout.write(`Note: ${answer.warning}.\n`);
+	else if (answer.effort === 'max') process.stdout.write('Note: effort max holds for the whole chat and for every subagent it starts; /effort cannot change it.\n');
 	process.stdout.write(answer.address
 		? `It waits for its first message: SendMessage to "${answer.address}".\n`
 		: 'Its process has no address yet; run list in a few seconds.\n');

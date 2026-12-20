@@ -153,11 +153,11 @@ chats the same way you do. Agent View installs a small tool for it at
 
 ```
 node ~/.claude/agent-view/chats.mjs list [--archived]
-node ~/.claude/agent-view/chats.mjs new --name "review studio" [--section "CAD ENGINE" | --no-section]
+node ~/.claude/agent-view/chats.mjs new --name "review studio" [--section "CAD ENGINE" | --no-section] [--model "<model>"] [--effort <effort>]
 node ~/.claude/agent-view/chats.mjs rename --chat "<name or session id>" --name "<new name>"
 node ~/.claude/agent-view/chats.mjs move --chat "<name or session id>" (--section "<section>" | --no-section)
 node ~/.claude/agent-view/chats.mjs archive --chat "<name or session id>"
-node ~/.claude/agent-view/chats.mjs new --kind antigravity --name "<name>" [--section "<section>" | --no-section] [--model "<model>"] [--message-file <file>]
+node ~/.claude/agent-view/chats.mjs new --kind antigravity --name "<name>" [--section "<section>" | --no-section] [--model "<model>" [--effort <effort>]] [--message-file <file>]
 node ~/.claude/agent-view/chats.mjs send --chat "<name or id>" --message-file <file>
 node ~/.claude/agent-view/chats.mjs read --chat "<name or id>" [--last N]
 node ~/.claude/agent-view/chats.mjs wait --chat "<name or id>" [--until idle] [--timeout <minutes>]
@@ -177,10 +177,25 @@ node ~/.claude/agent-view/chats.mjs section delete --section "<section>"
   `--section` names another one or `--no-section` puts it in the history. The
   tab you were on stays in front. The new chat waits for its first message; the
   answer names the address the master sends it to with SendMessage.
+- **--model** and **--effort** start a new chat on another model or effort than
+  your settings give every chat. A Claude chat takes a model of its model menu
+  by id or label (`"Fable 5.2"`), a family name (`fable`, `opus`, `sonnet`,
+  `haiku`) or a Claude model id, and an effort of `low`, `medium`, `high`,
+  `xhigh` or `max`. The chat can still switch with `/model` and `/effort`, and
+  its subagents keep the effort they are spawned with. Max is the exception:
+  Claude Code allows it only for one process, so it holds for the chat's whole
+  process and for every subagent it starts, and `/effort` cannot change it. A
+  window reload starts the chat again on your settings (a DeepSeek chat keeps
+  its model through the model router). The values stand in the
+  `.claude/settings.local.json` of the window's folder for the few seconds of
+  the start (max in `claudeCode.environmentVariables`), and a `claude` started
+  in that folder in those seconds takes them too. An Antigravity model
+  carries its effort in its name: `--model "Gemini Carbon (High)"`, or
+  `--model "Gemini Carbon" --effort high`.
 - **list** shows the chats by section with the names you see, and next to each
-  the address other chats reach it under. A section inside another one is
-  listed below it, indented. Archived chats are left out, as in
-  the panel; `--archived` lists them too, marked as archived.
+  the address other chats reach it under and the model and effort it runs on.
+  A section inside another one is listed below it, indented. Archived chats are
+  left out, as in the panel; `--archived` lists them too, marked as archived.
 - **--section** names a section by its name. A section inside another one is
   named by its path, `"SIDEPROJECTS/ZENCNC"`, or by its own name when no other
   section has that name; a name two sections share is refused with both paths.

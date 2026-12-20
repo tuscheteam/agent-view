@@ -492,6 +492,44 @@ section Tom worked in.
   and nothing is written: Claude Code gives the plain name to whichever chat registers first, so
   the name cannot tell the two apart. When no process registers within 20 s, the tab the open
   produced is closed while it still has the default label, so a late process cannot keep the name.
+- **Model and effort at the start (0.16.31).** `new --model/--effort` sends the request
+  `new-claude`, which an older window refuses instead of opening the chat on the defaults. The
+  window resolves the model (a menu row of `modelPicker.options` by id or label, a family name
+  through `ANTHROPIC_DEFAULT_<FAMILY>_MODEL` of the settings env, the folder's files before the
+  user's and a `[1m]` there kept, or a `claude-…` id; a DeepSeek row needs the model router on).
+  Under the start lock it writes `model` and `effortLevel` into the window folder's
+  `.claude/settings.local.json`, the settings layer that wins over the project and user files, and
+  takes them out once the process has registered. A mark at `~/.claude/agent-view/launch-settings.json`
+  holds what the file held before: the cleanup writes the old text back byte for byte when nobody
+  wrote the file meanwhile, and otherwise removes only the start values (or puts the user's own value
+  back), so a permission Claude Code saved there meanwhile stays. A window that ended mid-start
+  leaves the mark; the next start, and the heal at start and once a minute in any window from
+  0.16.31, puts the file back (an older window does not). Tried with Claude Code 2.1.353 on
+  2026-12-20: both values hold for the process from its start, a later change of the file does not
+  move a running chat, `/model` and `/effort` still switch, and a subagent keeps the effort it is
+  spawned with.
+  Effort max is the exception. Claude Code's settings take `effortLevel` low to xhigh only and drop
+  max, which it allows for one process only. Max therefore goes into `claudeCode.environmentVariables`
+  as `CLAUDE_CODE_EFFORT_LEVEL=max` beside the session name, named in the same mark, and comes out
+  with it when its value is still max. That variable holds for the whole process: the chat cannot
+  change its effort, its Agent tool loses the effort field, and every subagent and every `claude`
+  it runs works at max; the answer says so. A variable `ANTHROPIC_MODEL` or
+  `CLAUDE_CODE_EFFORT_LEVEL` the user set in `claudeCode.environmentVariables`, in VS Code's own
+  environment or in the `env` of a settings file wins over the start values, so a start against one
+  is refused, as is a start when the folder's file does not parse. When Claude Code opens the chat
+  in another folder (a window with several folders), the answer says it runs on the defaults.
+  Every Claude Code process that starts in that folder during the few seconds of a start takes the
+  values too: a chat from Claude Code's own New Session button, a `claude` in a terminal, a
+  `claude -p` another chat runs without `--model` or `--effort`. Effort max reaches every chat VS
+  Code starts in those seconds. Claude Code writes the effort of each answer as a top-level `effort` on the
+  assistant record (parse state version 4); `list` shows it with the row's model. Before the first
+  answer a chat shows what it was started on, kept in memory per session with its pid
+  (`launchedWith`): a process Claude Code starts again runs on the defaults, and an open tab without
+  a process shows no effort. A DeepSeek chat keeps its model after a reload through the router's pin.
+  An Antigravity model id carries its effort (`gemini-4-carbon-high`, label "Gemini Carbon (High)"),
+  so `--effort` picks the row of the family the model names, also beside a model of the family's
+  name without levels; with an effort the request is `new-antigravity-effort`, which an older window
+  refuses instead of ignoring the effort.
 - **Tab binding.** The rows match tabs to sessions by title, and a new tab is titled "Claude Code"
   until its first message. `boundTabs` ties the tab opened here to its session until its label
   changes to something else, so the row shows the chat's name once and the tab counts as open.

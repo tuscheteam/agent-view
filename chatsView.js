@@ -266,7 +266,8 @@ function stampOf(record, fallback) {
 // 3: open tool calls come from the conversation alone (states saved by 2 hold
 // calls replayed from request logs), and the state carries whether the agent
 // is awake.
-const PARSE_STATE_VERSION = 3;
+// 4: the state carries the effort of the newest answer.
+const PARSE_STATE_VERSION = 4;
 
 // Why an answer ended. These end the agent's turn; tool_use (and a record
 // written before its stop reason is known) means it goes on.
@@ -320,6 +321,10 @@ function freshParseState() {
 		model: null,
 		entrypoint: null,
 		modelAt: 0,
+		// The effort of the newest answer, as Claude Code writes it beside the
+		// answer (2.1.353: a top-level "effort" on each assistant record).
+		effort: null,
+		effortAt: 0,
 		pickedModel: null,
 		pickedAt: 0,
 		contextTokens: 0,
@@ -498,6 +503,7 @@ function parseRecords(st, lines) {
 		// marks a replayed turn, not a model, and must not overwrite it. A
 		// sidechain record is a SUBAGENT turn: it does not speak for the chat.
 		if (!record.isSidechain && message.model && message.model !== '<synthetic>') { st.model = message.model; st.modelAt = stampOf(record, st.modelAt); }
+		if (!record.isSidechain && typeof record.effort === 'string' && record.effort) { st.effort = record.effort; st.effortAt = stampOf(record, st.effortAt); }
 		const c = st.tally.add(message);
 
 		// Context in play is whatever the most recent request carried, not the
@@ -517,6 +523,8 @@ function transcriptSummary(st) {
 		entrypoint: st.entrypoint,
 		model: st.model,
 		modelAt: st.modelAt,
+		effort: st.effort,
+		effortAt: st.effortAt,
 		pickedModel: st.pickedModel,
 		pickedAt: st.pickedAt,
 		contextTokens: st.contextTokens,
@@ -586,6 +594,8 @@ function serializeState(st) {
 		model: st.model,
 		entrypoint: st.entrypoint,
 		modelAt: st.modelAt,
+		effort: st.effort,
+		effortAt: st.effortAt,
 		pickedModel: st.pickedModel,
 		pickedAt: st.pickedAt,
 		contextTokens: st.contextTokens,
@@ -617,6 +627,8 @@ function hydrateState(saved) {
 	st.model = saved.model || null;
 	st.entrypoint = saved.entrypoint || null;
 	st.modelAt = saved.modelAt || 0;
+	st.effort = saved.effort || null;
+	st.effortAt = saved.effortAt || 0;
 	st.pickedModel = saved.pickedModel || null;
 	st.pickedAt = saved.pickedAt || 0;
 	st.contextTokens = saved.contextTokens || 0;
@@ -1282,6 +1294,37 @@ function liveSessionRecord(sessionId, includeDead = false) {
 // extension hands each new process the variables in
 // claudeCode.environmentVariables, read fresh at every start.
 const SESSION_NAME_ENV = 'CLAUDE_CODE_SESSION_NAME';
+// A model and an effort reach a new chat through the settings file of its
+// folder, .claude/settings.local.json, which wins over the project and user
+// files: `model` and `effortLevel` stand there for the one start and come out
+// once the process has registered (withLaunchSettings). Claude Code reads both
+// when its process starts and keeps them for that process; a later change of
+// the file does not move a running chat. The chat can still switch with
+// /model and /effort, and a subagent keeps the effort it is spawned with
+// (tried with 2.1.353 on 2026-12-20). A window reload starts the chat again
+// on the defaults. The variables below would win over the file, so a start
+// against one the user set is refused.
+// Effort max cannot stand in a settings file: Claude Code takes low to xhigh
+// there and drops max, which it allows only for one chat. Max goes through
+// CLAUDE_CODE_EFFORT_LEVEL in claudeCode.environmentVariables for the start,
+// beside the session name. That variable holds for the whole process: the
+// chat cannot change its effort, its Agent tool loses its effort field, and
+// every subagent and every claude it runs works at max too (tried with
+// 2.1.353 on 2026-12-20). The answer says so.
+const MODEL_ENV = 'ANTHROPIC_MODEL';
+const EFFORT_ENV = 'CLAUDE_CODE_EFFORT_LEVEL';
+const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+const FILE_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
+// What an agent started a chat on, by session id: { model, effort, pid }.
+// Only for that process: a chat Claude Code starts again (a window reload, a
+// crash) runs on the defaults, so the pid must still match.
+const launchedWith = new Map();
+const launchOf = (sessionId, live) => {
+	const l = sessionId ? launchedWith.get(sessionId) : null;
+	if (!l) return null;
+	const pid = live && live.pid ? live.pid.get(sessionId) : undefined;
+	return pid && pid === l.pid ? l : null;
+};
 const NEW_CHAT_WAIT_MS = 20000;
 // A chat this window started is taken once it has stood alone this long, so a
 // second chat started here at the same moment shows up and nothing is guessed.
@@ -1430,6 +1473,180 @@ async function dropSessionNameEnv() {
 	const rest = cur.filter((e) => !(e && e.name === SESSION_NAME_ENV));
 	await cfg.update('environmentVariables', rest.length ? rest : undefined, vscode.ConfigurationTarget.Global);
 	return true;
+}
+
+// Why a start on a model or an effort cannot work, or null: a variable that
+// gives every chat its model or effort and wins over the settings file. It
+// can stand in claudeCode.environmentVariables, in VS Code's own environment
+// (Claude chats inherit it) or in the `env` of a Claude Code settings file.
+function launchConflict(launch, workspaceDir) {
+	const wanted = [launch && launch.model ? MODEL_ENV : null, launch && launch.effort ? EFFORT_ENV : null].filter(Boolean);
+	if (!wanted.length) return null;
+	const what = (name) => (name === MODEL_ENV ? 'model' : 'effort');
+	const { cur } = envEntries();
+	for (const name of wanted) {
+		if ((cur || []).some((e) => e && e.name === name)) {
+			return `claudeCode.environmentVariables sets ${name} for every chat, and that wins over a start value; take it out there to start a chat on its own ${what(name)}`;
+		}
+		if (process.env[name]) {
+			return `VS Code runs with ${name} in its environment, which every Claude chat inherits and which wins over a start value; start VS Code without it to start a chat on its own ${what(name)}`;
+		}
+	}
+	const files = workspaceDir ? [settingsLocalOf(workspaceDir), path.join(workspaceDir, '.claude', 'settings.json')] : [];
+	files.push(path.join(claudeConfigDir(), 'settings.json'));
+	for (const file of files) {
+		const json = readSettingsFile(file);
+		const env = json && json.env && typeof json.env === 'object' ? json.env : null;
+		const name = env && wanted.find((n) => Object.prototype.hasOwnProperty.call(env, n));
+		if (name) return `${file} sets ${name} in its env for every chat, and that wins over a start value; take it out there to start a chat on its own ${what(name)}`;
+	}
+	return null;
+}
+
+// ── Model and effort at a chat's start ─────────────────────────────────────
+// The start values stand in the folder's settings.local.json (effort max in
+// claudeCode.environmentVariables) from just before the open until the
+// process has registered. A mark beside the start lock says what the file
+// held before and which variable was added, so the cleanup puts both back
+// exactly, also after a window ended mid-start (any window from 0.16.31 heals
+// it once no start runs).
+const settingsLocalOf = (dir) => path.join(dir, '.claude', 'settings.local.json');
+const launchSettingsMarkFile = () => path.join(claudeConfigDir(), 'agent-view', 'launch-settings.json');
+const parseSettingsText = (text) => JSON.parse(String(text).replace(/^\uFEFF/, ''));
+const isSettingsObject = (json) => !!json && typeof json === 'object' && !Array.isArray(json);
+
+// Writes the mark, then the file. -> the mark, or null when the start names
+// neither a model nor an effort.
+function putLaunchSettings(dir, launch) {
+	const keys = {};
+	const env = {};
+	if (launch && launch.model) keys.model = launch.model;
+	if (launch && launch.effort) {
+		if (FILE_EFFORTS.includes(launch.effort)) keys.effortLevel = launch.effort;
+		else env[EFFORT_ENV] = launch.effort;
+	}
+	if (!Object.keys(keys).length && !Object.keys(env).length) return null;
+	const markFile = launchSettingsMarkFile();
+	const at = Date.now();
+	fs.mkdirSync(path.dirname(markFile), { recursive: true });
+	if (!Object.keys(keys).length) {
+		const mark = { file: null, env, at, pid: process.pid };
+		fs.writeFileSync(markFile, JSON.stringify(mark));
+		return mark;
+	}
+	const file = settingsLocalOf(dir);
+	let raw = null;
+	try { raw = fs.readFileSync(file, 'utf8'); } catch (err) {
+		if (err.code !== 'ENOENT') throw new Error(`${file} cannot be read (${err.message}), so the start model and effort cannot go there`);
+	}
+	let json = {};
+	if (raw !== null && raw.trim()) {
+		try { json = parseSettingsText(raw); } catch (_) { json = null; }
+		if (!isSettingsObject(json)) throw new Error(`${file} holds no valid settings, so the start model and effort cannot go there; fix that file`);
+	}
+	const prev = {};
+	for (const key of Object.keys(keys)) if (Object.prototype.hasOwnProperty.call(json, key)) prev[key] = json[key];
+	const dirCreated = !fs.existsSync(path.dirname(file));
+	const written = `${JSON.stringify({ ...json, ...keys }, null, 2)}\n`;
+	const mark = { file, raw, keys, prev, dirCreated, written, env: Object.keys(env).length ? env : null, at, pid: process.pid };
+	fs.writeFileSync(markFile, JSON.stringify(mark));
+	if (dirCreated) fs.mkdirSync(path.dirname(file), { recursive: true });
+	fs.writeFileSync(file, written);
+	return mark;
+}
+
+// The mark as it stands: null when there is none, {} when it does not parse
+// (the cleanup then only removes it).
+function readLaunchMark() {
+	let text;
+	try { text = fs.readFileSync(launchSettingsMarkFile(), 'utf8'); } catch (err) {
+		if (err.code === 'ENOENT') return null;
+		throw err;
+	}
+	try { const mark = JSON.parse(text); return isSettingsObject(mark) ? mark : {}; } catch (_) { return {}; }
+}
+
+// A variable of the mark goes into claudeCode.environmentVariables beside the
+// name, and out again only while it still holds the value put there.
+async function putLaunchEnv(env) {
+	const { cfg, cur } = envEntries();
+	const base = (cur || []).filter((e) => !(e && Object.prototype.hasOwnProperty.call(env, e.name)));
+	await cfg.update('environmentVariables', [...base, ...Object.entries(env).map(([name, value]) => ({ name, value }))], vscode.ConfigurationTarget.Global);
+}
+async function dropLaunchEnv(env) {
+	const { cfg, cur } = envEntries();
+	if (!cur) return;
+	const rest = cur.filter((e) => !(e && Object.prototype.hasOwnProperty.call(env, e.name) && e.value === env[e.name]));
+	if (rest.length === cur.length) return;
+	await cfg.update('environmentVariables', rest.length ? rest : undefined, vscode.ConfigurationTarget.Global);
+}
+
+// The whole cleanup: the variable, then the file and the mark.
+async function takeLaunchStart() {
+	const mark = readLaunchMark();
+	if (mark === null) return false;
+	if (isSettingsObject(mark.env)) await dropLaunchEnv(mark.env);
+	return takeLaunchSettings();
+}
+
+// Puts the file back: the text it had when nobody wrote it since, else only
+// the start values come out (or the user's own value goes back), so a
+// permission Claude Code saved there meanwhile stays. A value someone changed
+// meanwhile is theirs and stays. Throws while the file does not parse (being
+// written): the mark stays for the next try. -> whether a mark was there
+function takeLaunchSettings() {
+	const markFile = launchSettingsMarkFile();
+	let text;
+	try { text = fs.readFileSync(markFile, 'utf8'); } catch (err) {
+		if (err.code === 'ENOENT') return false;
+		throw err;
+	}
+	let mark = null;
+	try { mark = JSON.parse(text); } catch (_) { mark = null; }
+	const { file, raw = null, keys = {}, prev = {}, dirCreated = false, written = null } = isSettingsObject(mark) ? mark : {};
+	let cur = null;
+	if (typeof file === 'string' && file) {
+		try { cur = fs.readFileSync(file, 'utf8'); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+	}
+	if (cur !== null && cur === written) {
+		if (raw === null) {
+			fs.unlinkSync(file);
+			if (dirCreated) { try { fs.rmdirSync(path.dirname(file)); } catch (_) { /* holds other files now */ } }
+		} else fs.writeFileSync(file, raw);
+	} else if (cur !== null) {
+		let json = null;
+		try { json = parseSettingsText(cur); } catch (_) { json = null; }
+		if (!isSettingsObject(json)) throw new Error(`${file} does not parse right now`);
+		let changed = false;
+		for (const [key, value] of Object.entries(keys)) {
+			if (JSON.stringify(json[key]) !== JSON.stringify(value)) continue;
+			if (Object.prototype.hasOwnProperty.call(prev, key)) json[key] = prev[key];
+			else delete json[key];
+			changed = true;
+		}
+		if (changed) fs.writeFileSync(file, `${JSON.stringify(json, null, 2)}\n`);
+	}
+	fs.unlinkSync(markFile);
+	return true;
+}
+const hasLaunchSettings = () => fs.existsSync(launchSettingsMarkFile());
+
+// The start values stand where they go only while fn opens the chat; a
+// failed cleanup is tried again, and the heal in register() catches the rest.
+async function withLaunchSettings(dir, launch, fn, log = null) {
+	const mark = putLaunchSettings(dir, launch);
+	if (!mark) return fn();
+	try {
+		if (mark.env) await putLaunchEnv(mark.env);
+		return await fn();
+	} finally {
+		for (let i = 0; ; i++) {
+			try { await takeLaunchStart(); break; } catch (err) {
+				if (i >= 4) { if (log) log(`agent chat: could not take the start model and effort out of ${settingsLocalOf(dir)}: ${err.message}`); break; }
+				await sleep(500);
+			}
+		}
+	}
 }
 
 // The name is in the setting only while the one new process starts: Claude
@@ -1600,6 +1817,52 @@ const bareModelId = (m) => String(m || '').replace(/\[[^\]]*\]$/, '');
 // The menu row a transcript model belongs to: the same id, or the id the
 // router maps it to (an older DeepSeek id to its successor).
 const samePickerModel = (row, model) => bareModelId(row) === bareModelId(model) || bareModelId(row) === resolveAliasedModel(bareModelId(model));
+
+// The model a chat an agent opens starts on, from what the agent typed: a row
+// of the model menu by its id or its label ("Fable 5.2"), a family name
+// (fable, opus, sonnet, haiku; the id the env of Claude Code's settings gives
+// the family when it gives one, the folder's files before the user's, as
+// Claude Code reads them), or a Claude model id. A DeepSeek row of the menu
+// needs the model router. -> the id the process gets.
+const CLAUDE_FAMILIES = ['fable', 'opus', 'sonnet', 'haiku'];
+function resolveClaudeModel(wanted, workspaceDir = null) {
+	const text = String(wanted || '').trim();
+	if (!text) return null;
+	const w = text.toLowerCase();
+	const json = readSettingsFile(path.join(claudeConfigDir(), 'settings.json'));
+	const options = (json && json.modelPicker && Array.isArray(json.modelPicker.options) ? json.modelPicker.options : [])
+		.filter((o) => o && typeof o.model === 'string');
+	const row = options.find((o) => o.model.toLowerCase() === w)
+		|| options.find((o) => bareModelId(o.model).toLowerCase() === w)
+		|| options.find((o) => typeof o.label === 'string' && o.label.trim().toLowerCase() === w);
+	if (row) {
+		if (isRoutedModel(row.model) && !vscode.workspace.getConfiguration('openEditorsTools').get('modelRouter.enabled', false)) {
+			throw new Error(`${row.model} runs through Agent View's model router, which is off in this window; switch openEditorsTools.modelRouter.enabled on, or give a Claude model`);
+		}
+		return row.model;
+	}
+	const family = /^([a-z]+)(\[1m\])?$/.exec(w);
+	if (family && CLAUDE_FAMILIES.includes(family[1])) {
+		const key = `ANTHROPIC_DEFAULT_${family[1].toUpperCase()}_MODEL`;
+		const files = workspaceDir ? [settingsLocalOf(workspaceDir), path.join(workspaceDir, '.claude', 'settings.json')] : [];
+		const envs = [...files.map(readSettingsFile), json].map((j) => (j && j.env && typeof j.env === 'object' ? j.env : {}));
+		const hit = envs.find((env) => typeof env[key] === 'string' && env[key].trim());
+		const fromEnv = (hit ? hit[key] : process.env[key] || '').trim();
+		if (!fromEnv) return w;
+		// The family's own window ([1m]) stays unless the agent named one.
+		return family[2] ? `${bareModelId(fromEnv)}${family[2]}` : fromEnv;
+	}
+	if (/^claude-[a-z0-9][a-z0-9.-]*(\[1m\])?$/.test(w)) return w;
+	const menu = options.map((o) => (typeof o.label === 'string' && o.label.trim() ? `${o.label.trim()} (${o.model})` : o.model));
+	throw new Error(`no Claude model "${text}"; give ${menu.length ? `a model of the menu: ${menu.join(', ')}; ` : ''}a family name (${CLAUDE_FAMILIES.join(', ')}) or a Claude model id`);
+}
+function resolveClaudeEffort(wanted) {
+	const text = String(wanted || '').trim();
+	if (!text) return null;
+	const w = text.toLowerCase();
+	if (!CLAUDE_EFFORTS.includes(w)) throw new Error(`no effort "${text}"; the efforts are ${CLAUDE_EFFORTS.join(', ')}`);
+	return w;
+}
 
 // The model a chat runs on right now, which can differ from the model of its
 // last reply. The latest of three events wins: the last reply, the last
@@ -4288,7 +4551,8 @@ class ChatsProvider {
 				: [];
 			state = withBackground(state, isLive, subagents.running, tasks, data && data.lastReplyAt);
 			return { ...t, kind: 'claude', data, state, subagents, subs: subagents.running, tasks, noTranscript,
-				current: currentModelOf(data, data && live.has(data.sessionId) ? live.get(data.sessionId) : null, defaultModel) };
+				// A process an agent started on a model runs on it until its first answer says so.
+				current: currentModelOf(data, data && live.has(data.sessionId) ? live.get(data.sessionId) : null, (data && (launchOf(data.sessionId, live) || {}).model) || defaultModel) };
 		});
 		// Cross-provider: a Codex exec thread that wrote within the last
 		// SUBAGENT_ACTIVE_MS is shown under the Claude session closest to
@@ -6106,8 +6370,28 @@ function register(context) {
 		return {
 			name: labelText(x.label), kind, id, section: sectionName(sectionStore.sectionOf(x.key)), sectionId: sectionStore.sectionOf(x.key) || null, state,
 			address: running ? (live.name.get(id) || null) : null,
+			...runsOn(row, id, live),
 			archived: !!x.archived, self: !!fromSid && id === fromSid,
 		};
+	};
+	// What a chat runs on, as far as its answers tell: the model of a Claude
+	// chat as the row shows it, and the effort of its newest answer since its
+	// process started. A process an agent started on a model or an effort and
+	// that has not answered yet runs on what it was started on. An open tab
+	// without a process (after a window reload) starts again on the default
+	// model, which the row shows, and on the default effort: null here. A
+	// closed chat shows what it ran on last. An Antigravity model id carries
+	// its effort ("gemini-4-carbon-high"). null: not known.
+	const runsOn = (row, id, live) => {
+		const data = row.data || {};
+		if (row.kind === 'antigravity') return { model: data.model || null, effort: null };
+		if (row.kind !== 'claude' && row.kind !== 'claude-closed') return { model: null, effort: null };
+		const model = (row.current && row.current.model) || data.model || null;
+		const start = id && live.has(id) ? live.get(id) : null;
+		if (start === null) return { model, effort: row.kind === 'claude-closed' ? data.effort || null : null };
+		const launch = launchOf(id, live);
+		const effort = data.effort && (data.effortAt || 0) >= start ? data.effort : (launch && launch.effort) || null;
+		return { model, effort };
 	};
 	// A chat by its id (or an id start of eight characters or more), its shown
 	// name (a tab label Claude Code shortened matches the full title), or its
@@ -6185,6 +6469,8 @@ function register(context) {
 	// custom-title record written before the first message gives the tab and
 	// the transcript the same name: Claude Code reads it when it first writes
 	// the transcript and reports it to the tab.
+	// A model and an effort, when the agent names them, stand in the folder's
+	// Claude settings file for the same start (withLaunchSettings).
 	// A request the tool may have given up on is not carried out: the tool
 	// waits at most five minutes in all.
 	const NEW_REQUEST_MAX_AGE_MS = 4 * 60 * 1000;
@@ -6194,12 +6480,21 @@ function register(context) {
 		if (!name) throw new Error('a new chat needs a name');
 		if (name.length > 80) throw new Error('a chat name has at most 80 characters');
 		const sectionId = sectionFor(args.section, fromSid);
+		const folder = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
+		const dir = folder ? folder.uri.fsPath : null;
+		const launch = { model: resolveClaudeModel(args.model, dir), effort: resolveClaudeEffort(args.effort) };
+		if ((launch.model || launch.effort) && !dir) throw new Error('this window has no folder, and a chat starts on a model or an effort through the settings file of its folder');
 		const release = await agentRequests.acquireLaunchLock(launchLock);
 		let rec = null;
 		let tab = null;
 		let prevTab = null;
 		try {
 			if (askedAt && Date.now() - askedAt > NEW_REQUEST_MAX_AGE_MS) throw new Error('the request waited too long for other chats to open; ask again');
+			// Checked under the lock: no other start changes the files meanwhile.
+			const conflict = launchConflict(launch, dir);
+			if (conflict) throw new Error(conflict);
+			// Start values a window that ended mid-start left go first.
+			if (hasLaunchSettings()) await takeLaunchStart();
 			const beforeIds = new Set(sessionRecords().map((r) => r.sessionId));
 			const beforeTabs = new Set(claudeTabs().map((t) => t.tab));
 			const groups = vscode.window.tabGroups.all;
@@ -6210,7 +6505,7 @@ function register(context) {
 			// window during the start means a second chat started at the same
 			// moment, and nothing is guessed.
 			let ourTab = null;
-			await withSessionNameEnv(name, async () => {
+			await withLaunchSettings(dir, launch, () => withSessionNameEnv(name, async () => {
 				const column = claudeColumn();
 				if (column !== null) await focusGroup(column);
 				await vscode.commands.executeCommand('claude-vscode.editor.open');
@@ -6218,7 +6513,7 @@ function register(context) {
 				rec = await waitForNewSession(beforeIds, name, startedAt, {
 					othersOpened: () => claudeTabs().some((t) => !beforeTabs.has(t.tab) && t.tab !== ourTab),
 				});
-			}, log);
+			}, log), log);
 			tab = ourTab ? claudeTabs().find((t) => t.tab === ourTab) || null : null;
 			if (!rec) {
 				// The tab's process, if it ever starts, read the name: the tab
@@ -6236,6 +6531,14 @@ function register(context) {
 			release();
 		}
 		writeTitleBeforeFirstMessage(rec, name);
+		// Claude Code opened the chat in another folder than the window's
+		// first one (a window with several folders): its settings file did not
+		// hold the start values, and the chat runs on the defaults.
+		let missed = null;
+		if ((launch.model || launch.effort) && rec.cwd && path.resolve(rec.cwd).toLowerCase() !== path.resolve(dir).toLowerCase()) {
+			missed = `the chat started in ${rec.cwd}, not in ${dir}, and runs on the default model and effort; set them there with /model and /effort`;
+			log(`agent chat: "${name}" started in ${rec.cwd}, not in ${dir}: the start model and effort did not reach it`);
+		} else if (launch.model || launch.effort) launchedWith.set(rec.sessionId, { model: launch.model, effort: launch.effort, pid: Number(rec.pid) || null });
 		const key = `claude:${rec.sessionId}`;
 		chatNames.set(key, name);
 		if (sectionId) sectionStore.assign(key, sectionId);
@@ -6246,9 +6549,13 @@ function register(context) {
 			const i = g === -1 ? -1 : vscode.window.tabGroups.all[g].tabs.indexOf(prevTab);
 			if (i !== -1) await activateTab(g, i).catch(() => {});
 		}
-		log(`agent chat: opened "${name}" as ${rec.sessionId}${sectionId ? ` in ${sectionName(sectionId)}` : ''}, address "${rec.name || '?'}"`);
+		const on = missed ? '' : [launch.model ? `model ${launch.model}` : null, launch.effort ? `effort ${launch.effort}` : null].filter(Boolean).join(', ');
+		log(`agent chat: opened "${name}" as ${rec.sessionId}${sectionId ? ` in ${sectionName(sectionId)}` : ''}, address "${rec.name || '?'}"${on ? `, ${on}` : ''}`);
 		provider.refresh();
-		return { sessionId: rec.sessionId, name, address: rec.name || null, section: sectionName(sectionId) };
+		return {
+			sessionId: rec.sessionId, name, address: rec.name || null, section: sectionName(sectionId),
+			model: missed ? null : launch.model, effort: missed ? null : launch.effort, ...(missed ? { warning: missed } : {}),
+		};
 	});
 
 	// ── Antigravity chats for an agent ──────────────────────────────────────
@@ -6270,15 +6577,60 @@ function register(context) {
 		if (kindOf(x.row) === 'claude') throw new Error(`${op} reaches Antigravity chats; "${labelText(x.label)}" is a Claude chat${address ? `: SendMessage to "${address}"` : ''}`);
 		throw new Error(`${op} reaches Antigravity chats; "${labelText(x.label)}" is a ${kindOf(x.row)} chat`);
 	};
-	// The model as the picker names it, or its id; the hub takes the id.
-	const antigravityModel = async (wanted) => {
-		if (!wanted) return undefined;
+	// The model as the picker names it, or its id; the hub takes the id. An
+	// Antigravity model carries its effort in its name, "Gemini Carbon (High)"
+	// with the id gemini-4-carbon-high, so an effort picks the row of that
+	// family: "Gemini Carbon" or gemini-4-carbon with effort high.
+	//   -> { id, label } or undefined
+	const antigravityModel = async (wanted, effort) => {
+		if (!wanted) {
+			if (effort) throw new Error('an Antigravity chat takes its effort with its model: give --model too');
+			return undefined;
+		}
 		const models = await provider.antigravity.models();
 		if (!models) throw new Error('the Antigravity hub did not list its models; try again');
 		const w = String(wanted).trim().toLowerCase();
-		const hit = models.find((m) => m.id.toLowerCase() === w) || models.find((m) => m.label.toLowerCase() === w);
-		if (!hit) throw new Error(`no Antigravity model "${wanted}"; the models are: ${models.map((m) => m.id).join(', ')}`);
-		return hit.id;
+		const e = effort ? String(effort).trim().toLowerCase() : null;
+		const effortOf = (m) => {
+			const fromLabel = /\((low|medium|high|xhigh|max)\)\s*$/i.exec(m.label);
+			if (fromLabel) return fromLabel[1].toLowerCase();
+			const fromId = /-(low|medium|high|xhigh|max)$/i.exec(m.id);
+			return fromId ? fromId[1].toLowerCase() : null;
+		};
+		const familyOf = (m) => {
+			const level = effortOf(m);
+			if (!level) return null;
+			return {
+				label: m.label.replace(/\s*\((low|medium|high|xhigh|max)\)\s*$/i, '').trim().toLowerCase(),
+				id: m.id.replace(new RegExp(`-${level}$`, 'i'), '').toLowerCase(),
+			};
+		};
+		const exact = models.find((m) => m.id.toLowerCase() === w) || models.find((m) => m.label.toLowerCase() === w);
+		const family = models.filter((m) => { const f = familyOf(m); return !!f && (f.label === w || f.id === w); });
+		const levels = (list) => list.map(effortOf).filter(Boolean).join(', ');
+		if (exact && !e) return { id: exact.id, label: exact.label };
+		// A family name with an effort means that row, also when the hub
+		// lists a model of the same name without effort levels.
+		if (e && family.length) {
+			const hit = family.find((m) => effortOf(m) === e);
+			if (!hit) throw new Error(`"${wanted}" has no effort ${e}; its efforts are ${levels(family)}`);
+			return { id: hit.id, label: hit.label };
+		}
+		if (exact && e) {
+			const own = effortOf(exact);
+			if (!own) throw new Error(`"${exact.label}" has no effort levels; leave out --effort`);
+			if (own === e) return { id: exact.id, label: exact.label };
+			const f = familyOf(exact);
+			const twin = models.find((m) => { const g = familyOf(m); return g && g.id === f.id && effortOf(m) === e; });
+			if (twin) throw new Error(`"${exact.label}" runs at effort ${own}; for effort ${e} give --model "${twin.label}", or the family name with --effort`);
+		}
+		if (family.length) throw new Error(`"${wanted}" comes with an effort: give --effort (${levels(family)}), or the full name such as "${family[0].label}"`);
+		if (exact) {
+			const f = familyOf(exact);
+			const all = models.filter((m) => { const g = familyOf(m); return g && g.id === f.id; });
+			throw new Error(`"${exact.label}" has no effort ${e}; its efforts are ${levels(all)}`);
+		}
+		throw new Error(`no Antigravity model "${wanted}"; the models are: ${models.map((m) => m.id).join(', ')}`);
 	};
 	// The project a new conversation works in: the one of the newest
 	// Antigravity chat in its section (or, for no section, among the chats in
@@ -6300,7 +6652,8 @@ function register(context) {
 		if (name.length > 80) throw new Error('a chat name has at most 80 characters');
 		const sectionId = sectionFor(args.section, fromSid);
 		const prompt = args.message === undefined || args.message === null ? null : agentText(args.message, 'the first message');
-		const model = await antigravityModel(args.model);
+		const picked = await antigravityModel(args.model, args.effort);
+		const model = picked ? picked.id : undefined;
 		// The project comes from the chats as they stand now.
 		await provider.antigravity.refresh().catch(() => {});
 		const known = new Set(provider.antigravity.byId.keys());
@@ -6318,7 +6671,7 @@ function register(context) {
 		provider.antigravity.noteChange();
 		log(`agent chat: opened Antigravity "${name}" as ${id}${sectionId ? ` in ${sectionName(sectionId)}` : ''}${model ? ` on ${model}` : ''}${prompt ? ', first message sent' : ''}`);
 		provider.refresh();
-		return { kind: 'antigravity', id, name, section: sectionName(sectionId), model: model || null, started: !!prompt };
+		return { kind: 'antigravity', id, name, section: sectionName(sectionId), model: model || null, modelLabel: picked ? picked.label : null, started: !!prompt };
 	};
 	// What the tool shows of an Antigravity chat: its state, and its answers.
 	const antigravityReport = (x, last) => {
@@ -6588,8 +6941,10 @@ function register(context) {
 		const args = req.args || {};
 		if (req.op === 'items') return itemsForAgent(args);
 		// Its own request name: a window from before 0.16.21 answers "unknown
-		// request" instead of opening a Claude chat.
-		if (req.op === 'new-antigravity') return newAntigravityForAgent(args, fromSid);
+		// request" instead of opening a Claude chat. With an effort it is
+		// new-antigravity-effort: a window from before 0.16.31 reads no effort
+		// and would open the chat on the model as named.
+		if (req.op === 'new-antigravity' || req.op === 'new-antigravity-effort') return newAntigravityForAgent(args, fromSid);
 		if (req.op === 'send') {
 			const x = await antigravityChat(args.chat, 'send');
 			const text = agentText(args.message, 'the message');
@@ -6668,7 +7023,10 @@ function register(context) {
 			}
 			throw new Error(`unknown section command "${args.action}"`);
 		}
-		if (req.op === 'new') return newChatForAgent(args, fromSid, Number(req.at) || 0);
+		// new-claude: a chat on a model or an effort. Its own request name, so a
+		// window from before 0.16.31 refuses it instead of opening the chat on
+		// the defaults.
+		if (req.op === 'new' || req.op === 'new-claude') return newChatForAgent(args, fromSid, Number(req.at) || 0);
 		if (req.op === 'rename') {
 			const name = String(args.name || '').replace(/\s+/g, ' ').trim();
 			if (!name) throw new Error('rename needs a new name');
@@ -6728,14 +7086,26 @@ function register(context) {
 	// A session name nobody starts a chat under comes out of the setting: at
 	// start, whenever the setting changes, and once a minute (a window that
 	// ended mid-start changes nothing in the others).
+	// The same holds for a start model and effort left in a folder's settings
+	// file (withLaunchSettings).
 	let healing = false;
 	const heal = (why) => {
-		if (healing || !hasSessionNameEnv()) return;
+		const name = hasSessionNameEnv();
+		const settings = hasLaunchSettings();
+		if (healing || (!name && !settings)) return;
 		healing = true;
-		healSessionNameEnv(launchLock)
-			.then((healed) => { if (healed) log(`agent chat: removed a session name left in claudeCode.environmentVariables (${why})`); })
-			.catch((err) => log(`agent chat: could not clear a leftover session name: ${err.message}`))
-			.finally(() => { healing = false; });
+		(async () => {
+			if (name) {
+				await healSessionNameEnv(launchLock)
+					.then((healed) => { if (healed) log(`agent chat: removed a session name left in claudeCode.environmentVariables (${why})`); })
+					.catch((err) => log(`agent chat: could not clear a leftover session name: ${err.message}`));
+			}
+			if (settings && !agentRequests.launchLockHolder(launchLock)) {
+				try { if (await takeLaunchStart()) log(`agent chat: took a start model and effort left from a start that ended halfway out again (${why})`); } catch (err) {
+					log(`agent chat: could not take a leftover start model and effort out: ${err.message}`);
+				}
+			}
+		})().finally(() => { healing = false; });
 	};
 	// Off only for tests that read the real Claude folder.
 	const answerAgents = process.env.AGENT_VIEW_AGENT_REQUESTS !== 'off';
@@ -7569,6 +7939,7 @@ module.exports = {
 		liveSessionRecord, endClaudeProcess, claudeProcessOwner, processTools, sideColumnSessions, sideColumnIndex, claudeColumn, loadSideColumn, codexViewColumn, newCodexInTab, claudeState, ClaudeCodeState, titleMatches,
 		chatRowKey, isMasterName, isQuietName, placementTarget, sectionStore, pendingSections, PendingSectionQueue, SECTIONS_KEY, remoteNames, chatNames, archivedChats, openItems, archiveScope, openItemText, notifyToolItems, RemoteChats, shellQuote, renameCommand,
 		boundTabs, sessionRecords, waitForNewSession, withSessionNameEnv, dropSessionNameEnv, healSessionNameEnv, hasSessionNameEnv, ownClaudeProcess, openClaudeChatByHand, SESSION_NAME_ENV,
+		putLaunchSettings, takeLaunchSettings, takeLaunchStart, withLaunchSettings, hasLaunchSettings, launchConflict, launchSettingsMarkFile, resolveClaudeModel,
 		serializeState, hydrateState, freshParseState,
 		backgroundLaunch, finishedTaskIds, liveBackgroundTasks, formatSpan, BG_TASK_MAX_AGE_MS,
 		shellTaskRunning, shellTaskEnded, taskOutputFile, taskDirsFor, taskDirs, processList, hasLiveDescendants,
