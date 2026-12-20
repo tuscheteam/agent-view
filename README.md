@@ -100,6 +100,11 @@ what your other chats wrote since. A small model
 (`openEditorsTools.archive.recheckModel`, Haiku unless set) closes an item
 only with words copied from that evidence; everything else stays open. An
 item that names a later day ("from 30.12.") is not looked at before that day.
+A chat that stopped and went on in a fork counts as one chat: work the fork
+finished closes the items of the chat it came from, when the fork's last
+report names that work. A fork taken off while its chat went on counts as
+another chat. The last report also holds the message a chat sent to the chat
+that steers it, when that chat only answered with a note.
 `chats.mjs items list` shows each closed item with the reason, and an item
 you open again with `items reopen` is never closed automatically again.
 

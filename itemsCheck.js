@@ -6,7 +6,8 @@
 // chat that steers the others publishes the release, another chat does the
 // work, the pull request is merged. This file gathers what can be known about
 // an item now and lets a small model decide:
-//   1. the end of the item's own chat (its last report),
+//   1. the end of the item's own chat (its last report), and the end of a
+//      fork that carried on its work,
 //   2. facts a machine can look up: the state of a pull request, a release,
 //      a branch, whether a path named in the item exists,
 //   3. messages other chats wrote since the item came up that share its
@@ -395,11 +396,134 @@ function tailOf(file, size, parserFor) {
 	return { parts, name: name ? name.text : null };
 }
 
+// ── Forks ───────────────────────────────────────────────────────────────
+//
+// A fork is a new chat that carries the whole conversation of another one and
+// goes on from there: Agent View's fork (chatFork.js) or Claude Code's own
+// --fork-session. Claude Code marks every answer it copied with the session
+// it came from (requestSessionId, or forkedFrom.sessionId), and Agent View
+// writes the same mark. The copied lines come first; the first answer without
+// the mark is the fork's own. What the fork did from there on is the chat of
+// the original going on: a chat that stopped before its last report is often
+// finished in a fork (2026-12-20: two such chats left items open that their
+// forks had done).
+const SESSION_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// The copied part of a fork is as long as the chat it copied.
+const FORK_SCAN_MAX_BYTES = 1024 * 1024 * 1024;
+const SCAN_CHUNK = 1 << 20;
+
+// Where a Claude transcript came from. Returns null when it cannot be read,
+// else { parents, copiedUntil, ownFrom, complete, scanned }: parents are the
+// chats it was forked from, oldest first (a fork of a fork names both), empty
+// for a chat that is no fork; copiedUntil is the time of the newest answer it
+// copied, and copied the same for each chat it names; ownFrom the time of its
+// first answer of its own; complete says the read reached that answer. A read that did not goes on next time from
+// `resume`, the result of the last one: scanned is the byte where it stopped.
+function forkOrigin(file, sid, resume = null) {
+	const own = String(sid || '').toLowerCase();
+	let parents = [];
+	let copiedUntil = 0;
+	let copied = {};
+	let ownFrom = 0;
+	const visit = (line) => {
+		const marked = line.includes('"requestSessionId"') || line.includes('"forkedFrom"');
+		if (!marked && !line.includes('"type":"assistant"')) return false;
+		let row;
+		try { row = JSON.parse(line); } catch (_) { return false; }
+		if (!row || typeof row !== 'object' || row.isSidechain) return false;
+		const from = [row.requestSessionId, row.forkedFrom && row.forkedFrom.sessionId]
+			.filter((s) => typeof s === 'string' && SESSION_RE.test(s) && s.toLowerCase() !== own);
+		if (from.length) {
+			const at = Date.parse(row.timestamp || '') || 0;
+			for (const s of from.map((x) => x.toLowerCase())) {
+				if (!parents.includes(s)) parents.push(s);
+				if (at > (copied[s] || 0)) copied[s] = at;
+			}
+			if (at > copiedUntil) copiedUntil = at;
+			return false;
+		}
+		if (row.type !== 'assistant' || !row.requestId) return false;
+		ownFrom = Date.parse(row.timestamp || '') || 0;
+		return true;
+	};
+	let fd;
+	let size;
+	try { fd = fs.openSync(file, 'r'); size = fs.fstatSync(fd).size; } catch (_) { return null; }
+	let pos = 0;
+	// A transcript shorter than where the last read stopped was written anew.
+	if (resume && Array.isArray(resume.parents) && Number(resume.scanned) > 0 && Number(resume.scanned) <= size) {
+		pos = Number(resume.scanned);
+		parents = resume.parents.filter((s) => typeof s === 'string' && SESSION_RE.test(s)).map((s) => s.toLowerCase());
+		copiedUntil = Number(resume.copiedUntil) || 0;
+		copied = copiedOf(resume.copied, parents, copiedUntil);
+	}
+	let complete = false;
+	let rest = Buffer.alloc(0);
+	try {
+		const buf = Buffer.alloc(SCAN_CHUNK);
+		// The first answer of a chat that is no fork comes early: a small first read.
+		for (let want = pos ? SCAN_CHUNK : 64 * 1024; pos < FORK_SCAN_MAX_BYTES && !complete; want = SCAN_CHUNK) {
+			const n = fs.readSync(fd, buf, 0, want, pos);
+			if (!n) {
+				// The last line may still be on its way; it is read again next time.
+				complete = rest.length > 0 && visit(rest.toString('utf8'));
+				break;
+			}
+			pos += n;
+			// Lines are cut at their bytes, so a letter is never split.
+			const data = rest.length ? Buffer.concat([rest, buf.subarray(0, n)]) : buf.subarray(0, n);
+			const cut = data.lastIndexOf(10);
+			rest = Buffer.from(cut === -1 ? data : data.subarray(cut + 1));
+			if (cut === -1) continue;
+			for (const line of data.toString('utf8', 0, cut).split('\n')) if (line && visit(line)) { complete = true; break; }
+		}
+	} catch (_) { return null; } finally { fs.closeSync(fd); }
+	return { parents, copiedUntil, copied, ownFrom, complete, scanned: complete ? 0 : pos - rest.length };
+}
+
+// The time a fork copied each chat up to, from a cache entry or a log line:
+// for each chat it names a time, the newest copied answer where none is kept.
+function copiedOf(kept, parents, copiedUntil) {
+	const out = {};
+	for (const s of parents) {
+		const at = kept && typeof kept === 'object' ? Number(kept[s]) : NaN;
+		out[s] = Number.isFinite(at) ? at : Number(copiedUntil) || 0;
+	}
+	return out;
+}
+
+// The words of the item's own chat, in the form related() and quoteHolds()
+// compare: a chat is long, and each of its items would make them again.
+const ownWordsOf = (own) => (own ? ` ${words(own)} ` : '');
+
+// The time of the last answer in a list of parts. A line the harness wrote
+// itself, such as an API error, is no answer: a fork does not mark it.
+const lastAgentAt = (parts) => (parts || []).reduce((max, p) => (p.who === 'agent' && !p.synthetic && (p.at || 0) > max ? p.at : max), 0);
+
+// A fork's own messages, those after copiedUntil, from the end of its
+// transcript, and its name. Null when the transcript cannot be read.
+function forkTail(file, copiedUntil, parserFor) {
+	try {
+		const tail = tailOf(file, fs.statSync(file).size, parserFor);
+		return { name: tail.name, parts: tail.parts.filter((p) => (p.at || 0) > copiedUntil) };
+	} catch (_) { return null; }
+}
+
 // What other chats wrote since `since`: Claude chats on this machine, whether
 // archived or still in the list (a chat that steers others is never
 // archived), and the closing lines the archive log keeps of every chat it
-// read. Returns { messages: [{ key, chat, at, who, text, tokens }], df, files, dropped }.
-function loadPool({ claudeDir, logFile, since, now = Date.now(), parserFor, skipFile = null }) {
+// read. Returns { messages: [{ key, chat, at, who, text, tokens }], df, files,
+// dropped, forks, forkCache, lastAgent }.
+// forks maps the session id of a chat to its forks: { sid, key, file, parents,
+// copiedUntil, copied, ownFrom, name, parts } with parts its own messages when its
+// transcript was read here, or { sid, key, file: null, parents, copiedUntil,
+// copied, ownFrom, name, summary, final } from the archive log when the transcript is
+// gone. forkCache is what the caller keeps for the next pass: the origin of
+// every transcript, which does not change once the read reached its first
+// answer of its own, and where the read stopped for one it did not.
+// lastAgent maps the session id of each chat read to the time of its last
+// answer.
+function loadPool({ claudeDir, logFile, since, now = Date.now(), parserFor, skipFile = null, forkCache = null }) {
 	const from = Math.max(since || 0, now - POOL_MAX_DAYS * DAY_MS);
 	const messages = [];
 	const push = (key, chat, at, who, text) => {
@@ -424,6 +548,33 @@ function loadPool({ claudeDir, logFile, since, now = Date.now(), parserFor, skip
 		}
 	}
 	files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+	// Which of them are forks, and of what. Measured on 2026-12-20: 231
+	// transcripts of 45 days took about a second to read up to their first
+	// answer, because a chat that starts with pictures has it megabytes in, and
+	// a fork only after all it copied. What is known stays known.
+	const forks = new Map();
+	const forkOf = new Map();
+	// What is known of a transcript stays known while the transcript is
+	// there, also when it is older than this pass looks back.
+	const nextCache = {};
+	for (const [file, c] of Object.entries(forkCache && typeof forkCache === 'object' ? forkCache : {})) {
+		const valid = c && typeof c === 'object' && Array.isArray(c.parents) && c.parents.every((s) => typeof s === 'string' && SESSION_RE.test(s))
+			&& c.copied && typeof c.copied === 'object' && (c.complete === true ? Number.isFinite(c.ownFrom) : Number.isFinite(c.scanned));
+		if (valid && fs.existsSync(file)) nextCache[file] = c;
+	}
+	for (const f of files) {
+		const known = nextCache[f.file];
+		const origin = known && known.complete ? known : forkOrigin(f.file, f.sid, known);
+		if (!origin) { delete nextCache[f.file]; continue; }
+		nextCache[f.file] = origin.complete
+			? { parents: origin.parents, copiedUntil: origin.copiedUntil, copied: origin.copied, ownFrom: origin.ownFrom, complete: true }
+			: { parents: origin.parents, copiedUntil: origin.copiedUntil, copied: origin.copied, complete: false, scanned: origin.scanned };
+		if (!origin.parents.length) continue;
+		const entry = { sid: f.sid.toLowerCase(), key: `claude:${f.sid}`, file: f.file, parents: origin.parents, copiedUntil: origin.copiedUntil, copied: copiedOf(origin.copied, origin.parents, origin.copiedUntil), ownFrom: origin.ownFrom || 0, name: null, parts: null };
+		forkOf.set(f.file, entry);
+		for (const parent of origin.parents) forks.set(parent, [...(forks.get(parent) || []), entry]);
+	}
+	const lastAgent = new Map();
 	let budget = POOL_MAX_BYTES;
 	let read = 0;
 	let dropped = 0;
@@ -435,22 +586,38 @@ function loadPool({ claudeDir, logFile, since, now = Date.now(), parserFor, skip
 		try { tail = tailOf(f.file, f.size, parserFor); } catch (_) { continue; }
 		read++;
 		const chat = tail.name || f.sid.slice(0, 8);
-		for (const p of tail.parts) {
+		lastAgent.set(f.sid.toLowerCase(), lastAgentAt(tail.parts));
+		const fork = forkOf.get(f.file);
+		if (fork) Object.assign(fork, { name: tail.name, parts: tail.parts.filter((p) => (p.at || 0) > fork.copiedUntil) });
+		// What a fork copied is the other chat's, and stands there.
+		for (const p of fork ? fork.parts : tail.parts) {
 			if (p.who === 'user' || p.who === 'peer' || p.who === 'agent' || p.who === 'answer') push(`claude:${f.sid}`, chat, p.at || 0, p.who === 'agent' ? 'agent' : 'user', p.text);
 		}
 	}
+	const archivedForks = new Map();
 	try {
 		for (const line of fs.readFileSync(logFile, 'utf8').split('\n')) {
 			if (!line) continue;
 			let row;
 			try { row = JSON.parse(line); } catch (_) { continue; }
 			if (!row || !row.key || !(row.summary || row.final)) continue;
+			if (Array.isArray(row.forkOf) && row.forkOf.length) archivedForks.set(row.key, row);
 			push(row.key, row.name || row.key, Number(row.at) || 0, 'archive', [row.summary ? `Summary when it was archived: ${row.summary}` : null, row.final ? `Its last report: ${row.final}` : null].filter(Boolean).join('\n'));
 		}
 	} catch (_) { /* no log yet */ }
+	// A fork whose transcript is gone: what the archive kept of it.
+	const withTranscript = new Set([...forkOf.values()].map((f) => f.sid));
+	for (const [key, row] of archivedForks) {
+		const sid = String(key).replace(/^claude:/, '').toLowerCase();
+		if (!/^claude:/.test(key) || !SESSION_RE.test(sid) || withTranscript.has(sid)) continue;
+		if ((Number(row.at) || 0) < from) continue;
+		const parents = row.forkOf.map((s) => String(s).toLowerCase()).filter((s) => SESSION_RE.test(s));
+		const entry = { sid, key, file: null, parents, copiedUntil: Number(row.forkedAt) || 0, copied: copiedOf(row.forkCopied, parents, row.forkedAt), ownFrom: Number(row.forkStartedAt) || Number(row.forkedAt) || 0, name: row.name || null, summary: row.summary || '', final: row.final || '', at: Number(row.at) || 0 };
+		for (const parent of parents) forks.set(parent, [...(forks.get(parent) || []), entry]);
+	}
 	const df = new Map();
 	for (const m of messages) for (const t of m.tokens) df.set(t, (df.get(t) || 0) + 1);
-	return { messages, df, files: read, dropped, since: from, loadedAt: now };
+	return { messages, df, files: read, dropped, since: from, loadedAt: now, forks, forkCache: nextCache, lastAgent };
 }
 
 // The part of a long message around the word that matched.
@@ -469,11 +636,14 @@ function excerpt(text, token) {
 // own is the text of the item's own chat. A report that chat sent to another
 // one stands in the other chat's transcript too, and a fork carries the whole
 // chat under a new id: such a copy is the item's own chat speaking, and what
-// its own chat said the extract has weighed already.
+// its own chat said the extract has weighed already. skip holds the keys of
+// the chat's forks: they speak as the item's own chat, not as another one.
 function related(item, pool, options = {}) {
-	const { explain = false, own = '' } = options === true ? { explain: true } : (options || {});
+	const { explain = false, own = '', ownWords = null, skip = null } = options === true ? { explain: true } : (options || {});
 	if (!pool || !pool.messages.length) return [];
-	const ownText = own ? ` ${words(own)} ` : '';
+	// ownWords: the own text as ownWordsOf made it, for a caller that holds
+	// several items of one chat against the pool.
+	const ownText = ownWords !== null ? ownWords : ownWordsOf(own);
 	const want = tokensOf(`${item.text || ''}\n${item.context || ''}`);
 	if (!want.size) return [];
 	const since = dayStart(Date.parse(`${item.date || ''}T00:00:00Z`) || item.addedAt || 0);
@@ -486,7 +656,7 @@ function related(item, pool, options = {}) {
 	}
 	const scored = [];
 	for (const m of pool.messages) {
-		if (m.key === item.key || m.at < since) continue;
+		if (m.key === item.key || m.at < since || (skip && skip.has(m.key))) continue;
 		let score = 0;
 		let strong = 0;
 		let best = null;
@@ -560,6 +730,8 @@ function buildCheckPrompt(entries, today) {
 		'- done: the evidence shows that this very item was finished, answered, decided or dropped.',
 		'- A fact settles an item only when it is the thing the item waits for: the item waits for a release and the release is published; the item asks to remove a folder and the folder does not exist.',
 		'- The end of the item\'s own chat settles it when the agent\'s last report says that the work is finished and nothing is open ("Fertig, nichts offen", "Done, nothing open") and the report covers the item. That includes a limit of its checks the report names, a step it tells the user to take, and a step it hands to the chat that steers it. It does not settle a question to the user that nobody answered, or work set for a later day.',
+		'- In <own_chat_end>, the line "[The last report starts here]" marks the start of the agent\'s last report: all the agent wrote from there to the end. It may start with a report the agent sent to the chat that steers it ("Message to another chat"), when that chat then only sent a note and the agent said again that nothing is open. Of the item\'s own chat only the last report settles an item.',
+		'- A chat that stopped can go on in a fork: a copy of the whole chat that carried on with its work. Then <own_chat_end> shows the end of the fork, and the fork\'s last report is the last report of the item\'s own chat. It settles the item only with words that name the item\'s own work.',
 		'- open: everything else. Work on the same topic, a plan, a first step or a similar task somewhere else settle nothing. A message that only repeats or hands out the task settles nothing, and neither does a message of another chat that only passes on what the item\'s own chat reported. When in doubt, answer open.',
 		'',
 		`For done, quote the words that settle the item: one sentence or one fact line, copied letter for letter and in one piece, without "...", from the evidence of that same item. Without such a quote the item stays open. Today is ${today}.`,
@@ -604,6 +776,8 @@ function parseVerdicts(text) {
 // - A message of another chat counts when the quote speaks of the item: it
 //   shares a word with it. "Fertig, nichts offen" stands at the end of every
 //   chat and settles no item of another one.
+// - The last report of a fork that carried the item's chat on counts the
+//   same way: it ends a chat that may have been taken off for something else.
 const MIN_QUOTE_CHARS = 16;
 const FACT_QUOTE_SHARE = 0.6;
 const sameWord = (a, b) => {
@@ -624,22 +798,30 @@ function quoteHolds(quote, ev, item) {
 	// A quote of more than one fact line: it holds a whole line, and all of it
 	// is fact lines. A fact line with words of the model's own around it is not.
 	if (lines.some((line) => line.length >= MIN_QUOTE_CHARS && ` ${q} `.includes(` ${line} `)) && ` ${lines.join(' ')} `.includes(` ${q} `)) return true;
+	const about = (text) => {
+		const want = [...tokensOf(`${text}\n${(item && item.context) || ''}`).keys()];
+		return [...tokensOf(said).keys()].some((t) => want.some((w) => sameWord(t, w)));
+	};
+	const itemText = String((item && item.text) || '');
 	// Of the item's own chat only its last report counts: what the agent wrote
 	// after the user's last message. An earlier "nothing open" was followed by
 	// more work.
 	const report = ev.ownReport !== undefined ? ev.ownReport : ev.ownEnd;
 	if (report && inside(report)) return true;
+	// The last report of a fork that carried the chat on counts when the quote
+	// speaks of the item: "Fertig, nichts offen" ends every report. The name of
+	// the project in front of the item ("Project: …") stands in most of the
+	// fork's lines and counts for nothing.
+	if (ev.forkReport && inside(ev.forkReport)) return about(itemText.replace(/^[^:\n]{1,40}:\s+/, ''));
 	// Words of the item's own chat that another chat passed on are still its
 	// own chat's words.
-	if (ev.own && inside(ev.own)) return false;
-	const about = [...tokensOf(`${(item && item.text) || ''}\n${(item && item.context) || ''}`).keys()];
-	const quoted = [...tokensOf(said).keys()];
-	if (!quoted.some((t) => about.some((w) => sameWord(t, w)))) return false;
+	if (ev.ownWords !== undefined ? ev.ownWords.includes(` ${q} `) : (ev.own && inside(ev.own))) return false;
+	if (!about(itemText)) return false;
 	return (ev.messages || []).some((m) => inside(m.text));
 }
 
 module.exports = {
-	datesIn, holdUntil, refsOf, factsFor, lookupState, tokensOf, loadPool, related,
+	datesIn, holdUntil, refsOf, factsFor, lookupState, tokensOf, loadPool, related, forkOrigin, forkTail, lastAgentAt, ownWordsOf, SESSION_RE,
 	evidenceText, evidenceHash, buildCheckPrompt, parseVerdicts, quoteHolds, dayOf, dayStart,
 	OWN_END_CHARS, POOL_MAX_DAYS, DAY_MS,
 };

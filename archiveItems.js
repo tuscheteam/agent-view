@@ -23,11 +23,12 @@
 // The list would only grow if nobody ticked items off, so the worker also
 // closes what got settled since (itemsCheck.js): after each run that read a
 // chat, and when `chats.mjs items recheck` asks for it, every open item is
-// held against the end of its own chat, against what a machine can look up
-// (a pull request, a release, a branch, a path) and against what other chats
-// wrote since. A small model closes an item only with words copied from that
-// evidence. An item that names a later day waits for that day, and one the
-// user opened again is never closed by the worker.
+// held against the end of its own chat and of a fork that carried that chat
+// on, against what a machine can look up (a pull request, a release, a
+// branch, a path) and against what other chats wrote since. A small model
+// closes an item only with words copied from that evidence. An item that
+// names a later day waits for that day, and one the user opened again is
+// never closed by the worker.
 //
 // Everything is files under <claude dir>/agent-view/archive, so every window
 // reads the same list and a window that closes loses nothing:
@@ -38,6 +39,7 @@
 //   open-items.json    the items, with their state (open, done, dismissed)
 //   recheck.request.json  a recheck someone asked for; recheck.json and
 //                      recheck.dry.json hold what the last one found
+//   forks.json         which transcripts are forks, and of which chat
 //   log.jsonl          one line per chat the worker handled
 //   worker.lock        held by the one worker that runs
 //
@@ -122,6 +124,7 @@ function pathsIn(claudeDir) {
 		recheckRequest: path.join(root, 'recheck.request.json'),
 		recheckResult: path.join(root, 'recheck.json'),
 		recheckDry: path.join(root, 'recheck.dry.json'),
+		forks: path.join(root, 'forks.json'),
 		log: path.join(root, 'log.jsonl'),
 		lock: path.join(root, 'worker.lock'),
 		workerLog: path.join(root, 'worker.log'),
@@ -194,8 +197,18 @@ function claudeParser() {
 			// turn: without it such a chat would read as one nobody wrote in.
 			// A subagent's report arrives the same way and is not one.
 			const text = msg && typeof msg.content === 'string' ? msg.content : '';
+			if (row.type !== 'user') return;
 			const peer = /<cross-session-message\b[^>]*>([\s\S]*?)(<\/cross-session-message>|$)/.exec(text);
-			if (row.type === 'user' && peer && peer[1].trim()) parts.push({ who: 'peer', at, text: peer[1].trim() });
+			if (peer) {
+				if (peer[1].trim()) parts.push({ who: 'peer', at, text: peer[1].trim() });
+				return;
+			}
+			// The task a fork gets when it starts comes without the tag
+			// (2026-12-20). A subagent's report has a tag of its own.
+			const origin = row.origin && typeof row.origin === 'object' ? row.origin : {};
+			if (origin.kind !== 'peer' || origin.handback || /<agent-message\b/.test(text)) return;
+			const body = text.replace(/^Another Claude session sent a message:\s*/, '').trim();
+			if (body) parts.push({ who: 'peer', at, text: body });
 			return;
 		}
 		if (row.cwd && !state.cwd) state.cwd = row.cwd;
@@ -215,6 +228,9 @@ function claudeParser() {
 				parts.push({ who: row.isCompactSummary ? 'summary' : 'user', at, text });
 			}
 		} else if (row.type === 'assistant') {
+			// A line the harness wrote itself ("API Error: …") has no request id,
+			// and a fork does not mark it as copied.
+			const from = parts.length;
 			for (const b of blocks) {
 				if (!b) continue;
 				if (b.type === 'text' && b.text && b.text.trim()) parts.push({ who: 'agent', at, text: b.text.trim() });
@@ -233,6 +249,7 @@ function claudeParser() {
 					parts.push({ who: 'tool', at, text: `${b.name}: ${toolHint(b.input)}` });
 				}
 			}
+			if (!row.requestId) for (let i = from; i < parts.length; i++) parts[i].synthetic = true;
 		}
 	};
 	return { push, state };
@@ -1363,15 +1380,130 @@ function digestText(file, root) {
 	try { return fs.readFileSync(f, 'utf8'); } catch (_) { return ''; }
 }
 const endOfText = (text) => (text.length > check.OWN_END_CHARS ? `… ${text.slice(-check.OWN_END_CHARS)}` : text);
-// The last report in the end of a digest: what the agent wrote after the last
-// message of the user or of the chat that steers it. Empty when the chat
-// ends on such a message.
-function lastReportIn(text) {
+// The time of the last answer in a digest, to the minute its lines show.
+function lastAgentIn(text) {
+	let last = 0;
+	for (const m of String(text || '').matchAll(/^--- AGENT (\d{4}-\d\d-\d\d \d\d:\d\d) ---$/gm)) last = Math.max(last, Date.parse(`${m[1].replace(' ', 'T')}:00Z`) || 0);
+	return last;
+}
+// The agent's last report: what it wrote after the last message of the user
+// or of the chat that steers it. Empty when the chat ends on such a message.
+// One case reaches further back. A chat often sends its report to the chat
+// that steers it, and that chat answers with a note ("the restart is
+// through"); the agent then only says again that nothing is open (2026-12-20:
+// a fork did so, and its report to the master chat stood before the note).
+// When the agent's last words after each such note say that nothing is open,
+// or there are none, the last report starts at the report it sent after the
+// user's last message. A note that hands out more work ends it: the agent's
+// answer to it is the last report.
+const NOTHING_OPEN = /\b(?:nichts|nothing)(?:'s)?(?:\s+(?:is|ist|mehr|more|left|weiter|else|sonst|remains|bleibt))*\s+(?:offen|open|übrig|left|remains)\b|\bkeine\s+offenen\b|\bno\s+open\s+(?:items?|points?|tasks?)\b|\boffen:\s*nichts\b/i;
+// The state line of a reply that is not finished.
+const STILL_WORKING = /^\s*(?:Ich arbeite noch|Ich warte|I am still working|I'm still working|Still working|I am waiting|I'm waiting|Waiting)\b/i;
+const SENT_REPORT = /^Message to another chat:/;
+
+// The same as spans of a digest's text, so the check can be shown where the
+// report starts: { start, text }, start -1 when there is none. A digest is
+// cut into its messages at the lines renderParts writes; a line an agent
+// wrote that only looks like one is no cut.
+const DIGEST_HEAD = /^(?:=== (USER|ANOTHER CHAT that steers this one)\b[^\n]*===|--- (AGENT)\b[^\n]*---|--- summary of earlier turns\b[^\n]*---|  \[tool [^\n]*\])$/gm;
+function reportSpanIn(text) {
+	const blocks = [];
+	for (const m of text.matchAll(DIGEST_HEAD)) {
+		if (blocks.length) blocks[blocks.length - 1].end = m.index;
+		blocks.push({ start: m.index, end: text.length, who: m[1] === 'USER' ? 'user' : m[1] ? 'peer' : m[2] ? 'agent' : 'other', body: m.index + m[0].length + 1 });
+	}
+	// The end of a long chat starts inside a message: without any of the user's
+	// or the other chat's messages in it, all of it is the agent's.
+	if (!blocks.some((b) => b.who === 'user' || b.who === 'peer')) return { start: text.trim() ? 0 : -1, text };
+	const span = (list) => (list.length ? { start: list[0].start, text: list.map((b) => text.slice(b.start, b.end).replace(/\n+$/, '')).join('\n') } : { start: -1, text: '' });
+	const pick = reportOf(blocks, (b) => SENT_REPORT.test(text.slice(b.body, b.body + 40)), (b) => text.slice(b.body, b.end));
+	return span(pick);
+}
+const lastReportIn = (text) => reportSpanIn(text).text;
+
+// The line that tells the check where that report starts. The small model
+// took "the last report" for the last message alone (2026-12-20).
+const REPORT_MARK = '[The last report starts here]';
+
+// The rule above over a list of { who } entries: parts of a chat, or blocks
+// of a digest. Returns the agent's entries of the last report.
+function reportOf(list, isSent, textOf) {
 	let at = -1;
-	for (const m of text.matchAll(/^=== (?:USER|ANOTHER CHAT)[^\n]*===$/gm)) at = m.index;
-	if (at === -1) return text;
-	const agent = text.indexOf('\n--- AGENT', at);
-	return agent === -1 ? '' : text.slice(agent);
+	let sent = -1;
+	list.forEach((p, i) => {
+		if (p.who === 'user' || p.who === 'answer' || p.who === 'peer') at = i;
+		if (p.who === 'user' || p.who === 'answer') sent = -1;
+		if (p.who === 'agent' && isSent(p)) sent = i;
+	});
+	// After the last message of the user or the chat that steers it, up to the
+	// end, with the tool calls in between for a digest.
+	const after = list.slice(at + 1);
+	const first = after.findIndex((p) => p.who === 'agent');
+	const tail = first === -1 ? [] : after.slice(first).filter((p) => p.who === 'agent' || p.who === 'other');
+	if (sent === -1 || sent > at) return tail;
+	// The agent's last words after each note of the chat that steers it.
+	const settled = (segment) => {
+		const said = segment.filter((p) => p.who === 'agent');
+		if (!said.length) return true;
+		const last = String(textOf(said[said.length - 1]));
+		return NOTHING_OPEN.test(last) && !STILL_WORKING.test(last);
+	};
+	let afterNote = null;
+	for (let i = sent + 1; i <= list.length; i++) {
+		if (i === list.length || list[i].who === 'peer') {
+			if (afterNote && !settled(afterNote)) return tail;
+			afterNote = [];
+		} else if (afterNote) afterNote.push(list[i]);
+	}
+	return list.slice(sent).filter((p) => p.who === 'agent');
+}
+function reportOfParts(parts) {
+	return reportOf(parts, (p) => SENT_REPORT.test(String(p.text)), (p) => String(p.text)).filter((p) => p.who === 'agent');
+}
+
+// What the check reads of a fork that carried on an item's chat (itemsCheck
+// forkOrigin): its last messages, and in front of them its last report to
+// another chat when that stands earlier. Returns { end, report, text }: end is
+// shown to the model, report is where its quote may come from, text is all
+// the fork said, the own chat's words. A fork whose transcript is gone is
+// what the archive log kept of it. Null for a fork that said nothing yet.
+function forkEvidence(fork) {
+	const name = oneLine(fork.name || fork.key).replace(/"/g, '\'');
+	if (!fork.parts) {
+		if (!fork.summary && !fork.final) return null;
+		const end = [
+			`=== The chat went on in a fork: "${name}", archived ${stamp(fork.at)} UTC; its transcript is gone, this is what the archive kept of it ===`,
+			fork.summary ? `Summary when it was archived: ${fork.summary}` : null,
+			fork.final ? `${REPORT_MARK}\n--- AGENT ---\n${fork.final}` : null,
+		].filter(Boolean).join('\n');
+		return { end, report: fork.final || '', text: `${fork.summary || ''}\n${fork.final || ''}` };
+	}
+	const parts = fork.parts;
+	// A fork that has not answered yet carried nothing on: its task alone is no work.
+	if (!parts.some((p) => p.who === 'agent')) return null;
+	const report = reportOfParts(parts);
+	const first = report.length ? parts.indexOf(report[0]) : -1;
+	const shown = [];
+	let used = 0;
+	let from = parts.length;
+	for (let i = parts.length - 1; i >= 0 && used < check.OWN_END_CHARS; i--) {
+		if (parts[i].who === 'tool') continue;
+		const text = renderParts([parts[i]], { user: 3000, agent: 3000, tools: false }).trim();
+		const room = check.OWN_END_CHARS - used;
+		shown.unshift(`${i === first ? `${REPORT_MARK}\n` : ''}${text.length > room ? `${text.slice(0, room)} …` : text}`);
+		used += text.length + 2;
+		from = i;
+	}
+	// A last report that starts before the end shown: its start comes first.
+	if (first !== -1 && first < from) shown.unshift(`${REPORT_MARK}\n${renderParts([report[0]], { user: FINAL_REPORT_CHARS, agent: FINAL_REPORT_CHARS, tools: false }).trim()}\n[…]`);
+	const head = `=== The chat went on in a fork: "${name}", which took it over as it was at ${stamp(fork.copiedUntil)} UTC ===`;
+	return { end: [head, ...shown].join('\n\n'), report: renderParts(report, FULL).trim(), text: renderParts(parts, FULL) };
+}
+
+// Where the agent's last report starts in the end of a digest, for the model.
+function markReport(end) {
+	const at = reportSpanIn(end).start;
+	return at === -1 ? end : `${end.slice(0, at)}${at > 0 && end[at - 1] !== '\n' ? '\n' : ''}${REPORT_MARK}\n${end.slice(at)}`;
 }
 
 // The folder a chat worked in, from the header of its digest.
@@ -1399,7 +1531,13 @@ function poolFor(ctx, since) {
 	const from = Math.max(since, ctx.now() - check.POOL_MAX_DAYS * check.DAY_MS);
 	if (ctx.pool && ctx.pool.since <= from && ctx.now() - ctx.pool.loadedAt < POOL_REUSE_MS) return ctx.pool;
 	const started = Date.now();
-	ctx.pool = check.loadPool({ claudeDir: ctx.claudeDir, logFile: p.log, since: from, now: ctx.now(), parserFor, skipFile: ctx.skipFile });
+	let forkCache = null;
+	try { forkCache = JSON.parse(fs.readFileSync(p.forks, 'utf8')); } catch (_) { forkCache = null; }
+	ctx.pool = check.loadPool({ claudeDir: ctx.claudeDir, logFile: p.log, since: from, now: ctx.now(), parserFor, skipFile: ctx.skipFile, forkCache });
+	const sameCache = (a) => JSON.stringify(Object.keys(a || {}).sort().map((k) => [k, a[k]]));
+	if (sameCache(forkCache) !== sameCache(ctx.pool.forkCache)) {
+		try { writeTextAtomic(p.forks, JSON.stringify(ctx.pool.forkCache)); } catch (_) { /* read again next pass */ }
+	}
 	ctx.log(`archive: read ${ctx.pool.messages.length} message(s) of ${ctx.pool.files} other chat(s) in ${Date.now() - started} ms${ctx.pool.dropped ? `; ${ctx.pool.dropped} older chat(s) left out, over the size limit` : ''}`);
 	return ctx.pool;
 }
@@ -1431,6 +1569,50 @@ async function judgeItems(items, ctx, { force = false } = {}) {
 		if (!digests.has(it.digest)) digests.set(it.digest, digestText(it.digest, p.root));
 		return digests.get(it.digest);
 	};
+	// The forks that carried an item's chat on. A fork counts when it copied the
+	// chat up to its last answer: the chat stopped, and the fork took it over
+	// as it was. A fork taken off earlier is a branch for something else, also
+	// when the branch is forked again later. For a fork of a fork, the fork in
+	// between must have stopped when it was copied too. While the time of the
+	// chat's last answer is not known, no fork counts. Of the forks that said
+	// something, the two that started last count.
+	const evidenceOf = new Map();
+	const evidence = (f) => {
+		if (!evidenceOf.has(f.key)) evidenceOf.set(f.key, forkEvidence(f));
+		return evidenceOf.get(f.key);
+	};
+	const forksOf = (it) => {
+		const m = /^claude:(.+)$/.exec(String(it.key));
+		if (!m || !pool || !pool.forks) return [];
+		const sid = m[1].toLowerCase();
+		const all = pool.forks.get(sid) || [];
+		const lastOf = (s) => (s === sid
+			// Its transcript, read here, has the time to the millisecond; a digest has the minute.
+			? ((pool.lastAgent && pool.lastAgent.get(sid)) || Number(it.ownLastAt) || lastAgentIn(ownOf(it)))
+			: Math.max((pool.lastAgent && pool.lastAgent.get(s)) || 0, check.lastAgentAt((all.find((f) => f.sid === s) || {}).parts)));
+		if (!lastOf(sid)) return [];
+		const within = new Set(all.map((f) => f.sid));
+		const list = all.filter((f) => Math.max(f.copiedUntil || 0, f.ownFrom || 0, f.at || 0) >= sinceOf(it)
+			&& [sid, ...(f.parents || []).filter((s) => within.has(s))].every((s) => ((f.copied && f.copied[s]) || 0) >= lastOf(s)));
+		for (const f of list) {
+			// Its transcript was over the size limit of the pool: read now, once.
+			if (f.file && !f.parts) Object.assign(f, check.forkTail(f.file, f.copiedUntil, parserFor) || { parts: [] });
+		}
+		// In the order they started: a fork of a fork comes after it.
+		const order = (f) => f.ownFrom || f.copiedUntil || f.at || 0;
+		return list.filter(evidence).sort((a, b) => order(a) - order(b) || (a.sid < b.sid ? -1 : a.sid > b.sid ? 1 : 0)).slice(-2);
+	};
+	// What the item's own chat said, its forks included, once per chat.
+	const ownText = new Map();
+	const ownFor = (it, forks) => {
+		const key = `${it.key}\n${it.own !== undefined ? `own:${String(it.own || '').length}` : it.digest}\n${forks.map((f) => f.key).join()}`;
+		if (!ownText.has(key)) {
+			const carried = forks.map(evidence).filter(Boolean);
+			const own = [ownOf(it), ...carried.map((f) => f.text)].filter(Boolean).join('\n');
+			ownText.set(key, { carried, own, ownWords: check.ownWordsOf(own) });
+		}
+		return ownText.get(key);
+	};
 	let cut = 0;
 	// What was looked at longest ago comes first, so the lookups of one run
 	// never go to the same items at the top of the list every time.
@@ -1446,14 +1628,20 @@ async function judgeItems(items, ctx, { force = false } = {}) {
 		// all there. It waits for a run that has them: half the facts would be
 		// another evidence, and the model would be asked about both.
 		if (ctx.lookups.dropped > droppedBefore) { cut++; out.set(it.id, { skipped: 'its lookups did not fit into this run' }); continue; }
-		const own = ownOf(it);
-		const messages = pool ? check.related(it, pool, { own }) : [];
 		// The extract that filed the item read the chat's own end with its last
 		// report in view and filed it all the same. Only an item from before
 		// that extract is held against its own chat once more.
-		const ownEnd = it.extract >= EXTRACT_VERSION ? '' : endOfText(own);
+		const baseEnd = it.extract >= EXTRACT_VERSION ? '' : endOfText(ownOf(it));
+		// A fork that carried the chat on is the chat itself: the extract never
+		// saw what it did, and its last report is the chat's last report.
+		const forks = forksOf(it);
+		const { carried, own, ownWords } = ownFor(it, forks);
+		const messages = pool ? check.related(it, pool, { ownWords, skip: new Set(forks.map((f) => f.key)) }) : [];
+		const ownEnd = [baseEnd ? markReport(baseEnd) : '', ...carried.map((f) => f.end)].filter(Boolean).join('\n\n');
 		if (!facts.length && !messages.length && !ownEnd) { out.set(it.id, { skipped: 'nothing to hold it against' }); continue; }
-		const ev = { ownEnd, ownReport: lastReportIn(ownEnd), own, facts, messages };
+		const ownReport = lastReportIn(baseEnd);
+		const forkReport = carried.map((f) => f.report).filter(Boolean).join('\n\n');
+		const ev = { ownEnd, ownReport, forkReport, own, ownWords, facts, messages };
 		const hash = check.evidenceHash(ev);
 		if (!force && it.checked && it.checked.hash === hash) { out.set(it.id, { skipped: 'nothing new since the last check', seen: hash }); continue; }
 		todo.push({ item: it, ev, hash });
@@ -1599,7 +1787,13 @@ async function handleJob(job, { claudeDir, exe, model, spawnImpl, sshSpawnImpl, 
 	try {
 		if (!file || !fs.existsSync(file)) return { ...base, status: 'no-transcript' };
 		const read = await readParts(file, job.kind === 'remote' ? 'claude' : job.kind);
-		const kept = { ...base, turns: read.userTurns };
+		// A fork names the chats it carried on in its log line, so their items
+		// can be held against it after its transcript is gone.
+		const origin = job.kind === 'claude' ? check.forkOrigin(file, String(job.key).replace(/^claude:/, '')) : null;
+		const forkRow = origin && origin.parents.length ? { forkOf: origin.parents, forkedAt: origin.copiedUntil, forkCopied: origin.copied, forkStartedAt: origin.ownFrom || null } : {};
+		// A fork's last report is among what it wrote itself, never among what it copied.
+		const ownParts = forkRow.forkOf ? read.parts.filter((part) => (part.at || 0) > origin.copiedUntil) : read.parts;
+		const kept = { ...base, turns: read.userTurns, ...forkRow };
 		// A chat the user never wrote in asked for nothing and was promised nothing.
 		if (!read.userTurns) {
 			mergeChatItems(p.items, job, [], {}, now());
@@ -1624,7 +1818,7 @@ async function handleJob(job, { claudeDir, exe, model, spawnImpl, sshSpawnImpl, 
 			if (again.checkFailed) return { ...kept, status: 'failed', factsOnly: true, error: again.error, costUsd: again.costUsd || 0 };
 			return { ...kept, status: 'ok', factsOnly: true, items: 0, ...factsRowOf(again), costUsd: again.costUsd || 0, ms: Date.now() - started };
 		}
-		const finalReport = endOf(read.parts, FINAL_REPORT_CHARS, true);
+		const finalReport = endOf(reportOfParts(ownParts), FINAL_REPORT_CHARS, true);
 		const result = await extractChat({ parts: read.parts, readDirs, today: dayOf(now()), lastDay: dayOf(read.lastAt), finalReport, withFacts: !!memoryDir, exe, model, cwd: p.runDir, spawnImpl });
 		if (!result.ok) return { ...kept, status: 'failed', error: result.error, costUsd: result.costUsd || 0 };
 		// The notes, the plans and the code may show an item settled after the
@@ -1644,7 +1838,7 @@ async function handleJob(job, { claudeDir, exe, model, spawnImpl, sshSpawnImpl, 
 		const stillOpen = result.answer.items.filter((raw) => !raw.closedWhy);
 		if (checks && stillOpen.length) {
 			try {
-				const fresh = stillOpen.map((raw) => ({ ...raw, id: itemId(job.key, raw.text), key: job.key, chat: job.name || null, addedAt: now(), cwd: ownDir, extract: EXTRACT_VERSION, own: body }));
+				const fresh = stillOpen.map((raw) => ({ ...raw, id: itemId(job.key, raw.text), key: job.key, chat: job.name || null, addedAt: now(), cwd: ownDir, extract: EXTRACT_VERSION, own: body, ownLastAt: check.lastAgentAt(read.parts) }));
 				const verdicts = await judgeItems(fresh, checks);
 				const byRaw = new Map(stillOpen.map((raw, i) => [raw, verdicts.get(fresh[i].id) || {}]));
 				result.answer.items = result.answer.items.map((raw) => {
@@ -1675,7 +1869,7 @@ async function handleJob(job, { claudeDir, exe, model, spawnImpl, sshSpawnImpl, 
 		const checkRow = itemCheck && (itemCheck.error || itemCheck.unproven) ? { itemCheck: { error: itemCheck.error || undefined, unproven: itemCheck.unproven || 0 } } : {};
 		const pending = facts && facts.checkFailed ? { pendingFacts: result.answer.facts } : {};
 		const skipped = result.skippedParts ? { skippedParts: result.skippedParts } : {};
-		return { ...kept, digest: keptDigest ? digestFile : null, status: 'ok', items: added, settled, ...checkRow, ...factsRowOf(facts), ...pending, ...skipped, summary: result.answer.summary, final: endOf(read.parts, 1500, true) || null, model: model || 'opus', runs: result.runs, costUsd: result.costUsd + ((itemCheck && itemCheck.costUsd) || 0) + ((facts && facts.costUsd) || 0), ms: Date.now() - started };
+		return { ...kept, digest: keptDigest ? digestFile : null, status: 'ok', items: added, settled, ...checkRow, ...factsRowOf(facts), ...pending, ...skipped, summary: result.answer.summary, final: endOf(reportOfParts(ownParts), 1500, true) || null, model: model || 'opus', runs: result.runs, costUsd: result.costUsd + ((itemCheck && itemCheck.costUsd) || 0) + ((facts && facts.costUsd) || 0), ms: Date.now() - started };
 	} finally {
 		if (fetched) { try { fs.unlinkSync(fetched); } catch (_) { /* already gone */ } }
 	}
@@ -1822,5 +2016,5 @@ module.exports = {
 	readParts, fitDigest, renderParts, buildPrompt, parseAnswer, extract, extractChat, chunkParts, saveFacts,
 	recheckItems, requestRecheck, pendingRecheck, lastRecheck, holdUntil: check.holdUntil,
 	writeTextAtomic,
-	_internal: { quoteKey, plainOf, contextOf, evidenceHolds, writeFact, indexFor, condenseNote, isArchiveNote, NOTE_MAX_CHARS, INDEX_ROOM_LINES, ARCHIVE_INDEX, buildItemsCheckPrompt, parseItemVerdicts, lineHolds, checkItems, buildFactsPrompt, parseFactVerdicts, MAX_FACTS_PER_CHAT, MAX_PROMPT_CHARS, FULL, endOf, parserFor, judgeItems, checkContext, lastReportIn, EXTRACT_VERSION, takeLock, releaseLock, lockState, handleJob, pruneDigests, dropDigestIfUnused, cleanUserText, LEVELS, MAX_ITEMS_PER_CHAT, LOCK_STALE_MS, LOCK_MAX_AGE_MS, RETRY_AFTER_MS, LIMIT_WAIT_MS, MAX_TRIES, MAX_PARTS, isIndexName, descriptionOf, yamlString, SECRET, chatMark, addPointer, factsRowOf, QUOTE_MIN_CHARS },
+	_internal: { quoteKey, plainOf, contextOf, evidenceHolds, writeFact, indexFor, condenseNote, isArchiveNote, NOTE_MAX_CHARS, INDEX_ROOM_LINES, ARCHIVE_INDEX, buildItemsCheckPrompt, parseItemVerdicts, lineHolds, checkItems, buildFactsPrompt, parseFactVerdicts, MAX_FACTS_PER_CHAT, MAX_PROMPT_CHARS, FULL, endOf, parserFor, judgeItems, checkContext, lastReportIn, reportSpanIn, reportOfParts, forkEvidence, lastAgentIn, EXTRACT_VERSION, takeLock, releaseLock, lockState, handleJob, pruneDigests, dropDigestIfUnused, cleanUserText, LEVELS, MAX_ITEMS_PER_CHAT, LOCK_STALE_MS, LOCK_MAX_AGE_MS, RETRY_AFTER_MS, LIMIT_WAIT_MS, MAX_TRIES, MAX_PARTS, isIndexName, descriptionOf, yamlString, SECRET, chatMark, addPointer, factsRowOf, QUOTE_MIN_CHARS },
 };

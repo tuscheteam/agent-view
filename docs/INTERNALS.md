@@ -841,6 +841,79 @@ subagent opened its subagent list by itself.
 - **Tests.** `tests/mastertest.js`; `tests/sectioncollapsetest.js` cases s1 and s2;
   `tests/rebuildtest.js` cases r0, r1 and r7.
 
+### Items of a chat that went on in a fork (0.16.28)
+
+On 2026-12-20 a master chat continued two chats that had stopped before their last report with
+`chats.mjs fork`. Both forks finished and reported "Fertig, nichts offen" to the master chat, and
+all four chats were archived. Four items of the two originals stayed open, and
+`items recheck --dry-run` closed none. The check took each fork for another chat: two items found
+no message of it at all, because a fork's report shares few distinctive words with an item, and
+for the other two the model read the fork's "Fertig, nichts offen" as the closing line of a
+different chat.
+
+- **Which chat a fork carries on.** Claude Code marks every answer a fork copied with the session
+  it came from (`requestSessionId`, or `forkedFrom.sessionId` in its own `--fork-session`), and
+  Agent View's fork writes the same mark. `itemsCheck.forkOrigin()` reads a transcript from its
+  start up to the first answer without the mark, the fork's first answer of its own. It returns
+  the chats the transcript was forked from (a fork of a fork names both), the time of the newest
+  answer it copied from each of them, and the time of its first answer of its own. A chat that is
+  no fork stops at its first answer.
+- **A fork that carries the chat on, and a branch.** A fork counts as the chat going on when it
+  copied the chat up to the chat's last answer: the chat had stopped, and the fork took it over
+  as it was. A fork taken off earlier is a branch for something else, and so is a later fork of
+  that branch; its messages count as another chat's. For a fork of a fork, the fork in between
+  must have stopped when it was copied too. The time of the chat's last answer comes from its
+  transcript where the pass read it, else from the last answer line of its digest; while it is
+  not known, no fork counts. A line the harness wrote itself, such as "API Error: …", is no
+  answer here, because a fork does not mark it. Of the forks that said something, the two that
+  started last are shown. On the real case both forks had copied their chat up to its last
+  answer to the millisecond.
+- **Cost.** Reading 231 transcripts of 45 days up to their first answer took about a second
+  (measured 2026-12-20): a chat that starts with pictures has its first answer megabytes in, and a
+  fork of a large chat holds all of it before its own. A finished read does not change any more,
+  so `forks.json` in the archive folder keeps it, keyed by transcript path, as long as the
+  transcript is there. A read that did not reach a first answer of its own, such as a fork that
+  has not answered yet, is kept with the byte where it stopped, and the next pass reads on from
+  there.
+- **Evidence.** `loadPool()` maps each chat to its forks, with the messages each fork wrote after
+  the time it copied up to. What a fork copied is not counted as the fork's messages. The task a
+  fork gets when it starts comes without the tag of a message between chats; the parser reads it
+  as a message of the chat that steers this one, and a subagent's report stays out. `judgeItems()`
+  shows the end of each fork that carries the chat on in `<own_chat_end>`, after the chat's own
+  end where that is still shown, oldest fork first. The fork's words count as the own chat's
+  words: `related()` skips the fork's messages and the copies of them in other chats, such as the
+  master chat's.
+- **The quote.** A quote from a fork's last report closes an item only when it shares a word with
+  the item, the same rule as for a message of another chat. "Fertig, nichts offen" ends every
+  report and names no item. The project name in front of an item ("Project: …") does not count
+  as a shared word, because most lines of the fork name the project too.
+- **The last report.** The small model took "the last report" for the last message alone: one
+  fork reported two removed web server routes to the master chat, said "Fertig, nichts offen",
+  and later answered a note of the master chat about a cleanup run with a second "Fertig, nichts
+  offen" that did not name the routes. The last report is what the agent wrote after the last
+  message of the user or the steering chat. When the agent sent a report to the steering chat
+  after the user's last message, and the agent's last words after each note that chat sent
+  afterwards say that nothing is open, or there are none, the last report starts at the sent
+  report and holds all the agent wrote from there. A note that hands out more work ends the
+  earlier report: the agent's answer to it is the last report, also when the steering chat
+  later asks for the state and gets no answer. Words that open with "Ich arbeite noch" or
+  "Still working" never count as "nothing open". `reportOfParts()` applies the rule to parts and
+  `reportSpanIn()` to a digest, which it cuts only at the lines `renderParts()` writes. A line
+  `[The last report starts here]` marks the start in the evidence. The extract's `<final_report>`
+  and the log's `final` use the same report, of a fork only from what the fork wrote itself.
+- **After the transcript is gone.** The log line of an archived fork carries `forkOf`, `forkedAt`,
+  `forkCopied` and `forkStartedAt`. When the transcript is deleted, the summary and last report the
+  log kept stand in for the fork's end.
+- **Result on the real case.** In dry runs with Haiku on the real transcripts, three of the four
+  items closed in every run with a quote from a fork's last report. The fourth asks for the final
+  report and for closing a question about the red notification badge. The master chat had closed
+  that question inside the original chat before the fork, and the fork's report names the red
+  dot only in passing, so the model closed that item in some runs and left it open in others.
+- **Tests.** `tests/forkitemstest.js`: the case built from synthetic transcripts, a branch taken
+  off while its chat went on and forked again later, a chat that stopped on an API error, notes
+  that hand out more work, the cache, and the four real transcripts of 2026-12-20, read only,
+  where they are on the machine.
+
 ## Most-recent-first ordering
 
 `openEditorsTools.recentFirst` (default `false`) slides the editor you just activated to
