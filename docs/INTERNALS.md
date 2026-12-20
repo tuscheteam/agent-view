@@ -229,6 +229,37 @@ old sessions. Codex closed threads reopen through their `openai-codex://route/lo
 Newest transcript wins when several share a title, and a chat never appears twice — an open tab
 suppresses its closed row.
 
+### Two open chats with one name (0.16.30)
+
+Claude Code never gives two of its tabs in a window the same label. A chat whose name another
+Claude tab already shows gets trailing spaces until its label is free ("MASTER API", then
+"MASTER API "), and `panelTabSessions` saves each tab's session under that exact label. The list is
+ordered by when Claude Code bound each session to a panel, not by tab order. Agent View trimmed the
+labels, so the two tabs had one title, and they took the saved sessions in list order. With
+`openEditorsTools.recentFirst` each clicked tab moves to the front of its group, so the pairing
+flipped on every click. On 2026-12-20 an archived master chat still had its tab open, and every
+other click on the new master chat's row opened the archived chat.
+
+The resolver now settles the certain tabs first: a tab opened here (`boundTabs`), then a tab whose
+exact label is in the saved list once and is the current title of that session's transcript. An
+entry Claude Code only guessed (`inferred: true`) does not count; Claude Code does not open a
+session from one either. An entry whose transcript is gone settles its tab as a tab without a
+transcript, so the tab takes no other chat of that name. An entry whose label is a name the chat
+had before a rename leaves the list, since another chat may carry that name now. The other tabs
+follow in tab order with the title rules as before. A tab whose saved entry VS Code has not written
+yet (the state database is flushed on VS Code's own schedule) takes the newest transcript of its
+title that no other tab holds.
+
+Left open: in the minute before VS Code writes the list, two cases can still pair a tab with the
+wrong chat until the write. One is a chat that takes a name whose tab was closed a moment ago. The
+other is a chat reopened beside an open chat of the same name, when Claude Code moves the padding
+to the older tab. The old resolver got both wrong too.
+
+`tests/samenametest.js` replays the case with the real order of Claude Code's list: ten clicks on
+the row, each followed by the tab move, open the new chat ten times. It also covers a third chat of
+the name, a rename, a lost transcript, shortened labels, a second editor group and a tab opened
+here.
+
 ### Status dots
 
 | Badge | Meaning |

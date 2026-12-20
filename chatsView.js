@@ -1952,9 +1952,12 @@ class ClaudeCodeState {
 				let tabs = [];
 				try {
 					const v = JSON.parse(got.get(CLAUDE_STATE_KEY) || '{}');
+					// `label` keeps the title exactly as saved: the trailing
+					// spaces Claude Code adds to a repeated name tell the tabs
+					// apart (see the resolver in _buildRoot).
 					if (Array.isArray(v.panelTabSessions)) {
 						tabs = v.panelTabSessions.filter((t) => t && typeof t.sessionId === 'string')
-							.map((t) => ({ sessionId: t.sessionId, title: String(t.title || '').trim().toLowerCase() }));
+							.map((t) => ({ sessionId: t.sessionId, title: String(t.title || '').trim().toLowerCase(), label: String(t.title || ''), inferred: t.inferred === true }));
 					}
 				} catch (_) { /* unreadable value: no tab facts */ }
 				this.tabSessions = tabs;
@@ -1992,7 +1995,7 @@ class ClaudeCodeState {
 	// each tab takes one. Titles repeat ("Claude Code"), and either side may be
 	// the shortened form, so entries match by the title rule, not by key.
 	tabSessionPool() {
-		return this.tabSessions.map((t) => ({ sessionId: t.sessionId, title: titleKey(t.title) }));
+		return this.tabSessions.map((t) => ({ sessionId: t.sessionId, title: titleKey(t.title), label: t.label, inferred: t.inferred }));
 	}
 }
 const claudeState = new ClaudeCodeState();
@@ -4171,19 +4174,63 @@ class ChatsProvider {
 		};
 		const openNow = claudeTabs();
 		for (const tab of [...boundTabs.keys()]) if (!openNow.some((t) => t.tab === tab)) boundTabs.delete(tab);
-		const resolved = openNow.map((t) => {
+		// Tabs whose session is certain go first, so no other tab's title
+		// match takes it: a tab opened here (boundTabs), then a tab whose exact
+		// label Claude Code saved. Claude Code gives each open Claude tab a
+		// label no other Claude tab carries (a second chat named "MASTER API"
+		// becomes "MASTER API ": spaces are added until the label is free) and saves
+		// each tab's session under that exact label. Trimmed, the two labels
+		// were one, and same-named tabs took the saved sessions in the order of
+		// Claude Code's list, which is not the tab order. With recentFirst
+		// moving each clicked tab to the front, the pairing flipped on every
+		// click, and every other click on a row opened the other chat of that
+		// name (2026-12-20, an archived chat's tab still open).
+		const sure = new Map();
+		const facts = openNow.map((t) => {
 			const key = titleKey(t.tab.label);
-			const isDefault = DEFAULT_TAB_LABEL.test(key);
-			const bound = boundTabs.get(t.tab);
-			if (bound && !claimed.has(bound)) {
-				const entry = this.index.entryFor(bound);
-				if (entry && (isDefault || entryCarries(entry, key))) {
-					claimed.add(bound);
-					dropSaved(bound);
-					return { t, key, isDefault, data: entry, saved: bound };
-				}
-				if (entry) boundTabs.delete(t.tab);
+			return { t, key, isDefault: DEFAULT_TAB_LABEL.test(key) };
+		});
+		for (const f of facts) {
+			const bound = boundTabs.get(f.t.tab);
+			if (!bound || claimed.has(bound)) continue;
+			const entry = this.index.entryFor(bound);
+			if (entry && (f.isDefault || entryCarries(entry, f.key))) {
+				claimed.add(bound);
+				dropSaved(bound);
+				sure.set(f.t.tab, { ...f, data: entry, saved: bound });
+			} else if (entry) boundTabs.delete(f.t.tab);
+		}
+		const labelUses = new Map();
+		for (const t of openNow) labelUses.set(t.tab.label, (labelUses.get(t.tab.label) || 0) + 1);
+		// An entry Claude Code only guessed (`inferred`) is no fact; Claude
+		// Code itself does not open a session from one.
+		for (const f of facts) {
+			if (sure.has(f.t.tab) || f.isDefault || labelUses.get(f.t.tab.label) !== 1) continue;
+			const exact = pool.filter((e) => e.label === f.t.tab.label);
+			if (exact.length !== 1 || exact[0].inferred || claimed.has(exact[0].sessionId)) continue;
+			const sid = exact[0].sessionId;
+			const entry = this.index.entryFor(sid);
+			// Its transcript is gone (Claude Code's cleanup): the tab shows that,
+			// and the newest other chat of the name keeps its own row.
+			if (!entry) {
+				claimed.add(sid);
+				dropSaved(sid);
+				sure.set(f.t.tab, { ...f, data: null, saved: sid });
+				continue;
 			}
+			// The chat has been renamed since VS Code last wrote the list: the
+			// label is a name it had before, and another chat may carry it now.
+			if (!titleMatches(f.key, entry.title)) {
+				if (entryCarries(entry, f.key)) dropSaved(sid);
+				continue;
+			}
+			claimed.add(sid);
+			dropSaved(sid);
+			sure.set(f.t.tab, { ...f, data: entry, saved: sid });
+		}
+		const resolved = facts.map(({ t, key, isDefault }) => {
+			const known = sure.get(t.tab);
+			if (known) return known;
 			const carried = takeSaved(key, (sid) => entryCarries(this.index.entryFor(sid), key));
 			if (carried) {
 				claimed.add(carried);
