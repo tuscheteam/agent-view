@@ -510,6 +510,9 @@ function transcriptSummary(st) {
 	const sums = tallyResult(st);
 	return {
 		title: st.customTitle || st.aiTitle,
+		// The name a person or an agent gave the chat; the ai-title is Claude
+		// Code's own and never makes a chat quiet (isQuietName).
+		customTitle: st.customTitle || null,
 		titles: st.titles,
 		entrypoint: st.entrypoint,
 		model: st.model,
@@ -3056,14 +3059,30 @@ const DECORATION = {
 };
 
 // A chat whose name starts with the word MASTER in capitals ("MASTER BACKEND")
-// runs the other chats of its section. It sits first in the section, and the
-// chats it runs lose the colour of their status: the master reports for them.
+// runs other chats. It sits first in its section.
 function isMasterName(label) {
 	return /^MASTER(?:\s|$)/.test(String(label || '').trim());
 }
 
+// A chat whose given name has lowercase letters and not one capital ("backend
+// search fix") was opened by a master chat, which reports on it. Its status
+// keeps its badge and loses its colour. A chat with at least one capital
+// letter keeps its colour: the user opened it. Only a name a person or an
+// agent gave counts (a custom title, a name stored here, an Antigravity
+// annotation), never a title Claude Code or Antigravity made up.
+const isQuietName = chatFork.isQuietName;
+
+// The name a chat row shows. A name stored here stands for a custom title the
+// transcript does not hold yet; once the transcript holds one, that one wins,
+// so a rename inside Claude Code (/rename) shows too.
+function namedLabel(stored, data, fallback) {
+	if (stored && data && data.customTitle) return data.customTitle;
+	return stored || fallback;
+}
+
 // The status of a chat whose colour is switched off carries this suffix, so a
-// chat that gains or loses its master is repainted like any other change.
+// chat renamed from lowercase to a name with capitals, or back, is repainted
+// like any other change.
 const MUTED_SUFFIX = '|muted';
 
 class ChatDecorations {
@@ -4395,8 +4414,8 @@ class ChatsProvider {
 		if (agyHidden.length) rows.push({ kind: 'antigravity-hidden', count: agyHidden.length, entries: agyHidden, days: agyDays });
 		this.hasRunningSubagents = this.hasRunningSubagents || rows.some((r) => r.kind === 'antigravity' && r.subs && r.subs.length);
 		this.hasRunningAntigravity = rows.some((r) => r.kind === 'antigravity' && (r.state === 'running' || r.state === 'question'));
-		// Handed to the decorations further down, once the sections say which
-		// chats a master chat runs.
+		// Handed to the decorations further down, with the chats whose given
+		// name is quiet (isQuietName).
 		const decorationPairs = rows.map((r) => (r.kind === 'antigravity'
 			? [`antigravity:${r.conversationId}`, r.state]
 			: [r.kind === 'claude' && r.data ? r.data.sessionId : null, r.state]));
@@ -4494,28 +4513,19 @@ class ChatsProvider {
 		// Nothing left to show: the next archive starts hidden again.
 		if (!archivedCount) archivedChats.shown = false;
 		const visible = archivedChats.shown ? keyed : keyed.filter((k) => !archivedChats.has(k.key));
-		// The master chats (see isMasterName) and the sections they sit in. A
-		// master chat runs its section while it is open: it has a tab in this
-		// window, it runs without one, or it is an Antigravity chat, which has
-		// no tab. A closed or archived master chat runs nothing and is a chat
-		// like the others, also while the archive is shown.
+		// The master chats (see isMasterName) that sit first in their section.
+		// A master chat does so while it is open: it has a tab in this window,
+		// it runs without one, or it is an Antigravity chat, which has no tab.
+		// A closed or archived master chat sorts by age like the others, also
+		// while the archive is shown.
 		const sectionOf = (key) => (key && sections.assign[key] && sectionStore.byId(sections.assign[key]) ? sections.assign[key] : null);
 		const isOpen = (row) => Boolean(row) && (row.kind === 'claude' || row.kind === 'codex' || row.kind === 'codex-live'
 			|| row.kind === 'antigravity' || (row.kind === 'claude-closed' && Boolean(row.live)));
 		const masterKeys = new Set(visible.filter((k) => sectionOf(k.key) && isOpen(k.row) && !archivedChats.has(k.key) && isMasterName(k.item.label)).map((k) => k.key));
-		const masterSections = new Set([...masterKeys].map(sectionOf));
-		// A master chat runs the chats of its section and of the sections
-		// inside it. Their status keeps its badge and loses its colour; a master
-		// chat always keeps its own.
-		const underMaster = (key) => {
-			const seen = new Set();
-			for (let at = sectionOf(key); at && !seen.has(at); at = (sectionStore.byId(at) || {}).parent) {
-				if (masterSections.has(at)) return true;
-				seen.add(at);
-			}
-			return false;
-		};
-		const muted = new Set(keyed.filter((k) => k.key && !masterKeys.has(k.key) && underMaster(k.key))
+		// The given name alone decides the colour (see isQuietName), in a section or
+		// not, with or without a master chat. The decorations are keyed by
+		// session id for Claude chats and by the row key for Antigravity chats.
+		const muted = new Set(keyed.filter((k) => k.key && isQuietName(k.item.givenName))
 			.map((k) => (k.key.startsWith('claude:') ? k.key.slice('claude:'.length) : k.key)));
 		this.decorations.replace(decorationPairs, muted);
 		const placed = new Set();
@@ -4772,7 +4782,9 @@ class ChatsProvider {
 	}
 
 	_closedClaudeItem(data, live = false, inSidePanel = false) {
-		const item = new vscode.TreeItem(chatNames.get(`claude:${data.sessionId}`) || data.title, vscode.TreeItemCollapsibleState.None);
+		const stored = chatNames.get(`claude:${data.sessionId}`);
+		const item = new vscode.TreeItem(namedLabel(stored, data, data.title), vscode.TreeItemCollapsibleState.None);
+		item.givenName = data.customTitle || stored || null;
 		item.id = `closed:${data.sessionId}`;
 		item.chatData = data;
 		// The logo, open or closed — a row says which agent it is before it
@@ -4958,11 +4970,13 @@ class ChatsProvider {
 	_antigravityItem(row) {
 		const { data, conversationId, state, subs } = row;
 		const hasSubs = Boolean(subs && subs.length);
-		const label = chatNames.get(`antigravity:${conversationId}`) || data.title;
+		const stored = chatNames.get(`antigravity:${conversationId}`);
+		const label = stored || data.title;
 		const item = new vscode.TreeItem(label, hasSubs
 			? vscode.TreeItemCollapsibleState.Collapsed
 			: vscode.TreeItemCollapsibleState.None);
 		item.id = `antigravity:${conversationId}`;
+		item.givenName = stored || data.givenTitle || null;
 		item.conversationId = conversationId;
 		item.iconPath = this.antigravityIcon;
 		item.contextValue = 'antigravityChat';
@@ -5119,7 +5133,8 @@ class ChatsProvider {
 			? vscode.TreeItemCollapsibleState.Collapsed
 			: vscode.TreeItemCollapsibleState.None;
 		const given = chatNames.get(chatRowKey(row));
-		const item = new vscode.TreeItem(given || tab.label, collapse);
+		const item = new vscode.TreeItem(namedLabel(given, data, tab.label), collapse);
+		item.givenName = (data && data.customTitle) || given || null;
 		item.id = `chat:${data ? data.sessionId : `${groupIndex}:${tabIndex}`}`;
 		// The rename command writes to the transcript this row was read from.
 		item.chatData = data || null;
@@ -7505,7 +7520,7 @@ module.exports = {
 		readTranscript, currentModelOf, claudeDefaultModel, pickerModelIds, codexInWindow, projectDirFor, ratesFor, usageContribution, isRoutedModel, samePickerModel, formatAge, formatTokens, formatCost,
 		stateOf, withBackground, userRecordEffect, DECORATION, PARSE_STATE_VERSION, liveSessionIds, CodexIndex, codexConversationId,
 		liveSessionRecord, endClaudeProcess, claudeProcessOwner, processTools, sideColumnSessions, sideColumnIndex, claudeColumn, loadSideColumn, codexViewColumn, newCodexInTab, claudeState, ClaudeCodeState, titleMatches,
-		chatRowKey, isMasterName, placementTarget, sectionStore, pendingSections, PendingSectionQueue, SECTIONS_KEY, remoteNames, chatNames, archivedChats, openItems, archiveScope, openItemText, notifyToolItems, RemoteChats, shellQuote, renameCommand,
+		chatRowKey, isMasterName, isQuietName, placementTarget, sectionStore, pendingSections, PendingSectionQueue, SECTIONS_KEY, remoteNames, chatNames, archivedChats, openItems, archiveScope, openItemText, notifyToolItems, RemoteChats, shellQuote, renameCommand,
 		boundTabs, sessionRecords, waitForNewSession, withSessionNameEnv, dropSessionNameEnv, healSessionNameEnv, hasSessionNameEnv, ownClaudeProcess, openClaudeChatByHand, SESSION_NAME_ENV,
 		serializeState, hydrateState, freshParseState,
 		backgroundLaunch, finishedTaskIds, liveBackgroundTasks, formatSpan, BG_TASK_MAX_AGE_MS,

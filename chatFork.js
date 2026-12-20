@@ -340,15 +340,26 @@ function antigravityForkStep(transcriptFile, working) {
 	return lastAnswer;
 }
 
+// A name with lowercase letters and not one capital ("backend search fix").
+// A master chat names the chats it opens this way, and the Chats list shows
+// such a chat without the colour of its status. A script without letter case
+// (Thai, Chinese) never counts as lowercase.
+function isQuietName(label) {
+	const text = String((label && typeof label === 'object' ? label.label : label) || '');
+	return /\p{Ll}/u.test(text) && !/[\p{Lu}\p{Lt}]/u.test(text);
+}
+
+// The fork of a lowercase chat keeps a lowercase name, so it stays quiet too.
 function forkName(name) {
 	const base = String(name || 'Chat').replace(/\s+/g, ' ').trim() || 'Chat';
-	const full = `${base} (Fork)`;
-	return full.length <= 80 ? full : `${base.slice(0, 80 - 7).trimEnd()} (Fork)`;
+	const suffix = isQuietName(base) ? ' (fork)' : ' (Fork)';
+	const full = `${base}${suffix}`;
+	return full.length <= 80 ? full : `${base.slice(0, 80 - suffix.length).trimEnd()}${suffix}`;
 }
 
 module.exports = {
 	mainChain, lastAnswerIndex, forkClaudeTranscript, copySubagents,
 	messagesDirIn, writeForkMessage, forkMessageReceipt, dropForkMessage, sweepForkMessages,
 	hookCommand, hasForkHook, ensureForkHook, installHookScript, findNode, HOOK_MARK,
-	antigravityForkStep, forkName, TURN_ENDS, UUID_RE,
+	antigravityForkStep, forkName, isQuietName, TURN_ENDS, UUID_RE,
 };

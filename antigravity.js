@@ -672,6 +672,9 @@ class AntigravityIndex {
 		return {
 			id,
 			title,
+			// The title a person or an agent gave the chat (Antigravity's
+			// annotation), never one made from its first message.
+			givenTitle: String(hAnn.title || pb.title || '').trim(),
 			summary,
 			projectId: String(hMeta.projectId || (db && db.project_id) || ''),
 			workspaceUris: parseWorkspaceUris(db && db.workspace_uris),

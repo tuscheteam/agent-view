@@ -43,12 +43,14 @@ the chat leaves the flat list and sits under that section. Every other chat
 stays where it was, so a list without sections looks exactly as before.
 
 **Master chats.** A chat whose name starts with the word MASTER in capitals
-("MASTER BACKEND") runs the other chats of its section while it is open. It is
-always the first row of that section. The chats it runs, also those in
-sections inside, keep their status badge and lose its colour: their names stay
-in the list's text colour, and a master chat's row is the only one that turns
-blue, green or orange. Close or archive the master chat, or move it out of the
-section, and the colours are back.
+("MASTER BACKEND") is the first row of its section while it is open. A master
+chat names every chat it opens in lowercase only ("backend search fix"). A chat
+whose given name has lowercase letters and not one capital keeps its status
+badge and loses its colour: its name stays in the list's text colour, wherever
+it sits. A given name is one you or an agent set (`/rename`, **Rename Chat…**,
+`chats.mjs`); a title Claude Code or Antigravity made up itself never counts.
+Every other chat turns blue, green or orange as before, also in a section with
+a master chat. Rename a chat with a capital letter and its colour is back.
 
 **Archive Chat** (right-click) takes a chat out of the list. A row at the bottom,
 "N archived chats", shows them again; right-click one and choose **Unarchive
@@ -151,7 +153,7 @@ chats the same way you do. Agent View installs a small tool for it at
 
 ```
 node ~/.claude/agent-view/chats.mjs list [--archived]
-node ~/.claude/agent-view/chats.mjs new --name "REVIEW STUDIO" [--section "CAD ENGINE" | --no-section]
+node ~/.claude/agent-view/chats.mjs new --name "review studio" [--section "CAD ENGINE" | --no-section]
 node ~/.claude/agent-view/chats.mjs rename --chat "<name or session id>" --name "<new name>"
 node ~/.claude/agent-view/chats.mjs move --chat "<name or session id>" (--section "<section>" | --no-section)
 node ~/.claude/agent-view/chats.mjs archive --chat "<name or session id>"
@@ -170,7 +172,8 @@ node ~/.claude/agent-view/chats.mjs section delete --section "<section>"
 ```
 
 - **new** opens a normal Claude tab, the same one **New Claude Chat** opens,
-  under the given name. The chat lands in the master chat's own section unless
+  under the given name. A name in lowercase only keeps the chat's status
+  without colour (see "Master chats" above). The chat lands in the master chat's own section unless
   `--section` names another one or `--no-section` puts it in the history. The
   tab you were on stays in front. The new chat waits for its first message; the
   answer names the address the master sends it to with SendMessage.

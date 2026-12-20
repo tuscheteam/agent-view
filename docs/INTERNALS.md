@@ -826,6 +826,8 @@ subagent opened its subagent list by itself.
   suffix makes a chat that gains or loses its master chat a changed row, which is repainted. A
   master chat always keeps its colour, also below another master chat. `decorations.replace()` moved
   below the section assignment in `_buildRoot()`, because the sections decide the colour now.
+  Since 0.16.29 the chat's given name alone decides the colour (see "Quiet chats by their
+  lowercase name").
 - **Subagent lists start closed.** Every chat row with child rows (subagents, cross-provider
   threads, background tasks) is built `Collapsed`. A row with child rows has the id suffix `#rows`
   (see 0.16.12), so a chat whose first subagent starts is a new row and stays closed. A list the
@@ -913,6 +915,40 @@ different chat.
   off while its chat went on and forked again later, a chat that stopped on an API error, notes
   that hand out more work, the cache, and the four real transcripts of 2026-12-20, read only,
   where they are on the machine.
+
+### Quiet chats by their lowercase name (0.16.29)
+
+Correction from 2026-12-20: some sections hold a master chat and, beside it, chats the user opened
+and steers directly. Since 0.16.26 those lost their colours as well, because the master chat's
+presence switched off the colour of every chat in its section.
+
+- **Rule.** `isQuietName()` (in `chatFork.js`, so the fork name can use it) reads a chat's given
+  name: a name with at least one lowercase letter and no capital letter (Unicode classes `Ll`, `Lu`
+  and `Lt`) is quiet. "backend search fix" and "grüße 2" are quiet; "DHL KANBAN" and "Fix login
+  bug" are not. A name without letters, or in a script without letter case such as Thai or
+  Chinese, keeps its colour. The rule holds in every section and at the root, with or without a
+  master chat.
+- **Given names only.** A Claude chat's given name is its last `custom-title` record (written by
+  `/rename`, by Agent View's rename, and by `chats.mjs new` before the first message), or else the
+  name Agent View stored for it. An Antigravity chat's given name is the name Agent View stored, or
+  else its annotation title. Claude Code's own `ai-title` and a title Antigravity made from the
+  first message never count: about one in thirty of Claude Code's titles on this machine was
+  lowercase, and those are chats the user opened. `transcriptSummary()` now passes `customTitle`
+  on, and the row builders put the given name on each row as `givenName`.
+- **Rename inside Claude Code.** The row showed the name Agent View stored even after a `/rename`
+  in Claude Code, because the stored name came first. `namedLabel()` shows the transcript's custom
+  title once one exists, so a rename to a name with capitals brings the colour back.
+- **Forks.** A fork made without `--name` of a quiet chat is called "<name> (fork)" in lowercase,
+  so it stays quiet; every other fork keeps "(Fork)".
+- **Who names the chats.** The master-chat skill tells a master chat to open, fork and rename every
+  chat with a lowercase name.
+- **Code.** `_buildRoot()` builds the quiet set from `givenName`, keyed by session id for Claude
+  chats and by the row key for Antigravity chats, and hands it to `decorations.replace(pairs,
+  muted)`. The `|muted` suffix stays, so a rename from lowercase to a name with a capital, or back,
+  repaints the row. `masterSections` and `underMaster` are gone; the master chat still sits first
+  in its section.
+- **Tests.** `tests/mastertest.js` cases q, a2 to a4 and c to c5; `tests/antigravitytest.js` case
+  4e2; `tests/forktest.js` (fork names).
 
 ## Most-recent-first ordering
 

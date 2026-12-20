@@ -8,7 +8,7 @@
 // Agent View that answers.
 //
 //   node chats.mjs list [--archived]
-//   node chats.mjs new --name "REVIEW STUDIO" [--section "CAD ENGINE" | --no-section]
+//   node chats.mjs new --name "review studio" [--section "CAD ENGINE" | --no-section]
 //   node chats.mjs new --kind antigravity --name "<name>" [--section ... | --no-section] [--model "<model>"] [--message-file <file>]
 //   node chats.mjs send --chat "<name or id>" --message-file <file>
 //   node chats.mjs read --chat "<name or id>" [--last N]
