@@ -337,4 +337,4 @@ function renameCommand(rel, name, sessionId) {
 	return `cd ~/.claude/projects 2>/dev/null && printf '%s\\n' ${shellQuote(line)} >> ${shellQuote(rel)}`;
 }
 
-module.exports = { RemoteChats, indexCommand, shellQuote, renameCommand, titleFrom };
+module.exports = { RemoteChats, safeHost, indexCommand, shellQuote, renameCommand, titleFrom };

@@ -275,6 +275,10 @@ What such a chat does on the host:
 - A closed chat finishes its turn and ends 15 minutes later. **Archive Chat**
   ends it at once. A chat that waits for an answer, or whose background command
   still runs, stays up for a day at most.
+- VS Code keeps one ssh connection to each host open while a window runs, and
+  all chats of the host share it. The last 10 chats of a host are copied to this
+  PC in the background, so a click shows one at once and adds what is new. When
+  the shared connection cannot be made, a chat opens one of its own.
 - One window has a chat at a time: the last one that opens it. The chat ends in
   the other window and goes on there with the next message you write in it.
 - A model or an effort picked in the chat holds for that chat. It changes the

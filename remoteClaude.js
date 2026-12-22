@@ -10,6 +10,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const remotePanel = require('./remotePanel');
+const { safeHost } = require('./remoteChats');
+const { placeOf } = require('./tools/remote-ssh');
 
 const SCHEME = 'agent-view-remote';
 const PATCH_AGAIN_MS = 5000;
@@ -84,12 +86,23 @@ function register(context, log) {
 	});
 	panel.install();
 	panel.wanted = wanted;
+	// The way to each host is open before anybody clicks on a chat.
+	// logins: hosts where the ssh login itself has chats, beside the user that
+	// the host runs its chats as (tools/remote-ssh.js).
+	let logins = [];
+	const connect = (more = logins) => {
+		logins = more;
+		const hosts = [...new Set(panel.d.hosts().map(safeHost).filter(Boolean))];
+		panel.keepConnections(wanted() ? [...hosts, ...hosts.filter((h) => logins.includes(h)).map((h) => placeOf(h, true))] : []);
+	};
+	connect();
+	panel.connect = connect;
 	context.subscriptions.push({ dispose: () => panel.uninstall() });
 	if (typeof vscode.workspace.registerFileSystemProvider === 'function') {
 		context.subscriptions.push(vscode.workspace.registerFileSystemProvider(SCHEME, new HostFiles(panel), { isReadonly: true, isCaseSensitive: true }));
 	}
 	context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
-		if (e.affectsConfiguration('openEditorsTools.remoteHosts') || e.affectsConfiguration('openEditorsTools.remoteChatsInPanel')) { setUp(); askReload(); }
+		if (e.affectsConfiguration('openEditorsTools.remoteHosts') || e.affectsConfiguration('openEditorsTools.remoteChatsInPanel')) { setUp(); connect(); askReload(); }
 	}));
 
 	// An update of Claude Code brings an unchanged extension.js. It is changed

@@ -9,6 +9,7 @@ const execFileAsync = promisify(require('child_process').execFile);
 const { UsageCache, watchCredentials } = require('./usage');
 const { RemoteChats, shellQuote, renameCommand } = require('./remoteChats');
 const { asOwner, placeOf } = require('./tools/remote-ssh');
+const { isRecent } = require('./remotePanel');
 const { writePins, fingerprintOfText } = require('./modelPins');
 const { resolveAliasedModel } = require('./router');
 const restyle = require('./restyle');
@@ -1514,18 +1515,20 @@ async function openRemoteChat(host, sessionId, cwd = null, login = false) {
 		openRemoteTerminal(host, ` · ${String(sessionId).slice(0, 8)}`, `${cwd ? `cd ${shellQuote(String(cwd))} && ` : ''}claude --resume ${shellQuote(String(sessionId))}`, login);
 	};
 	if (!remoteInPanel()) return inTerminal();
+	const place = placeOf(host, login);
+	const held = (r) => vscode.window.showWarningMessage(`This chat is open in a terminal on ${host} (process ${r.heldElsewhere.pid}). It opens in the panel once it has ended there.`, 'Open in Terminal').then((pick) => (pick ? inTerminal() : undefined));
 	// Claude Code opens an empty local chat for an id without a transcript here,
-	// so the copy comes first.
-	if (!remotePanel.hasCopy(sessionId)) {
-		const r = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `Loading the chat from ${host}…` }, () => remotePanel.sync(sessionId, placeOf(host, login)))
+	// so the copy comes first. One that is here shows at once, and what is new
+	// is asked for meanwhile.
+	if (remotePanel.copyReady(sessionId)) {
+		remotePanel.sync(sessionId, place).then((r) => (r.heldElsewhere && !r.running ? held(r) : undefined)).catch((err) => log(`remote ${host}: ${err.message}`));
+	} else {
+		const r = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `Loading the chat from ${host}…` }, () => remotePanel.sync(sessionId, place))
 			.catch((err) => { if (err.code === 'LOCAL_CHAT') return null; throw err; });
 		// The panel would open the local chat with this id.
 		if (!r) return inTerminal();
 		if (!r.found) throw new Error('its transcript is no longer there');
-		if (r.heldElsewhere && !r.running) {
-			const pick = await vscode.window.showWarningMessage(`This chat is open in a terminal on ${host} (process ${r.heldElsewhere.pid}). It opens in the panel once it has ended there.`, 'Open in Terminal');
-			return pick ? inTerminal() : undefined;
-		}
+		if (r.heldElsewhere && !r.running) return held(r);
 	}
 	remotePanel.add(sessionId, host, 'claude', login);
 	const column = claudeColumn();
@@ -5944,8 +5947,18 @@ function register(context, remote = null) {
 				if (known && known.host === e.host && !known.login) remotePanel.add(e.sessionId, e.host, known.kind, true);
 			}
 			provider.refresh();
+			prepareRemote();
 		},
 	});
+	// The next chat somebody opens there finds its connection and its copy.
+	const prepareRemote = () => {
+		if (!remoteInPanel()) return;
+		const rows = provider.remote.entries().filter(isRecent);
+		remotePanel.connect([...new Set(rows.filter((e) => e.login).map((e) => e.host))]);
+		remotePanel.fetchAhead(rows);
+	};
+	const soon = setTimeout(prepareRemote, 10000);
+	context.subscriptions.push({ dispose: () => clearTimeout(soon) });
 	provider.log = log;
 	provider.antigravity.log = log;
 	// The names of its model menu, kept for the time Antigravity is not running.

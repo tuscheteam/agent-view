@@ -1108,7 +1108,7 @@ continue it.
 
 The panel starts one claude process per chat and talks to it in JSON lines over
 stdin and stdout. For a chat on a host that process is `tools/remote-wrapper.js`
-instead. It sends the lines through ssh to `tools/remote-holder.js` on the host,
+instead. It sends the lines over ssh to `tools/remote-holder.js` on the host,
 and the holder owns the real claude process.
 
 - `remotePanel.js` changes two places in Claude Code's `extension.js` (`patchText`):
@@ -1153,6 +1153,25 @@ and the holder owns the real claude process.
   a minute without a window, so a turn does not hang.
 - An ssh child on Windows can end without a `close` event. `whenOver` also listens
   to `exit` and `error` and gives up on a connection that says nothing for 45 s.
+- A new ssh connection takes about 3 s here, and Windows ssh cannot share one.
+  `tools/remote-link.js keep` is a detached program that holds one connection per
+  host and starts `remote-holder.js link` at its other end. `Mux` puts many lines
+  over it: each may have 256 KB on the way, they take turns, and `bulk` goes last.
+  `link` starts an `attach` or `serve` process for each line. The program ends with
+  VS Code, or a minute after its last user, so an update of VS Code is not held up.
+- The program listens on a pipe with a random name. Name and key stand in
+  `link-<version>.json` in the user's folder, because every local user can open a
+  named pipe on Windows.
+- It asks for a sign of life every 20 s and at once after sleep. The host side
+  ends after 90 s of silence. `dial` falls back to an ssh of its own when the
+  shared connection is refused or takes 12 s.
+- The panel can draw a history that is not final (`session_so_far`, Claude Code uses
+  it for long local chats). `_showCopy` sends the copy that way while `sync` asks the
+  host. The real answer replaces it, so nothing is lost or doubled.
+- A new wrapper sends the panel's first lines without waiting for the greeting of
+  the holder. The holder drops a line whose number it has seen.
+- `fetchAhead` keeps copies of the newest chats in `remote/ahead`. They become the
+  chat's own copy at the click (`copyReady`).
 - A host user in `~/.agent-view/user` gives two lists: that user's chats and those
   of the ssh login. A place `host#login` in the code means the login's own.
 - "Chats go on after a window reload" leaves remote chats out: they never stopped.

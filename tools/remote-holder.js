@@ -12,6 +12,8 @@
 //                claude, or some minutes after the last connection.
 //   serve        questions Agent View asks: a piece of a transcript, the list
 //                of files, one file, the end of a chat. Ends with its ssh.
+//   link         many of the two above over one ssh connection, which
+//                tools/remote-link.js on the PC keeps up.
 //
 // ~/.agent-view/config.json (optional) says how chats run on this host:
 //   cwd       the folder a new chat starts in (default: the home folder)
@@ -37,6 +39,7 @@ const os = require('os');
 const net = require('net');
 const path = require('path');
 const { randomUUID } = require('crypto');
+const { Duplex } = require('stream');
 const { spawn, execFile } = require('child_process');
 
 const DIR = __dirname;
@@ -50,7 +53,8 @@ const SHIP_BYTES = 4 * 1024 * 1024;
 // More than the 4 MB the panel reads at once, so it offers to load older messages.
 const TAIL_BYTES = 6 * 1024 * 1024;
 // How long the start of a chat may take, with an old process of it still ending.
-const START_TRIES = 250;
+const START_MS = 25000;
+const ENDING_MS = 15000;
 const WHOLE_BYTES = 8 * 1024 * 1024;
 // A chat nobody looks at that says "busy" or "waiting" for this long without
 // a word is stuck: it ends too.
@@ -74,6 +78,175 @@ function eachLine(stream, fn) {
 			if (line.trim()) fn(line);
 		}
 	});
+}
+
+// ── Many lines over one connection ────────────────────────────────────────
+// Both ends of a link use this. A frame is a letter, the number of its channel,
+// a length and that many bytes. A channel may have only so much on the way
+// until the other end has taken it, and all channels with something to say take
+// turns, so the history of one chat does not hold up the answers of another.
+const LINK_READY = '\nagent-view-link 1\n';
+const FRAME = { open: 79, data: 68, close: 67, ack: 65, ping: 80, pong: 81 };
+const PIECE = 32 * 1024;
+// About a third of a second on a slow line: so long may another line wait.
+const ON_THE_WAY = 256 * 1024;
+const BULK_ON_THE_WAY = 128 * 1024;
+const LINK_DEAD_MS = 90000;
+
+class Channel extends Duplex {
+	constructor(mux, id, mode) {
+		super({ allowHalfOpen: false });
+		this.mux = mux;
+		this.id = id;
+		this.mode = mode;
+		this.left = mode === 'bulk' ? BULK_ON_THE_WAY : ON_THE_WAY;
+		this.owed = 0;
+		this.full = false;
+		this.todo = []; // [bytes, done]
+		this.on('error', () => {});
+	}
+	_write(chunk, _enc, done) { this._say(chunk, done); }
+	_final(done) { this._say(null, done); }
+	_say(bytes, done) {
+		if (!this.mux.channels.has(this.id)) { done(); return; } // the other end has closed
+		this.todo.push([bytes, done]);
+		this.mux.pump();
+	}
+	_read() { this.full = false; this.took(0); }
+	// The other end may send on once its bytes were taken here.
+	took(n) {
+		this.owed += n;
+		if (this.full || this.owed < (this.mode === 'bulk' ? BULK_ON_THE_WAY : ON_THE_WAY) / 8) return;
+		const b = Buffer.alloc(4);
+		b.writeUInt32BE(this.owed);
+		this.owed = 0;
+		this.mux.frame(FRAME.ack, this.id, b);
+	}
+	_destroy(err, done) {
+		if (this.mux.channels.delete(this.id)) this.mux.frame(FRAME.close, this.id);
+		for (const [, f] of this.todo.splice(0)) f();
+		done(null);
+	}
+}
+
+class Mux {
+	// input, output: the two directions of the connection. onOpen(channel): the
+	// other end opened one.
+	constructor(input, output, onOpen = () => {}) {
+		this.channels = new Map();
+		this.output = output;
+		this.onOpen = onOpen;
+		this.next = 1;
+		this.turn = 0;
+		this.heardAt = Date.now();
+		this.over = false;
+		this.blocked = false;
+		let rest = Buffer.alloc(0);
+		output.on('drain', () => { this.blocked = false; this.pump(); });
+		input.on('data', (d) => {
+			this.heardAt = Date.now();
+			rest = rest.length ? Buffer.concat([rest, d]) : d;
+			let at = 0;
+			while (rest.length - at >= 9) {
+				const size = rest.readUInt32BE(at + 5);
+				if (rest.length - at - 9 < size) break;
+				this._got(rest[at], rest.readUInt32BE(at + 1), rest.subarray(at + 9, at + 9 + size));
+				at += 9 + size;
+			}
+			rest = at ? Buffer.from(rest.subarray(at)) : rest;
+		});
+	}
+	open(mode) {
+		const c = new Channel(this, this.next++, mode);
+		this.channels.set(c.id, c);
+		this.frame(FRAME.open, c.id, Buffer.from(mode));
+		return c;
+	}
+	ping() { this.frame(FRAME.ping, 0); }
+	frame(type, id, body = Buffer.alloc(0)) {
+		if (this.over) return;
+		const h = Buffer.alloc(9);
+		h[0] = type;
+		h.writeUInt32BE(id, 1);
+		h.writeUInt32BE(body.length, 5);
+		if (!this.output.write(body.length ? Buffer.concat([h, body]) : h)) this.blocked = true;
+	}
+	_got(type, id, body) {
+		if (type === FRAME.ping) { this.frame(FRAME.pong, 0); return; }
+		if (type === FRAME.open) {
+			const c = new Channel(this, id, body.toString());
+			this.channels.set(id, c);
+			this.onOpen(c);
+			return;
+		}
+		const c = this.channels.get(id);
+		if (!c) return;
+		if (type === FRAME.data) {
+			const n = body.length;
+			c.full = !c.push(Buffer.from(body));
+			c.took(n);
+		} else if (type === FRAME.ack) { c.left += body.readUInt32BE(0); this.pump(); }
+		else if (type === FRAME.close) {
+			this.channels.delete(id);
+			for (const [, f] of c.todo.splice(0)) f();
+			c.push(null);
+		}
+	}
+	// One piece of each channel in turn; what nobody waits for goes last.
+	pump() {
+		while (!this.blocked && !this.over) {
+			const ready = [...this.channels.values()].filter((c) => c.todo.length && (c.left > 0 || c.todo[0][0] === null));
+			if (!ready.length) return;
+			const now = ready.filter((c) => c.mode !== 'bulk');
+			const from = now.length ? now : ready;
+			const c = from.find((x) => x.id > this.turn) || from[0];
+			this.turn = c.id;
+			const [bytes, done] = c.todo[0];
+			if (bytes === null) {
+				c.todo.shift();
+				this.channels.delete(c.id);
+				this.frame(FRAME.close, c.id);
+				done();
+				c.push(null);
+				continue;
+			}
+			const n = Math.min(bytes.length, PIECE, c.left);
+			c.left -= n;
+			if (n === bytes.length) c.todo.shift(); else c.todo[0][0] = bytes.subarray(n);
+			this.frame(FRAME.data, c.id, bytes.subarray(0, n));
+			if (n === bytes.length) done();
+		}
+	}
+	// The connection is gone, and with it every channel.
+	end() {
+		if (this.over) return;
+		this.over = true;
+		for (const c of [...this.channels.values()]) c.destroy();
+	}
+}
+
+function link() {
+	process.stdout.on('error', () => process.exit(0));
+	// Each line has a program of its own behind it: a long look for something in
+	// one of them holds up no other, and none can take the others down.
+	const mux = new Mux(process.stdin, process.stdout, (c) => {
+		const p = spawn(process.execPath, [__filename, c.mode === 'attach' ? 'attach' : 'serve'], { stdio: ['pipe', 'pipe', 'ignore'] });
+		p.on('error', () => c.destroy());
+		p.stdin.on('error', () => {});
+		c.pipe(p.stdin);
+		p.stdout.pipe(c);
+		c.on('close', () => { p.stdin.end(); setTimeout(() => p.kill(), 5000).unref(); });
+	});
+	const bye = () => { mux.end(); setTimeout(() => process.exit(0), 200); };
+	process.stdin.on('end', bye);
+	process.stdin.on('error', bye);
+	// The PC sleeps or its network is gone: it says something every 20 seconds.
+	setInterval(() => { if (Date.now() - mux.heardAt > LINK_DEAD_MS) bye(); }, 10000);
+	// sweep() of another version leaves the file of a link that runs.
+	const stillUsed = () => { try { fs.utimesSync(__filename, new Date(), new Date()); } catch (_) { /* gone */ } };
+	stillUsed();
+	setInterval(stillUsed, 3600000);
+	process.stdout.write(LINK_READY);
 }
 
 // ── Transcripts ───────────────────────────────────────────────────────────
@@ -405,11 +578,12 @@ function attach() {
 		const sp = path.join(RUN, `${key}.sock`);
 		const lock = path.join(RUN, `${key}.lock`);
 		let starts = 0;
+		const since = Date.now();
 		// Two connections at once start one process. The lock goes when it is up.
-		const mayStart = (n) => {
+		const mayStart = () => {
 			// Coming up, or still ending. After 15 s the record is one that a crash
 			// left, and its number belongs to another program.
-			if (n < 150 && holderOf(key)) return false;
+			if (Date.now() - since < ENDING_MS && holderOf(key)) return false;
 			try { if (Date.now() - fs.statSync(lock).mtimeMs > 15000) fs.unlinkSync(lock); } catch (_) { /* none */ }
 			try { fs.closeSync(fs.openSync(lock, 'wx', 0o600)); return true; } catch (_) { return false; }
 		};
@@ -424,8 +598,8 @@ function attach() {
 			});
 			s.on('error', () => {
 				if (sock) return process.exit(1);
-				if (n > START_TRIES) return fail('the helper on this host did not start');
-				if (starts < 5 && mayStart(n)) {
+				if (Date.now() - since > START_MS) return fail('the helper on this host did not start');
+				if (starts < 5 && mayStart()) {
 					starts++;
 					try { fs.unlinkSync(sp); } catch (_) { /* none left */ }
 					sweep();
@@ -440,7 +614,8 @@ function attach() {
 					c.on('exit', (code) => { if (code) setTimeout(() => { try { fs.unlinkSync(lock); } catch (_) { /* gone */ } }, 1000); });
 					c.unref();
 				}
-				setTimeout(go, 100, n + 1);
+				// Often at first: most chats are up within half a second.
+				setTimeout(go, n < 50 ? 20 : 100, n + 1);
 			});
 		};
 		go(0);
@@ -553,9 +728,10 @@ function hold(sid) {
 	let buf = [];
 	let client = null;
 	// A window numbers its own lines, so each has a count of its own. `met`: it
-	// has got the answer to its first request and gets what claude says.
+	// has got the answer to its first request and gets what claude says. `from`:
+	// what was said before it came is not repeated to it line by line.
 	const panels = new Map();
-	const panelOf = (id) => { if (!panels.has(id)) panels.set(id, { got: 0, met: false }); return panels.get(id); };
+	const panelOf = (id) => { if (!panels.has(id)) panels.set(id, { got: 0, met: false, from: seq }); return panels.get(id); };
 	let wrote = false;
 	const RUN_ID = randomUUID();
 	let initId = null;
@@ -756,7 +932,7 @@ function hold(sid) {
 				tell({ __state: state });
 				if (n.sid !== current) { shipped = 0; tell({ __session: { from: n.sid, to: current } }); }
 				// The same panel after a drop gets every line it missed.
-				if (s.state.met) for (const [q, t] of buf) if (q > (n.last || 0)) s.write(`${q}\t${t}\n`);
+				if (s.state.met) for (const [q, t] of buf) if (q > Math.max(n.last || 0, s.state.from)) s.write(`${q}\t${t}\n`);
 				return;
 			}
 			if (client !== s && !s.courier) return;
@@ -785,6 +961,8 @@ function hold(sid) {
 					const reply = () => {
 						if (s.courier) return;
 						s.state.met = true;
+						// What was said so far comes with this answer, also after a drop.
+						s.state.from = seq;
 						const r = JSON.parse(JSON.stringify(initAnswer));
 						r.response.request_id = m.request_id;
 						out(r);
@@ -851,7 +1029,8 @@ if (require.main === module) {
 			setTimeout(() => process.exit(1), 10000);
 		});
 	} else if (mode === 'serve') serve();
-	else { console.error('usage: attach | hold <chat> | serve'); process.exit(2); }
+	else if (mode === 'link') link();
+	else { console.error('usage: attach | hold <chat> | serve | link'); process.exit(2); }
 }
 
-module.exports = { withSettings, notIn, shorter, putTranscript, keepSettings, isPick, openTranscript, before, titlesBefore, lineStart, listFiles, findFile, cwdOf };
+module.exports = { Mux, LINK_READY, withSettings, notIn, shorter, putTranscript, keepSettings, isPick, openTranscript, before, titlesBefore, lineStart, listFiles, findFile, cwdOf };

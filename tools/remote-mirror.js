@@ -15,10 +15,12 @@ const READING_MS = 90000;
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
-function writeAtomic(file, data) {
+const samePath = (a, b) => (process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b);
+
+function writeAtomic(file, data, mode = 0o666) {
 	fs.mkdirSync(path.dirname(file), { recursive: true });
 	const tmp = `${file}.${process.pid}.tmp`;
-	fs.writeFileSync(tmp, data);
+	fs.writeFileSync(tmp, data, { mode });
 	for (let n = 0; ; n++) {
 		try { fs.renameSync(tmp, file); return; } catch (e) {
 			// Windows: another process has the file open for a moment.
@@ -68,13 +70,46 @@ class Mirror {
 	endReading() { try { fs.unlinkSync(this._reading); } catch (_) { /* gone */ } }
 	isReading() { try { return alive(Number(fs.readFileSync(this._reading, 'utf8'))) && Date.now() - fs.statSync(this._reading).mtimeMs < READING_MS; } catch (_) { return false; } }
 
+	// More that whoever keeps the copy wants to know about it.
+	note(more) { return this.locked(() => { const m = this.meta(); if (m) this._save({ ...m, ...more }); }); }
+
+	// The copies of this chat in the folders of all windows. Any other file with
+	// its name is a local chat.
+	_files(more) { const m = this.meta(); return [...new Set([...(m ? m.files || [m.file] : []), more])]; }
+	wrote(file) { const m = this.meta(); return !!m && (m.files || [m.file]).some((f) => samePath(f, file)); }
+	// Whether a copy may go where this file is. 0.16.35 did not note where it had
+	// put its copies: what may be one of them stays under another name.
+	free(file) {
+		if (!fs.existsSync(file) || this.wrote(file)) return true;
+		const m = this.meta();
+		if (!m || m.files) return false;
+		fs.renameSync(file, `${file}.${Date.now()}.old`);
+		return true;
+	}
+
 	_save(m) { writeAtomic(this.metaFile, JSON.stringify(m)); }
 
 	// A new copy, or a whole new start of one.
 	begin(file, { start = 0, titles = '', to, data }) {
 		return this.locked(() => {
+			const files = this._files(file);
 			writeAtomic(file, titles + data);
-			this._save({ file, start, head: Buffer.byteLength(titles), to });
+			this._save({ file, files, start, head: Buffer.byteLength(titles), to });
+		});
+	}
+
+	// The copy a window of another folder has, or one that was fetched ahead of
+	// the opening: the panel looks in the folder of its own window.
+	takeOver(file, from = this) {
+		return this.locked(() => {
+			const take = () => {
+				const m = from.meta();
+				if (!m) return false;
+				writeAtomic(file, fs.readFileSync(m.file));
+				this._save({ ...m, file, files: this._files(file) });
+				return true;
+			};
+			return from === this ? take() : from.locked(take);
 		});
 	}
 
@@ -106,4 +141,4 @@ class Mirror {
 	}
 }
 
-module.exports = { Mirror, writeAtomic };
+module.exports = { Mirror, samePath, writeAtomic };

@@ -3,8 +3,8 @@
 //
 // The panel starts one claude process per chat and talks to it over stdin and
 // stdout. For a chat on a host in openEditorsTools.remoteHosts it starts
-// tools/remote-wrapper.js instead, which passes both on through ssh to
-// tools/remote-holder.js; that one keeps the chat's claude running on the host
+// tools/remote-wrapper.js instead, which passes both on through the ssh
+// connection of tools/remote-link.js to tools/remote-holder.js; that one keeps the chat's claude running on the host
 // whatever happens here. Two places in Claude Code's extension.js ask this
 // module first (patchText below): where it answers a request of its webview,
 // and where it picks the program of a chat. For a local chat both answers are
@@ -20,8 +20,9 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
-const { Mirror, writeAtomic } = require('./tools/remote-mirror');
-const { sshArgs, sshEnv, helperCommand, installCommand, placeOf, whenOver, NOT_INSTALLED } = require('./tools/remote-ssh');
+const { Mirror, samePath, writeAtomic } = require('./tools/remote-mirror');
+const { sshArgs, sshEnv, installCommand, placeOf, whenOver, NOT_INSTALLED } = require('./tools/remote-ssh');
+const { dial, keepUp } = require('./tools/remote-link');
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const WRAPPER = path.join(__dirname, 'tools', 'remote-wrapper.js');
@@ -32,6 +33,12 @@ const HOST_IDLE_MS = 10 * 60000;
 const CALL_MS = 90000;
 // The panel reads at most 4 MB of a transcript for one page of history.
 const PAGE_BYTES = 6 * 1024 * 1024;
+// A copy that was brought up to date this long ago is not asked for again: the
+// running chat sends what came since (tools/remote-holder.js).
+const FRESH_MS = 5000;
+// The chats whose copy is here before anybody opens them.
+const AHEAD_CHATS = 10;
+const RECENT_MS = 14 * 86400000;
 
 // ── The two places in Claude Code ─────────────────────────────────────────
 // The tab of a new chat on a host, until its first message gives it a name.
@@ -114,14 +121,16 @@ const apply = (roots) => bundles(roots).map((file) => { try { return { file, act
 const revert = (roots) => bundles(roots).map((file) => { try { return { file, action: rewrite(file, unpatchText) }; } catch (e) { return { file, action: 'error', error: e.message }; } });
 
 // ── One host ──────────────────────────────────────────────────────────────
-// Questions to a host go over one ssh connection that stays up while it is
-// used: a new connection can take seconds.
+// Questions to a host go over one line of the connection to it.
+// mode 'bulk': for what nobody waits for. It lets everything else go first, and
+// never opens a connection of its own.
 class Host {
-	constructor(name, helper, log, spawnImpl = spawn) {
+	constructor(name, { helper, log, dir, mode = 'serve' }) {
 		this.name = name;
 		this.helper = helper;
 		this.log = log;
-		this.spawn = spawnImpl;
+		this.dir = dir;
+		this.mode = mode;
 		this.child = null;
 		this.next = 0;
 		this.waiting = new Map();
@@ -148,13 +157,11 @@ class Host {
 	}
 
 	_connect(installed) {
-		const child = this.spawn('ssh', sshArgs(this.name, helperCommand(this.helper, 'serve')), { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: sshEnv() });
+		const child = dial({ dir: this.dir, place: this.name, mode: this.mode, helper: this.helper, only: this.mode === 'bulk', log: (s) => this.log(`remote ${this.name}: ${s}`) });
 		this.child = child;
 		this.ready = false;
 		let rest = '';
 		let why = '';
-		child.stdin.on('error', () => {});
-		child.on('error', (e) => { why = e.message; });
 		child.stderr.on('data', (d) => { why = (why + d).slice(-400); });
 		child.stdout.setEncoding('utf8');
 		child.stdout.on('data', (d) => {
@@ -190,12 +197,11 @@ class Host {
 	_install() {
 		this.log(`remote ${this.name}: sending the helper ${this.helper}`);
 		return new Promise((resolve, reject) => {
-			const child = this.spawn('ssh', sshArgs(this.name, installCommand(this.helper, fs.statSync(HOLDER).size)), { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true, env: sshEnv() });
+			const child = spawn('ssh', sshArgs(this.name, installCommand(this.helper, fs.statSync(HOLDER).size)), { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true, env: sshEnv() });
 			let why = '';
 			child.stdin.on('error', () => {});
 			child.stderr.on('data', (d) => { why += d; });
-			child.on('error', reject);
-			child.on('close', (code) => (code ? reject(new Error(`the helper could not be sent (${why.trim()})`)) : resolve()));
+			whenOver(child, (code) => (code ? reject(new Error(`the helper could not be sent (${why.trim()})`)) : resolve()));
 			child.stdin.end(fs.readFileSync(HOLDER));
 		});
 	}
@@ -206,6 +212,18 @@ class Host {
 		this.child = null;
 		if (c) { try { c.stdin.end(); } catch (_) { /* gone */ } }
 	}
+}
+
+const isRecent = (c) => c.lastActivity > Date.now() - RECENT_MS;
+
+// Whether a program that still runs holds this lock.
+function lockedBy(lock) {
+	try {
+		const pid = Number(fs.readFileSync(lock, 'utf8'));
+		if (!pid || Date.now() - fs.statSync(lock).mtimeMs > 30 * 60000) return false;
+		process.kill(pid, 0);
+		return true;
+	} catch (e) { return e.code === 'EPERM'; }
 }
 
 // ── The module ────────────────────────────────────────────────────────────
@@ -226,6 +244,9 @@ class RemotePanel {
 		this.adopted = new WeakSet();
 		this.busy = new Map();
 		this.hosts = new Map();
+		this.kept = new Map();     // host -> how to let its connection go
+		this.readers = new Map();  // chat -> how many of this window read its copy
+		this.freshAt = new Map();  // chat -> when its copy was last up to date
 		this.helper = `holder-${crypto.createHash('sha256').update(fs.readFileSync(HOLDER)).digest('hex').slice(0, 12)}.js`;
 	}
 
@@ -295,8 +316,13 @@ class RemotePanel {
 
 	place(sid) { const c = this.of(sid); return c && placeOf(c.host, c.login); }
 	host(name) {
-		if (!this.hosts.has(name)) this.hosts.set(name, this.d.host ? this.d.host(name) : new Host(name, this.helper, this.d.log));
+		if (!this.hosts.has(name)) this.hosts.set(name, this.d.host ? this.d.host(name) : new Host(name, { helper: this.helper, log: this.d.log, dir: this.d.dir }));
 		return this.hosts.get(name);
+	}
+	// Holds a connection to these hosts open for as long as this window is there.
+	keepConnections(places) {
+		for (const [p, stop] of [...this.kept]) if (!places.includes(p)) { stop(); this.kept.delete(p); }
+		for (const p of places) if (!this.kept.has(p)) this.kept.set(p, keepUp(this.d.dir, p, this.d.log));
 	}
 
 	// ── Claude Code asks ──
@@ -304,6 +330,8 @@ class RemotePanel {
 	uninstall() {
 		if (globalThis.__agentViewRemote === this) delete globalThis.__agentViewRemote;
 		for (const h of this.hosts.values()) h.close();
+		if (this.bulk) for (const h of this.bulk.values()) h.close();
+		this.keepConnections([]);
 	}
 	// Whether the Claude Code that runs in this window has the two places.
 	ready() { return !!globalThis.__agentViewRemoteLoaded; }
@@ -418,12 +446,12 @@ class RemotePanel {
 		const own = this.chatOf.get(tab);
 		if (r.type === 'get_session_request' && this.is(r.sessionId)) {
 			if (!r.before) { this.chatOf.set(tab, r.sessionId); this.unsure.delete(tab); this.seen.add(tab); }
-			return (r.before ? this.older(r.sessionId, r.before) : this.sync(r.sessionId))
-				.catch((err) => this.d.log(`remote: the history of ${r.sessionId} is as old as the copy here: ${err.message}`)).then(async () => {
-					const mirror = new Mirror(this.d.dir, r.sessionId);
-					mirror.startReading();
-					try { return await next(); } finally { mirror.endReading(); }
-				});
+			const stop = this._reads(r.sessionId);
+			const news = r.before ? this.older(r.sessionId, r.before) : this.fresh(r.sessionId);
+			if (!r.before) this._showCopy(tab, e, news);
+			return news
+				.catch((err) => this.d.log(`remote: the history of ${r.sessionId} is as old as the copy here: ${err.message}`))
+				.then(next).finally(stop);
 		}
 		// The panel hides chats that a program started (claude -p) and opens an
 		// empty local chat in their place. On a host they are chats like others.
@@ -444,6 +472,33 @@ class RemotePanel {
 			return Promise.resolve({ type: 'open_file_response' });
 		}
 		return undefined;
+	}
+
+	// The panel can show a history that is not the last word yet: Claude Code
+	// does so with a long local chat. The copy here shows at once this way. The
+	// answer to the request itself follows when the host was asked, and the
+	// panel draws the chat from that one again, so nothing is lost or doubled.
+	_showCopy(tab, e, news) {
+		const r = e.request;
+		if (!r.takesSavedSoFar || typeof tab.readSession !== 'function' || typeof tab.send !== 'function' || !this.hasCopy(r.sessionId)) return;
+		let late = false;
+		const over = () => { late = true; };
+		news.then(over, over);
+		// The copy is there, so this takes less than the way to the host and back.
+		Promise.resolve().then(() => (late ? null : tab.readSession({ ...r, purpose: undefined }))).then((response) => {
+			if (response && !late) tab.send({ type: 'request', channelId: '', requestId: crypto.randomUUID(), request: { type: 'session_so_far', getSessionRequestId: e.requestId, response } });
+		}).catch((err) => this.d.log(`remote: the copy of ${r.sessionId} could not be shown: ${err.message}`));
+	}
+	// The mark that this window reads a copy, for as long as one of its readers
+	// needs it (tools/remote-mirror.js).
+	_reads(sid) {
+		const mirror = new Mirror(this.d.dir, sid);
+		this.readers.set(sid, (this.readers.get(sid) || 0) + 1);
+		mirror.startReading();
+		return () => {
+			const n = this.readers.get(sid) - 1;
+			if (n) this.readers.set(sid, n); else { this.readers.delete(sid); mirror.endReading(); }
+		};
 	}
 
 	// What the host says about models and settings is right for this tab and
@@ -475,23 +530,81 @@ class RemotePanel {
 		return this.busy.get(key);
 	}
 	// Brings the copy here up to what the host has.
-	hasCopy(sid) { const m = new Mirror(this.d.dir, sid).meta(); return !!m && m.file === this.mirrorFile(sid); }
+	hasCopy(sid) { const m = new Mirror(this.d.dir, sid).meta(); return !!m && samePath(m.file, this.mirrorFile(sid)); }
+	// The same, unless that was a moment ago (the click on the row asks before
+	// the panel does).
+	fresh(sid, place) {
+		if (this.hasCopy(sid) && Date.now() - (this.freshAt.get(sid) || 0) < FRESH_MS) return Promise.resolve({ found: true });
+		return this.sync(sid, place);
+	}
 	sync(sid, place = this.place(sid)) {
 		return this._once(sid, async () => {
 			const mirror = new Mirror(this.d.dir, sid);
 			const file = this.mirrorFile(sid);
 			const m = mirror.meta();
 			// A chat that was copied to the host by hand has its original here.
-			if (!m && fs.existsSync(file)) throw Object.assign(new Error('a local chat has the same id'), { code: 'LOCAL_CHAT' });
-			mirror.startReading();
+			if (!mirror.free(file)) throw Object.assign(new Error('a local chat has the same id'), { code: 'LOCAL_CHAT' });
+			const stop = this._reads(sid);
 			try {
-				const r = await this.host(place).call('open', { sid, to: m && m.file === file ? m.to : null });
+				const r = await this.host(place).call('open', { sid, to: m && samePath(m.file, file) ? m.to : null });
 				if (!r.found) return r;
 				if (r.reset) { mirror.begin(file, r); this.d.onRewritten(file); } else if (r.data) mirror.append(r);
+				this.freshAt.set(sid, Date.now());
 				this.d.onChange();
 				return r;
-			} finally { mirror.endReading(); }
+			} finally { stop(); }
 		});
+	}
+	// ── Copies ahead of the opening ──
+	_ahead(sid) { return new Mirror(path.join(this.d.dir, 'ahead'), sid); }
+	// Whether the panel can show this chat before the host has answered. Another
+	// window's copy serves, and so does one that was fetched ahead.
+	copyReady(sid) {
+		if (this.hasCopy(sid)) return true;
+		const file = this.mirrorFile(sid);
+		const own = new Mirror(this.d.dir, sid);
+		if (!own.free(file)) return false; // a local chat
+		try { return own.meta() ? own.takeOver(file) : own.takeOver(file, this._ahead(sid)); } catch (e) { this.d.log(`remote: ${e.message}`); return false; }
+	}
+	// Brings the newest chats of the hosts here in the background, one after the
+	// other, and later what is new in them. One window does it for all.
+	// list: the rows of the hosts ({ sessionId, host, login, lastActivity })
+	async fetchAhead(list) {
+		if (this.fetching) return;
+		this.fetching = true;
+		const dir = path.join(this.d.dir, 'ahead');
+		const lock = path.join(dir, 'lock');
+		try {
+			fs.mkdirSync(dir, { recursive: true });
+			if (lockedBy(lock)) return;
+			fs.writeFileSync(lock, String(process.pid));
+			const count = {};
+			const want = list.filter(isRecent)
+				.sort((a, b) => b.lastActivity - a.lastActivity)
+				.filter((c) => (count[c.host] = (count[c.host] || 0) + 1) <= AHEAD_CHATS);
+			const ids = new Set(want.map((c) => c.sessionId));
+			for (const n of fs.readdirSync(dir)) if (UUID.test(n.slice(0, 36)) && !ids.has(n.slice(0, 36))) { try { fs.unlinkSync(path.join(dir, n)); } catch (_) { /* in use */ } }
+			for (const c of want) {
+				// An opened chat has its own copy.
+				if (new Mirror(this.d.dir, c.sessionId).meta()) continue;
+				const copy = this._ahead(c.sessionId);
+				const m = copy.meta();
+				if (m && m.at === c.lastActivity) continue;
+				const r = await this._bulk(placeOf(c.host, c.login)).call('open', { sid: c.sessionId, to: m ? m.to : null }).catch(() => null);
+				// The connection is not there: the next round tries again.
+				if (!r || !r.found) continue;
+				if (r.reset) copy.begin(path.join(dir, `${c.sessionId}.jsonl`), r); else if (r.data) copy.append(r);
+				copy.note({ at: c.lastActivity });
+			}
+		} catch (e) { this.d.log(`remote: copies ahead: ${e.message}`); } finally {
+			this.fetching = false;
+			try { if (Number(fs.readFileSync(lock, 'utf8')) === process.pid) fs.unlinkSync(lock); } catch (_) { /* another window's */ }
+		}
+	}
+	_bulk(place) {
+		this.bulk = this.bulk || new Map();
+		if (!this.bulk.has(place)) this.bulk.set(place, this.d.host ? this.d.host(place) : new Host(place, { helper: this.helper, log: this.d.log, dir: this.d.dir, mode: 'bulk' }));
+		return this.bulk.get(place);
 	}
 	// The panel wants what stands above this message.
 	older(sid, uuid) {
@@ -541,4 +654,4 @@ class RemotePanel {
 
 const isApplied = (file) => { try { return isPatched(fs.readFileSync(file, 'latin1')); } catch (_) { return false; } };
 
-module.exports = { RemotePanel, Host, patchText, unpatchText, apply, revert, bundles, isApplied, UUID };
+module.exports = { RemotePanel, Host, patchText, unpatchText, apply, revert, bundles, isApplied, isRecent, UUID };

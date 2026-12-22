@@ -1,8 +1,9 @@
 'use strict';
 // Stands in for the claude program in a chat that runs on another machine.
 // The Claude panel starts it like a local claude and talks to it over stdin
-// and stdout; it passes both on to tools/remote-holder.js through ssh and
-// connects again by itself after a drop.
+// and stdout; it passes both on to tools/remote-holder.js through the ssh
+// connection that tools/remote-link.js keeps, and connects again by itself
+// after a drop.
 //
 // AV_REMOTE holds what remotePanel.js says about the chat:
 //   { host, login, sid, holder, holderFile, dir, mirror }
@@ -15,7 +16,8 @@ const path = require('path');
 const { randomUUID } = require('crypto');
 const { spawn } = require('child_process');
 const { Mirror, writeAtomic } = require('./remote-mirror');
-const { sshArgs, sshEnv, helperCommand, installCommand, placeOf, whenOver, NOT_INSTALLED } = require('./remote-ssh');
+const { sshArgs, sshEnv, installCommand, placeOf, whenOver, NOT_INSTALLED } = require('./remote-ssh');
+const { dial } = require('./remote-link');
 
 // Files and servers of this PC: the host has its own.
 const DROP_WITH_VALUE = new Set(['--resume', '--session-id', '--plugin-dir', '--add-dir', '--debug-file', '--mcp-config']);
@@ -103,7 +105,9 @@ function run(chat) {
 	noteLive();
 
 	let ssh = null;
-	let up = false;       // the holder has greeted this connection
+	let up = false;       // this connection takes the lines of the panel
+	let answered = false; // claude has said its first word
+	let held = [];        // pieces of the transcript that wait for the panel to have read
 	let met = false;      // it has greeted this panel at least once
 	let ended = false;
 	let hostRun = null;   // which process of the chat has greeted it
@@ -118,13 +122,16 @@ function run(chat) {
 
 	const connect = () => {
 		retry = null;
-		const child = spawn('ssh', sshArgs(place, helperCommand(chat.holder, 'attach')), { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: sshEnv() });
+		const child = dial({ dir: chat.dir, place, mode: 'attach', helper: chat.holder, log });
 		ssh = child;
+		up = false;
+		held = [];
 		let why = '';
-		child.stdin.on('error', () => {});
-		child.on('error', (e) => { why = e.message; });
 		const m = new Mirror(chat.dir, sid).meta();
 		child.stdin.write(`${JSON.stringify({ sid, panel, args, env, last, upto: m ? m.to : null })}\n`);
+		// Nothing of this panel is over there yet, so its lines need not wait for
+		// the greeting. The host counts them: one that comes again is dropped.
+		if (!met) takeLines(child, () => unread);
 		eachLine(child.stdout, (line) => {
 			// Late words of a connection that was given up; the new one repeats them.
 			if (ssh !== child) return undefined;
@@ -154,12 +161,14 @@ function run(chat) {
 					if (r.response && r.response.response && r.response.response.pid) { r.response.response.pid = process.pid; line = JSON.stringify(r); }
 				} catch (_) { /* passed on as it is */ }
 			}
+			if (!answered && line.includes('"control_response"')) { answered = true; log('answered'); }
 			process.stdout.write(`${line}\n`);
 			return undefined;
 		});
 		child.stderr.on('data', (d) => { why = (why + String(d)).slice(-600); });
 		const greeted = whenOver(child, (code) => {
 			up = false;
+			if (ssh === child) ssh = null; // nothing more goes into this one
 			if (ended) return undefined;
 			log(`connection ended ${code} ${why.trim()}`);
 			// The host has no helper of this version yet.
@@ -174,6 +183,29 @@ function run(chat) {
 			retry = setTimeout(connect, Math.min(15000, 500 * tries));
 			return undefined;
 		});
+	};
+	// What the panel knows is what it reads from the copy right now: the host
+	// hears how far that goes before the first line.
+	const takeLines = (child, open) => {
+		const until = Date.now() + READING_MS;
+		const go = () => {
+			if (ssh !== child || ended) return;
+			const copy = new Mirror(chat.dir, sid);
+			if (copy.isReading() && Date.now() < until) { setTimeout(go, 20); return; }
+			const m = copy.meta();
+			if (m) child.stdin.write(`0\t${JSON.stringify({ __upto: m.to })}\n`);
+			up = true;
+			for (const [c, t] of open()) child.stdin.write(`${c}\t${t}\n`);
+			for (const t of held.splice(0)) keepCopy(t, child);
+		};
+		go();
+	};
+	const keepCopy = (t, child) => {
+		try {
+			const m = new Mirror(chat.dir, t.sid);
+			if (!m.meta() && t.from === 0) m.begin(path.join(path.dirname(chat.mirror), `${t.sid}.jsonl`), { start: 0, to: t.to, data: t.data });
+			else if (!m.append(t) && m.meta()) child.stdin.write(`0\t${JSON.stringify({ __from: { sid: t.sid, to: m.meta().to } })}\n`);
+		} catch (e) { log(`copy of the transcript: ${e.message}`); }
 	};
 	const install = () => {
 		log(`sending the helper to ${chat.host}`);
@@ -203,22 +235,15 @@ function run(chat) {
 			if (other && state.status === 'busy') process.stdout.write(`${JSON.stringify(cutOff(sid, chat.host))}\n`);
 			if (other || !hostRun) last = o.__hello.seq;
 			hostRun = o.__hello.run;
+			const early = !met;
 			met = true;
 			tries = 0;
-			// What the panel knows is what it reads from the copy right now.
-			const until = Date.now() + READING_MS;
-			const go = () => {
-				if (ssh !== child || ended) return;
-				const copy = new Mirror(chat.dir, sid);
-				if (copy.isReading() && Date.now() < until) { setTimeout(go, 50); return; }
-				const m = copy.meta();
-				if (m) child.stdin.write(`0\t${JSON.stringify({ __upto: m.to })}\n`);
+			if (early) return undefined;
+			takeLines(child, () => {
 				const open = unread.filter(([c]) => c > o.__hello.got);
 				if (!o.__hello.got && firstLine && (!open.length || open[0][1] !== firstLine)) open.unshift([(open.length ? open[0][0] : sent + 1) - 0.5, firstLine]);
-				up = true;
-				for (const [c, t] of open) child.stdin.write(`${c}\t${t}\n`);
-			};
-			go();
+				return open;
+			});
 		} else if (o.__taken) {
 			// Another window has the chat now. The next message in this one starts
 			// a new process, which takes it back.
@@ -233,12 +258,7 @@ function run(chat) {
 			state = o.__state;
 			noteLive();
 		} else if (o.__transcript) {
-			const t = o.__transcript;
-			try {
-				const m = new Mirror(chat.dir, t.sid);
-				if (!m.meta() && t.from === 0) m.begin(path.join(path.dirname(chat.mirror), `${t.sid}.jsonl`), { start: 0, to: t.to, data: t.data });
-				else if (!m.append(t) && m.meta()) child.stdin.write(`0\t${JSON.stringify({ __from: { sid: t.sid, to: m.meta().to } })}\n`);
-			} catch (e) { log(`copy of the transcript: ${e.message}`); }
+			if (up) keepCopy(o.__transcript, child); else held.push(o.__transcript);
 		} else if (o.__session) {
 			sid = o.__session.to;
 			// remotePanel.js takes the new id over from here.
@@ -292,9 +312,8 @@ function deliver(file) {
 	let tries = 0;
 	const connect = () => {
 		const m = new Mirror(o.dir, o.sid).meta();
-		const child = spawn('ssh', sshArgs(placeOf(o.host, o.login), helperCommand(o.holder, 'attach')), { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true, env: sshEnv() });
-		child.stdin.on('error', () => {});
-		child.on('error', () => {});
+		const child = dial({ dir: o.dir, place: placeOf(o.host, o.login), mode: 'attach', helper: o.holder, log });
+		child.stderr.resume();
 		const greeted = whenOver(child, () => { tries++; setTimeout(connect, Math.min(15000, 1000 * tries)); });
 		child.stdin.write(`${JSON.stringify({ sid: o.sid, panel: o.panel, courier: true, args: o.args, env: o.env, upto: m ? m.to : null })}\n`);
 		eachLine(child.stdout, (line) => {
