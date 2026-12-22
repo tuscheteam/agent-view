@@ -51,6 +51,7 @@ const os = require('os');
 const crypto = require('crypto');
 const readline = require('readline');
 const check = require('./itemsCheck');
+const { asOwner, placeOf, sshEnv } = require('./tools/remote-ssh');
 
 const VERSION = 1;
 // What one extract run reads. A longer chat goes in several runs of this size,
@@ -1363,9 +1364,9 @@ async function fetchRemote(job, target, spawnImpl) {
 	if (!/^[A-Za-z0-9._@%:\[\]-]+$/.test(String(job.host || '')) || String(job.host).startsWith('-')) return false;
 	const quoted = `'${String(job.rel).replace(/'/g, `'\\''`)}'`;
 	const args = ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'Compression=yes', '--', job.host,
-		`cd ~/.claude/projects 2>/dev/null && cat ${quoted}`];
+		asOwner(placeOf(job.host, job.login), `cd ~/.claude/projects 2>/dev/null && cat ${quoted}`)];
 	fs.mkdirSync(path.dirname(target), { recursive: true });
-	const run = await runProcess({ exe: 'ssh', args, input: '', env: process.env, timeoutMs: FETCH_TIMEOUT_MS, outFile: target, spawnImpl });
+	const run = await runProcess({ exe: 'ssh', args, input: '', env: sshEnv(), timeoutMs: FETCH_TIMEOUT_MS, outFile: target, spawnImpl });
 	if (run.code !== 0) return false;
 	try { return fs.statSync(target).size > 0; } catch (_) { return false; }
 }

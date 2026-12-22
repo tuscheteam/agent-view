@@ -3,7 +3,7 @@
   "displayName": "Agent View",
   "description": "One panel for every Claude Code, Codex and Antigravity chat: live status, model, running subagents and account usage.",
   "publisher": "tuscheteam",
-  "version": "0.16.34",
+  "version": "0.16.35",
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -13,7 +13,8 @@
   ],
   "main": "./extension.js",
   "activationEvents": [
-    "*"
+    "*",
+    "onFileSystem:agent-view-remote"
   ],
   "contributes": {
     "configuration": {
@@ -196,7 +197,13 @@
             "type": "string"
           },
           "default": [],
-          "description": "ssh hosts whose Claude Code chats join this list. A host needs the claude command on PATH and a key-based ssh login. Transcripts are read over ssh once a minute; clicking a row opens a resume session there in a terminal.",
+          "description": "ssh hosts whose Claude Code chats join this list. A host needs the claude command and node on PATH and a key-based ssh login. Transcripts are read over ssh once a minute; clicking a row opens the chat in the Claude panel, and it keeps running on the host when this machine is off.",
+          "scope": "application"
+        },
+        "openEditorsTools.remoteChatsInPanel": {
+          "type": "boolean",
+          "default": true,
+          "description": "Open chats of openEditorsTools.remoteHosts in the Claude panel. Agent View changes two places in Claude Code's extension file for it and copies one helper file to ~/.agent-view on the host. Off, or with a Claude Code version it does not know: a terminal.",
           "scope": "application"
         },
         "openEditorsTools.archive.collectOpenItems": {

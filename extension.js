@@ -3,6 +3,7 @@ const chatsView = require('./chatsView');
 const modelRouter = require('./modelRouter');
 const claudePatch = require('./claudePatch');
 const externalFiles = require('./externalFiles');
+const remoteClaude = require('./remoteClaude');
 
 // Buttons live in the OPEN EDITORS pane header (MenuId.ViewTitle, scoped by the
 // `view` context key each ViewPane sets to its own id). The per-row right-click
@@ -24,6 +25,13 @@ async function forwardCommand(id) {
 function activate(context) {
 	const forward = (id) => () => forwardCommand(id);
 
+	let log = (line) => console.log(`[agent-view] ${line}`);
+	const logLine = (line) => log(line);
+
+	// First of all: Claude Code loads its own file a moment after this, and its
+	// first restored tab may hold a remote chat.
+	let remotePanel = null;
+	try { remotePanel = remoteClaude.register(context, logLine); } catch (err) { console.error('[agent-view] remote chats stay in the terminal', err); }
 
 	context.subscriptions.push(
 		// openEditorsTools.newClaudeChat and .newCodexChat are registered in
@@ -35,9 +43,6 @@ function activate(context) {
 		vscode.commands.registerCommand('openEditorsTools.pin', forward('workbench.action.pinEditor')),
 		vscode.commands.registerCommand('openEditorsTools.unpin', forward('workbench.action.unpinEditor'))
 	);
-
-	let log = (line) => console.log(`[agent-view] ${line}`);
-	const logLine = (line) => log(line);
 
 	// Optional redirect of local file tabs to external OS apps (opt-in).
 	// Registered before bumpActiveEditorToTop so tabs we are closing right away
@@ -87,7 +92,7 @@ function activate(context) {
 
 	// The CHATS tree — per-chat last activity, context size and API-equivalent
 	// cost, read out of Claude Code's own session transcripts.
-	try { ({ log, beforeWindowGoes } = chatsView.register(context)); } catch (err) {
+	try { ({ log, beforeWindowGoes } = chatsView.register(context, remotePanel)); } catch (err) {
 		// Not rethrown: a failed activation gets no deactivate(), and the
 		// router below needs its shutdown to remove the environment entry.
 		console.error('[agent-view] chats panel failed to start', err);

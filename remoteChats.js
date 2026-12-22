@@ -12,6 +12,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
+const { asOwner, placeOf, hostOf, sshEnv } = require('./tools/remote-ssh');
 
 const SSH_TIMEOUT_MS = 20000;
 const INDEX_EVERY_MS = 60000;
@@ -35,30 +36,57 @@ function safeHost(host) {
 	return /^[A-Za-z0-9._@%:\[\]-]+$/.test(text) ? text : null;
 }
 
-function sshArgs(host, command) {
+function sshArgs(place, command) {
 	return [
 		'-o', 'BatchMode=yes',
 		'-o', 'ConnectTimeout=8',
 		'-o', 'StrictHostKeyChecking=accept-new',
+		'-o', 'Compression=yes',
 		'--',
-		host,
-		command,
+		hostOf(place),
+		asOwner(place, command),
 	];
 }
 
 function runSsh(host, command) {
 	return new Promise((resolve) => {
-		execFile('ssh', sshArgs(host, command), { timeout: SSH_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (err, stdout) => {
+		execFile('ssh', sshArgs(host, command), { timeout: SSH_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, windowsHide: true, env: sshEnv() }, (err, stdout) => {
 			if (err) resolve(null);
 			else resolve(String(stdout || ''));
 		});
 	});
 }
 
+// Says apart the list of transcripts and what the helper on the host
+// (tools/remote-holder.js) notes about the chats that run there.
+const RUNS_MARK = '## running';
+// The list came from another user than the ssh login (~/.agent-view/user):
+// the login's own chats are asked for as well.
+const LOGIN_MARK = '## login too';
+const TITLES_AT_ONCE = 40;
+const TITLE_CHARS = 60;
+
+// The name of a chat without a title record (a `claude -p` run has none): its
+// first message, as Claude Code's own list shows it.
+function titleFrom(text) {
+	for (const line of String(text || '').split('\n')) {
+		let rec;
+		try { rec = JSON.parse(line); } catch (_) { continue; }
+		if (!rec || rec.type !== 'user' || rec.isMeta || rec.isSidechain || !rec.message) continue;
+		const c = rec.message.content;
+		const said = typeof c === 'string' ? c : (Array.isArray(c) ? c.filter((x) => x && x.type === 'text').map((x) => x.text).join('\n') : '');
+		const first = said.split('\n').map((l) => l.replace(/^[#>*\s-]+/, '').trim()).find((l) => l && !l.startsWith('<'));
+		if (first) return first.length > TITLE_CHARS ? `${first.slice(0, TITLE_CHARS - 1).trimEnd()}…` : first;
+	}
+	return null;
+}
+const titlesCommand = (rels) => `cd ~/.claude/projects 2>/dev/null && for f in ${rels.map(shellQuote).join(' ')}; do printf '%s %s\\n' '##' "$f"; head -c ${HEAD_BYTES} "$f" | grep -a -m 6 '"type":"user"'; done; true`;
+
 // `find -printf` is GNU find, which every Linux host here has. The shell is
 // quoted once for the remote side, so the node side never sees its quotes.
+// "list" in ~/.agent-view/config.json narrows the folders (tools/remote-holder.js).
 function indexCommand() {
-	return `cd ~/.claude/projects 2>/dev/null && find . -mindepth 2 -maxdepth 2 -name '*.jsonl' -mtime -${WINDOW_DAYS} -printf '%T@|%s|%p\\n' 2>/dev/null | sort -rn | head -80`;
+	return `p=$(sed -n 's/.*"list" *: *"\\([^"]*\\)".*/\\1/p' ~/.agent-view/config.json 2>/dev/null | head -1); cd ~/.claude/projects 2>/dev/null && find . -mindepth 2 -maxdepth 2 -path "./\${p:-*}/*" -name '*.jsonl' -mtime -${WINDOW_DAYS} -printf '%T@|%s|%p\\n' 2>/dev/null | sort -rn | head -80; echo '${RUNS_MARK}'; for f in ~/.agent-view/run/*.json; do [ -f "$f" ] && kill -0 $(sed -n 's/.*"pid":\\([0-9]*\\),.*/\\1/p' "$f") 2>/dev/null && cat "$f" && echo; done; [ -n "$SUDO_USER" ] && echo '${LOGIN_MARK}'; true`;
 }
 
 class RemoteChats {
@@ -75,6 +103,7 @@ class RemoteChats {
 		this.lastIndexAt = 0;
 		this.failures = new Map(); // host -> consecutive failures
 		this.nextTryAt = new Map();
+		this.runs = new Map(); // `${host}:${chat}` -> what its helper says it does
 		this.load();
 	}
 
@@ -89,7 +118,8 @@ class RemoteChats {
 		const out = [];
 		for (const rec of this.cache.values()) {
 			if (!rec.entry || !rec.host) continue;
-			out.push({ ...rec.entry, host: rec.host, sessionId: rec.sessionId, rel: rec.rel, lastActivity: rec.mtime, remote: true });
+			// kind: the program the chat runs in. Claude Code is the only one so far.
+			out.push({ ...rec.entry, title: rec.entry.title || rec.said || null, kind: 'claude', host: rec.host, ...(rec.login ? { login: true } : {}), sessionId: rec.sessionId, rel: rec.rel, lastActivity: rec.mtime, remote: true, run: this.runs.get(`${placeOf(rec.host, rec.login)}:${rec.sessionId}`) || null });
 		}
 		return out;
 	}
@@ -133,7 +163,22 @@ class RemoteChats {
 
 	async refreshHost(host) {
 		const listing = await this.run(host, indexCommand());
-		if (listing === null) {
+		if (listing !== null) {
+			const login = placeOf(host, true);
+			// The day a host gets a user for its chats, those already read here are
+			// the login's.
+			for (const [key, rec] of listing.includes(LOGIN_MARK) ? [...this.cache] : []) {
+				if (!key.startsWith(`${host}:`) || listing.includes(rec.rel)) continue;
+				this.cache.delete(key);
+				this.cache.set(`${login}:${rec.rel}`, { ...rec, login: true });
+			}
+			let changed = await this.refreshPlace(host, listing);
+			const own = listing.includes(LOGIN_MARK) ? await this.run(login, indexCommand()) : '';
+			if (own !== null && (own || [...this.cache.keys()].some((k) => k.startsWith(`${login}:`)))) changed = (await this.refreshPlace(login, own)) || changed;
+			this.failures.set(host, 0);
+			this.nextTryAt.delete(host);
+			return changed;
+		} else {
 			const fails = (this.failures.get(host) || 0) + 1;
 			this.failures.set(host, fails);
 			// A host that is off or unreachable waits, then is tried again; a
@@ -142,21 +187,32 @@ class RemoteChats {
 			this.log(`remote ${host}: unreachable (${fails} in a row), next try in ${Math.min(10, 2 ** (fails - 1))} min`);
 			return false;
 		}
-		this.failures.set(host, 0);
-		this.nextTryAt.delete(host);
+	}
+
+	// The chats of one user on a host.
+	async refreshPlace(place, listing) {
+		const host = hostOf(place);
+		const login = place !== host;
 		const files = [];
-		for (const line of listing.split('\n')) {
+		let changed = false;
+		const [listed, running = ''] = listing.split(`${RUNS_MARK}\n`);
+		const before = JSON.stringify([...this.runs]);
+		for (const key of [...this.runs.keys()]) if (key.startsWith(`${place}:`)) this.runs.delete(key);
+		for (const line of running.split('\n')) {
+			try { const r = JSON.parse(line); this.runs.set(`${place}:${r.current || r.sid}`, { status: r.status, waitingFor: r.waitingFor || null, at: r.at }); } catch (_) { /* being written */ }
+		}
+		if (JSON.stringify([...this.runs]) !== before) changed = true;
+		for (const line of listed.split('\n')) {
 			const [mtime, size, rel] = line.trim().split('|');
 			const at = Number(mtime) * 1000;
 			if (!rel || !Number.isFinite(at)) continue;
-			files.push({ rel, mtime: at, size: Number(size) || 0, key: `${host}:${rel}` });
+			files.push({ rel, mtime: at, size: Number(size) || 0, key: `${place}:${rel}` });
 		}
 		// Forget chats that fell out of the window, so a stale row cannot live
 		// on after its host dropped it.
 		const seen = new Set(files.map((f) => f.key));
-		let changed = false;
 		for (const key of [...this.cache.keys()]) {
-			if (!key.startsWith(`${host}:`)) continue;
+			if (!key.startsWith(`${place}:`)) continue;
 			if (seen.has(key)) continue;
 			this.cache.delete(key);
 			changed = true;
@@ -181,7 +237,7 @@ class RemoteChats {
 			const read = headOnly
 				? `{ head -c ${HEAD_BYTES} ${shellQuote(file.rel)}; echo; echo '${TAIL_MARK}'; tail -c ${TAIL_BYTES} ${shellQuote(file.rel)}; } 2>/dev/null`
 				: `cat ${shellQuote(file.rel)} 2>/dev/null`;
-			const text = await this.run(host, `cd ~/.claude/projects 2>/dev/null && ${read}`);
+			const text = await this.run(place, `cd ~/.claude/projects 2>/dev/null && ${read}`);
 			const entry = text ? await this.parse(host, file, text) : null;
 			if (entry && headOnly) {
 				entry.partial = true;
@@ -190,10 +246,19 @@ class RemoteChats {
 				const tail = text.split(`\n${TAIL_MARK}\n`).pop();
 				if (!tail.split('\n').some((line) => line.endsWith('}') && line.startsWith('{') && line.includes('"type":"assistant"') && line.includes('"model":"'))) entry.model = null;
 			}
-			this.cache.set(file.key, { host, entry, rel: file.rel, mtime: file.mtime, size: file.size, sessionId: path.basename(file.rel, '.jsonl') });
+			this.cache.set(file.key, { host, login, entry, rel: file.rel, mtime: file.mtime, size: file.size, sessionId: path.basename(file.rel, '.jsonl'), said: (this.cache.get(file.key) || {}).said });
 			changed = true;
 		}
-		if (changed) this.save(host);
+		const unnamed = files.map((f) => this.cache.get(f.key)).filter((r) => r && r.entry && !r.entry.title && r.said === undefined).slice(0, TITLES_AT_ONCE);
+		if (unnamed.length) {
+			const text = await this.run(place, titlesCommand(unnamed.map((r) => r.rel)));
+			for (const part of text === null ? [] : `\n${text}`.split('\n## ').slice(1)) {
+				const at = part.indexOf('\n');
+				const rec = unnamed.find((r) => r.rel === part.slice(0, at === -1 ? undefined : at));
+				if (rec) { rec.said = titleFrom(at === -1 ? '' : part.slice(at + 1)); changed = true; }
+			}
+		}
+		if (changed) this.save(place);
 		return changed;
 	}
 
@@ -222,8 +287,8 @@ class RemoteChats {
 
 	// The cache survives a reload: without it the panel starts empty and
 	// fills six chats a minute.
-	cacheFile(host) {
-		return path.join(this.dir, host, 'index.json');
+	cacheFile(place) {
+		return path.join(this.dir, hostOf(place), place === hostOf(place) ? 'index.json' : 'index-login.json');
 	}
 
 	load() {
@@ -231,27 +296,30 @@ class RemoteChats {
 		for (const host of this.hosts()) {
 			if (this.loaded.has(host)) continue;
 			this.loaded.add(host);
-			let parsed;
-			try { parsed = JSON.parse(fs.readFileSync(this.cacheFile(host), 'utf8')); } catch (_) { continue; }
-			for (const [rel, rec] of Object.entries(parsed || {})) {
-				if (!rec || !rec.mtime) continue;
-				this.cache.set(`${host}:${rel}`, { host, entry: rec.entry || null, rel, mtime: rec.mtime, size: rec.size || 0, sessionId: rec.sessionId || path.basename(rel, '.jsonl') });
+			for (const login of [false, true]) {
+				const place = placeOf(host, login);
+				let parsed;
+				try { parsed = JSON.parse(fs.readFileSync(this.cacheFile(place), 'utf8')); } catch (_) { continue; }
+				for (const [rel, rec] of Object.entries(parsed || {})) {
+					if (!rec || !rec.mtime) continue;
+					this.cache.set(`${place}:${rel}`, { host, login, entry: rec.entry || null, rel, mtime: rec.mtime, size: rec.size || 0, sessionId: rec.sessionId || path.basename(rel, '.jsonl'), said: rec.said });
+				}
 			}
 		}
 	}
 
-	save(host) {
+	save(place) {
 		const out = {};
-		const prefix = `${host}:`;
+		const prefix = `${place}:`;
 		for (const [key, rec] of this.cache) {
 			if (key.slice(0, prefix.length) !== prefix) continue;
-			out[key.slice(prefix.length)] = { entry: rec.entry, mtime: rec.mtime, size: rec.size, sessionId: rec.sessionId };
+			out[key.slice(prefix.length)] = { entry: rec.entry, mtime: rec.mtime, size: rec.size, sessionId: rec.sessionId, said: rec.said };
 		}
 		try {
-			fs.mkdirSync(path.dirname(this.cacheFile(host)), { recursive: true });
-			const tmp = `${this.cacheFile(host)}.${process.pid}.tmp`;
+			fs.mkdirSync(path.dirname(this.cacheFile(place)), { recursive: true });
+			const tmp = `${this.cacheFile(place)}.${process.pid}.tmp`;
 			fs.writeFileSync(tmp, JSON.stringify(out));
-			fs.renameSync(tmp, this.cacheFile(host));
+			fs.renameSync(tmp, this.cacheFile(place));
 		} catch (_) { /* the memory cache still serves this window */ }
 	}
 }
@@ -269,4 +337,4 @@ function renameCommand(rel, name, sessionId) {
 	return `cd ~/.claude/projects 2>/dev/null && printf '%s\\n' ${shellQuote(line)} >> ${shellQuote(rel)}`;
 }
 
-module.exports = { RemoteChats, shellQuote, renameCommand };
+module.exports = { RemoteChats, indexCommand, shellQuote, renameCommand, titleFrom };

@@ -1104,6 +1104,59 @@ continue it.
 
 - **Tests.** `tests/reloadresumetest.js`.
 
+### Remote chats in the Claude panel (0.16.35)
+
+The panel starts one claude process per chat and talks to it in JSON lines over
+stdin and stdout. For a chat on a host that process is `tools/remote-wrapper.js`
+instead. It sends the lines through ssh to `tools/remote-holder.js` on the host,
+and the holder owns the real claude process.
+
+- `remotePanel.js` changes two places in Claude Code's `extension.js` (`patchText`):
+  where it answers a request of its webview and where it picks the program of a
+  chat. Both ask `globalThis.__agentViewRemote` first and go on as always on
+  `undefined`. `remoteClaude.js` makes the change at activation. Agent View (`*`)
+  starts before Claude Code (`onStartupFinished`), so one reload is enough, also
+  after an update of Claude Code.
+- `claudeProcessWrapper`, Claude Code's own setting, holds for all chats of the
+  window and switches features off for local ones, so it was no way to do this.
+- The panel reads history from `~/.claude/projects/<window folder>/<chat>.jsonl`.
+  A remote chat has a copy there (`tools/remote-mirror.js`): the last 6 MB first,
+  older pieces when the panel asks for older messages.
+- A tab can start its process before its first request, and Claude Code starts
+  processes that belong to no tab. `_meet` gives a new remote chat only to an
+  unseen object with a `panelTab`. A tab whose next word names a local chat gives
+  it back, and a tab that switches to a local chat is a local tab again (`_leave`).
+- Each wrapper has an id of its own and numbers its lines. The holder counts them
+  per wrapper, so a message arrives once after a drop. A wrapper that another
+  window displaces hears `__taken` and ends. A message that a closing tab still
+  owes goes over with a detached `remote-wrapper.js deliver`.
+- The panel can start the process while it still reads the history. The wrapper
+  waits for that (`Mirror.isReading`) before it says how far the copy went, and
+  the holder sends only what came after it.
+- After `/clear` the holder listens under the new id, so the old chat can run
+  again beside it.
+- An empty tab comes back after a reload with its title alone, so the title of a
+  new remote chat names the host.
+- `resolve_session_request` leaves out chats that a program started
+  (`entrypoint: sdk-cli`), and the panel then opens an empty local chat. For
+  remote chats `includeProgrammaticSessions` is true during that request.
+- The panel lends model lists and settings of one tab to the next and keeps them
+  for the next window. `_adopt` stops that for remote tabs.
+- Claude Code can ask the program around it for a login token
+  (`oauth_token_refresh`, `host_auth_token_refresh`). The panel would answer with
+  the token of this PC. The wrapper refuses such a request, and `envForHost` does
+  not pass on the variables that announce it.
+- `/model x` in a chat writes the default of the Linux user, and with it that of
+  every job there. The holder puts `model`, `effortLevel` and `fastMode` back after
+  the turn (`keepSettings`).
+- The holder answers requests that only the window can answer with an error after
+  a minute without a window, so a turn does not hang.
+- An ssh child on Windows can end without a `close` event. `whenOver` also listens
+  to `exit` and `error` and gives up on a connection that says nothing for 45 s.
+- A host user in `~/.agent-view/user` gives two lists: that user's chats and those
+  of the ssh login. A place `host#login` in the code means the login's own.
+- "Chats go on after a window reload" leaves remote chats out: they never stopped.
+
 ## Most-recent-first ordering
 
 `openEditorsTools.recentFirst` (default `false`) slides the editor you just activated to

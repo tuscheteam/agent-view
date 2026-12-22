@@ -8,6 +8,7 @@ const { promisify } = require('util');
 const execFileAsync = promisify(require('child_process').execFile);
 const { UsageCache, watchCredentials } = require('./usage');
 const { RemoteChats, shellQuote, renameCommand } = require('./remoteChats');
+const { asOwner, placeOf } = require('./tools/remote-ssh');
 const { writePins, fingerprintOfText } = require('./modelPins');
 const { resolveAliasedModel } = require('./router');
 const restyle = require('./restyle');
@@ -931,7 +932,7 @@ function liveBackgroundTasks(data, processStartedAt, now = Date.now(), ctx = {})
 	return data.backgroundTasks.filter((t) => t.startedAt >= processStartedAt
 		&& (t.persistent || now - t.startedAt < BG_TASK_MAX_AGE_MS)
 		&& (!t.until || now < t.until)
-		&& (t.kind !== 'shell' || shellTaskRunning(t, data.sessionId, ctx.pid)));
+		&& (t.kind !== 'shell' || !!remoteOf(data.sessionId) || shellTaskRunning(t, data.sessionId, ctx.pid)));
 }
 
 // ── Subagents ──────────────────────────────────────────────────────────────
@@ -1265,6 +1266,11 @@ function subagentsFor(projectDir, sessionId, now = Date.now()) {
 	};
 }
 
+// The chats of this list that run on another machine (remotePanel.js); null
+// without a host in openEditorsTools.remoteHosts.
+let remotePanel = null;
+const remoteOf = (sessionId) => (remotePanel && sessionId ? remotePanel.of(sessionId) : null);
+
 // A session writes ~/.claude/sessions/<pid>.json while its process is alive.
 // Needed because an unanswered tool_use also survives a crashed or closed
 // chat, which would otherwise read as "running" forever. Maps session id to
@@ -1318,6 +1324,16 @@ function liveSessionIds() {
 		} catch (_) { /* being written right now */ }
 	}
 	for (const id of fromVscode) ids.foreign.delete(id);
+	// A chat on another machine that is open in a panel here: the same facts,
+	// noted by the program that stands in for its process.
+	ids.remote = new Set();
+	for (const rec of remotePanel ? remotePanel.live() : []) {
+		if (ids.has(rec.sessionId)) continue;
+		ids.remote.add(rec.sessionId);
+		ids.set(rec.sessionId, Number(rec.startedAt) || 0);
+		ids.pid.set(rec.sessionId, Number(rec.pid));
+		if (rec.status) ids.status.set(rec.sessionId, { status: rec.status, waitingFor: rec.waitingFor || null, at: Number(rec.statusUpdatedAt) || 0 });
+	}
 	return ids;
 }
 
@@ -1485,7 +1501,40 @@ async function waitForNewSession(beforeIds, name, startedAt, { waitMs = NEW_CHAT
 // window puts a name into the setting while this chat starts. A lock that
 // stays taken for 30 s is ignored: the chat opens anyway.
 const HAND_HOLD_MS = 6000;
+// A chat on another machine: in the panel, or in a terminal while Claude Code
+// lacks what remotePanel.js needs from it.
+const remoteInPanel = () => !!remotePanel && remotePanel.wanted() && remotePanel.ready();
+function openRemoteTerminal(host, label, command, login = false) {
+	const terminal = vscode.window.createTerminal({ name: `${host}${label}`, shellPath: 'ssh', shellArgs: ['-t', host, asOwner(placeOf(host, login), `export IS_SANDBOX=1; ${command}`)] });
+	terminal.show();
+}
+async function openRemoteChat(host, sessionId, cwd = null, login = false) {
+	const inTerminal = () => {
+		// cd first: resume is scoped to the directory the chat ran in.
+		openRemoteTerminal(host, ` · ${String(sessionId).slice(0, 8)}`, `${cwd ? `cd ${shellQuote(String(cwd))} && ` : ''}claude --resume ${shellQuote(String(sessionId))}`, login);
+	};
+	if (!remoteInPanel()) return inTerminal();
+	// Claude Code opens an empty local chat for an id without a transcript here,
+	// so the copy comes first.
+	if (!remotePanel.hasCopy(sessionId)) {
+		const r = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `Loading the chat from ${host}…` }, () => remotePanel.sync(sessionId, placeOf(host, login)))
+			.catch((err) => { if (err.code === 'LOCAL_CHAT') return null; throw err; });
+		// The panel would open the local chat with this id.
+		if (!r) return inTerminal();
+		if (!r.found) throw new Error('its transcript is no longer there');
+		if (r.heldElsewhere && !r.running) {
+			const pick = await vscode.window.showWarningMessage(`This chat is open in a terminal on ${host} (process ${r.heldElsewhere.pid}). It opens in the panel once it has ended there.`, 'Open in Terminal');
+			return pick ? inTerminal() : undefined;
+		}
+	}
+	remotePanel.add(sessionId, host, 'claude', login);
+	const column = claudeColumn();
+	if (column !== null) await focusGroup(column);
+	return vscode.commands.executeCommand('claude-vscode.editor.open', sessionId);
+}
 async function openClaudeChatByHand(...args) {
+	const remote = remoteOf(args[0]);
+	if (remote) return openRemoteChat(remote.host, args[0], null, !!remote.login);
 	const lockFile = agentRequests.launchLockFileIn(claudeConfigDir());
 	let release = null;
 	if (process.env.AGENT_VIEW_AGENT_REQUESTS !== 'off') {
@@ -1985,6 +2034,8 @@ function rowModelOf(data, liveStart, defaultModel) {
 	const now = currentModelOf(data, liveStart, defaultModel);
 	if (!data) return now;
 	const picked = (data.pickedAt || 0) > (data.modelAt || 0) ? data.pickedModel : null;
+	// Another machine has its own default, and a chat there keeps its model.
+	if (now.reason === 'restarted' && remoteOf(data.sessionId)) return { model: picked || data.model, reason: 'reply' };
 	if (now.reason === 'restarted') {
 		const last = picked || data.model;
 		if (isRoutedModel(last) && vscode.workspace.getConfiguration('openEditorsTools').get('modelRouter.enabled', false)) return { model: last, reason: 'pinned' };
@@ -4064,10 +4115,12 @@ function notifyToolItems() {
 }
 
 // The key a chat keeps across renders and restarts. A session id is stable;
-// a tab's position is not, so the key never comes from the tab.
+// a tab's position is not, so the key never comes from the tab. `host` is on
+// a row whose chat runs on another machine: its key is the one of its row
+// before it was opened here.
 function chatRowKey(row) {
 	if (!row) return null;
-	if ((row.kind === 'claude' || row.kind === 'claude-closed') && row.data && row.data.sessionId) return `claude:${row.data.sessionId}`;
+	if ((row.kind === 'claude' || row.kind === 'claude-closed') && row.data && row.data.sessionId) return row.host ? `remote:${row.host}:${row.data.sessionId}` : `claude:${row.data.sessionId}`;
 	if (row.kind === 'antigravity' && row.conversationId) return `antigravity:${row.conversationId}`;
 	if (row.conversationId) return `codex:${row.conversationId}`;
 	if (row.kind === 'remote' && row.data) return `remote:${row.data.host}:${row.data.sessionId}`;
@@ -4264,7 +4317,7 @@ class ChatsProvider {
 		const known = [];
 		for (const row of rows) {
 			if (row.kind !== 'claude' && row.kind !== 'claude-closed') continue;
-			if (!row.data || !row.data.sessionId) continue;
+			if (!row.data || !row.data.sessionId || remoteOf(row.data.sessionId)) continue;
 			// A /model pick is an explicit choice and arrives before the reply
 			// that would otherwise overwrite it.
 			const picked = row.data.pickedModel && row.data.pickedAt > row.data.modelAt ? row.data.pickedModel : null;
@@ -4555,7 +4608,8 @@ class ChatsProvider {
 		const statedSide = claudeState.sidePanelSession && live.has(claudeState.sidePanelSession) ? claudeState.sidePanelSession : null;
 		const sideHeld = new Set();
 		if (statedSide) sideHeld.add(statedSide);
-		const DEFAULT_TAB_LABEL = /^claude code$/i;
+		// "Claude Code (host)": a new chat on another machine (remotePanel.js).
+		const DEFAULT_TAB_LABEL = /^claude code( \([^)]+\))?$/i;
 
 		// Which transcript each tab shows. Claude Code's saved session for the
 		// tab's title comes first when that transcript carries the title (two
@@ -4656,6 +4710,8 @@ class ChatsProvider {
 		for (const r of resolved) {
 			if (r.data || !r.isDefault) continue;
 			r.data = this.index.unclaimedSince(untitledCutoff, claimed, live, { untitledOnly: true, exclude: sideHeld });
+			// The tab of a new chat on another machine says so in its label.
+			if (r.data && !!remoteOf(r.data.sessionId) !== r.key.endsWith(')')) r.data = null;
 		}
 
 		// The one chat you are actually looking at right now, if any.
@@ -4868,6 +4924,21 @@ class ChatsProvider {
 		if (agyHidden.length) rows.push({ kind: 'antigravity-hidden', count: agyHidden.length, entries: agyHidden, days: agyDays });
 		this.hasRunningSubagents = this.hasRunningSubagents || rows.some((r) => r.kind === 'antigravity' && r.subs && r.subs.length);
 		this.hasRunningAntigravity = rows.some((r) => r.kind === 'antigravity' && (r.state === 'running' || r.state === 'question'));
+		// One row for a chat on another machine: that of its tab or its running
+		// panel, else the one from the host's own list, which knows more than
+		// the copy of the transcript here.
+		const remoteEntries = this.remote ? this.remote.entries() : [];
+		const onHost = new Map(remoteEntries.map((e) => [e.sessionId, e]));
+		// Goes on without a window: its helper on the host says what it does.
+		const stateThere = (e) => (e && e.run && e.run.status === 'busy' ? 'running' : e && e.run && e.run.status === 'waiting' ? 'question' : undefined);
+		for (const r of rows) {
+			const chat = (r.kind === 'claude' || r.kind === 'claude-closed') && r.data ? remoteOf(r.data.sessionId) : null;
+			if (!chat) continue;
+			r.host = chat.host;
+			// A tab that was not looked at since the window started has no process.
+			if (r.kind === 'claude' && !live.has(r.data.sessionId)) r.state = stateThere(onHost.get(r.data.sessionId)) || r.state;
+		}
+		for (let i = rows.length - 1; i >= 0; i--) if (rows[i].host && rows[i].kind === 'claude-closed' && !rows[i].live && onHost.has(rows[i].data.sessionId)) rows.splice(i, 1);
 		// Handed to the decorations further down, with the chats whose given
 		// name is quiet (isQuietName).
 		const decorationPairs = rows.map((r) => (r.kind === 'antigravity'
@@ -4880,9 +4951,12 @@ class ChatsProvider {
 		if (this.remote) {
 			this.remote.tick();
 			const remoteCutoff = hours > 0 ? Date.now() - hours * 3600000 : 0;
-			for (const entry of this.remote.entries()) {
-				if (entry.lastActivity < remoteCutoff) continue;
-				rows.push({ kind: 'remote', data: entry });
+			const shown = new Set(rows.filter((r) => r.host).map((r) => r.data.sessionId));
+			for (const entry of remoteEntries) {
+				if (entry.lastActivity < remoteCutoff || shown.has(entry.sessionId)) continue;
+				const state = stateThere(entry);
+				rows.push({ kind: 'remote', data: entry, state });
+				if (state) decorationPairs.push([entry.sessionId, state]);
 			}
 		}
 
@@ -4980,7 +5054,7 @@ class ChatsProvider {
 		// not, with or without a master chat. The decorations are keyed by
 		// session id for Claude chats and by the row key for Antigravity chats.
 		const muted = new Set(keyed.filter((k) => k.key && isQuietName(k.item.givenName))
-			.map((k) => (k.key.startsWith('claude:') ? k.key.slice('claude:'.length) : k.key)));
+			.map((k) => (k.key.startsWith('antigravity:') ? k.key : rowIdOf(k.row) || k.key)));
 		this.decorations.replace(decorationPairs, muted);
 		const placed = new Set();
 		// What archived chats left open sits above the chats of its section (only
@@ -5208,6 +5282,7 @@ class ChatsProvider {
 		item.contextValue = 'remoteChat';
 		// The rename command needs the row's own record, not the item.
 		item.remoteRow = data;
+		if (row.state) item.resourceUri = uriFor(data.sessionId);
 		// data.kind names the program; only Claude Code runs remotely so far.
 		const antigravity = data.kind === 'antigravity';
 		item.iconPath = this.remoteIcons[antigravity ? 'antigravity' : 'claude'];
@@ -5227,25 +5302,26 @@ class ChatsProvider {
 			md.appendMarkdown(`| Context | ${formatTokens(data.contextTokens)} |\n`);
 			md.appendMarkdown(`| Cost | ${formatCost(data.cost)} |\n`);
 		}
-		md.appendMarkdown(`\n_Click to continue this chat in a terminal on ${data.host}._`);
+		md.appendMarkdown(`\n_Click to continue this chat${remoteInPanel() ? '' : ` in a terminal on ${data.host}`}._`);
 		item.tooltip = md;
 		item.command = {
 			command: 'openEditorsTools.openRemoteChat',
 			title: 'Continue on the host',
-			arguments: [data.host, data.sessionId, data.cwd],
+			arguments: [data.host, data.sessionId, data.cwd, !!data.login],
 		};
 		return item;
 	}
 
 	_closedClaudeItem(data, live = false, inSidePanel = false, model = data.model) {
-		const stored = chatNames.get(`claude:${data.sessionId}`);
+		const host = (remoteOf(data.sessionId) || {}).host;
+		const stored = host ? remoteNames.get(host, data.sessionId) : chatNames.get(`claude:${data.sessionId}`);
 		const item = new vscode.TreeItem(namedLabel(stored, data, data.title), vscode.TreeItemCollapsibleState.None);
 		item.givenName = data.customTitle || stored || null;
 		item.id = `closed:${data.sessionId}`;
 		item.chatData = data;
 		// The logo, open or closed — a row says which agent it is before it
 		// says how old it is; the hover text carries the state.
-		item.iconPath = this.icon;
+		item.iconPath = host ? this.remoteIcons.claude : this.icon;
 		item.contextValue = 'closedClaudeChat';
 		item.description = claudeModelName(model) || '';
 		item.tooltip = inSidePanel
@@ -5579,7 +5655,7 @@ class ChatsProvider {
 		const collapse = hasSubs
 			? vscode.TreeItemCollapsibleState.Collapsed
 			: vscode.TreeItemCollapsibleState.None;
-		const given = chatNames.get(chatRowKey(row));
+		const given = row.host ? remoteNames.get(row.host, data.sessionId) : chatNames.get(chatRowKey(row));
 		const item = new vscode.TreeItem(namedLabel(given, data, tab.label), collapse);
 		item.givenName = (data && data.customTitle) || given || null;
 		item.id = `chat:${data ? data.sessionId : `${groupIndex}:${tabIndex}`}`;
@@ -5680,7 +5756,9 @@ class ChatsProvider {
 		// a window reload restarted runs the global default again (Claude Code
 		// keeps no model per chat), and its logo must not promise DeepSeek.
 		const current = row.current || { model: data && data.model, reason: 'reply' };
-		item.iconPath = /^deepseek\//i.test(String(current.model || '')) ? this.deepseekIcon : this.icon;
+		item.iconPath = /^deepseek\//i.test(String(current.model || '')) ? this.deepseekIcon
+			// The tab of a new chat on another machine says so in its label.
+			: (data ? remoteOf(data.sessionId) : /^claude code \(/i.test(tab.label)) ? this.remoteIcons.claude : this.icon;
 		item.contextValue = 'claudeChat';
 		// Carries the status decoration; nothing on disk is behind this URI.
 		if (data && data.sessionId) item.resourceUri = uriFor(data.sessionId);
@@ -5732,6 +5810,7 @@ class ChatsProvider {
 		// the same model in two spellings.
 		const routed = (m) => String(m || '').includes('/');
 		const switchedKind = data.model && (restarted || (row.current && row.current.reason === 'picked')) && routed(data.model) !== routed(nowModel);
+		if (remoteOf(data.sessionId)) md.appendMarkdown(`| Host | ${remoteOf(data.sessionId).host} |\n`);
 		if (switchedKind) md.appendMarkdown(`| Last reply | \`${data.model}\` |\n`);
 		if (working) md.appendMarkdown(`| Working now | ${working} |\n`);
 		if (row.inSide) md.appendMarkdown(`| Place | side panel |\n`);
@@ -5799,10 +5878,11 @@ async function gatherOnce(context) {
 	try { await gatherViews(); } catch (_) { /* layout commands are best effort */ }
 }
 
-function register(context) {
+function register(context, remote = null) {
 	firstRun(context);
 	gatherOnce(context);
 	const index = new TranscriptIndex();
+	remotePanel = remote;
 	// Where a reload picks up: the parse cache from the last window.
 	if (context.globalStorageUri && context.globalStorageUri.fsPath) index.setStateFile(path.join(context.globalStorageUri.fsPath, 'parse-cache.json'));
 	transcriptIndex = index;
@@ -5856,7 +5936,15 @@ function register(context) {
 		dir: path.join((context.globalStorageUri && context.globalStorageUri.fsPath) || os.tmpdir(), 'agent-view-remote'),
 		readTranscript,
 		log,
-		onChange: () => provider.refresh(),
+		onChange: () => {
+			// The day a host gets a user for its chats, those opened before are the
+			// login's.
+			for (const e of remotePanel ? provider.remote.entries() : []) {
+				const known = e.login && remotePanel.of(e.sessionId);
+				if (known && known.host === e.host && !known.login) remotePanel.add(e.sessionId, e.host, known.kind, true);
+			}
+			provider.refresh();
+		},
 	});
 	provider.log = log;
 	provider.antigravity.log = log;
@@ -5866,6 +5954,26 @@ function register(context) {
 		context.globalState.update(AGY_MODEL_LABELS_KEY, labels);
 		provider.refresh();
 	};
+	if (remotePanel) {
+		remotePanel.takeMoved();
+		remotePanel.d.onChange = () => { remotePanel.takeMoved(); provider.refresh(); };
+		// Older messages went in front of the copy: what was read of it so far
+		// counts from the wrong place.
+		remotePanel.d.onRewritten = (file) => { index.byFile.delete(file); index.states.delete(file); };
+		// A Claude Code that started without the change takes the copy of a remote
+		// chat for a local one, when it restores its tab. That process ends before
+		// anybody writes in it; extension.js asks for the reload.
+		let rounds = 0;
+		const watch = setInterval(() => {
+			if (remotePanel.ready()) { clearInterval(watch); return; }
+			// A tab that nobody has looked at yet starts its process later.
+			if (++rounds > 60 && rounds % 3) return;
+			for (const r of sessionRecords()) {
+				if (remoteOf(r.sessionId)) endClaudeProcess(r.sessionId).then((how) => log(`remote chats: a local process on the copy of ${r.sessionId.slice(0, 8)}: ${how}`), () => {});
+			}
+		}, 2000);
+		context.subscriptions.push({ dispose: () => clearInterval(watch) });
+	}
 	// One cache feeds the bars; it repaints them itself whenever a lookup lands.
 	const usage = new UsageCache(() => { usageView.render(); if (!usageView.isVisible()) leaderboardView.render(); accountsView.render(); }, log);
 	// Accounts panel (opt-in). While an added account is in use, the Claude
@@ -6297,20 +6405,49 @@ function register(context) {
 			if (!picked) return;
 			host = picked.host;
 		}
+		const inPanel = remoteInPanel();
 		const sessionId = crypto.randomUUID();
 		if (sectionId && sectionStore.byId(sectionId)) {
 			sectionStore.assign(`remote:${host}:${sessionId}`, sectionId);
 			log(`section: assigned new remote chat ${host}:${sessionId} to ${sectionId}`);
 		}
-		const remoteCmd = `export IS_SANDBOX=1; claude --session-id ${shellQuote(sessionId)}`;
+		if (inPanel) {
+			await serializeLaunch(async () => {
+				const beforeTabs = new Set(claudeTabs().map((t) => t.tab));
+				const column = claudeColumn();
+				if (column !== null) await focusGroup(column);
+				// Only now: a chat that opens before this one is not meant.
+				remotePanel.expectNew(host, sessionId);
+				try {
+					await vscode.commands.executeCommand('claude-vscode.editor.open');
+				} catch (err) {
+					remotePanel.tookNew(sessionId);
+					vscode.window.showErrorMessage(`Could not open a new chat on ${host}: ${err.message}`);
+					return;
+				}
+				const tab = await waitNewTab(claudeTabs, beforeTabs);
+				for (let i = 0; i < 25 && remotePanel.taken !== sessionId; i++) await sleep(200);
+				if (remotePanel.tookNew(sessionId)) { if (tab) boundTabs.set(tab, sessionId); return; }
+				// Never a local chat where a remote one was asked for.
+				if (tab) await vscode.window.tabGroups.close(tab);
+				log(`remote ${host}: Claude Code's new tab did not ask where to run, so the chat opens in a terminal`);
+				openRemoteTerminal(host, ` · ${sessionId.slice(0, 8)}`, `claude --session-id ${shellQuote(sessionId)}`);
+			});
+			provider.refresh();
+			return;
+		}
 		const sec = sectionId ? sectionStore.byId(sectionId) : null;
-		const terminal = vscode.window.createTerminal({
-			name: `${host}${sec ? ` · ${sec.name}` : ''} · ${sessionId.slice(0, 8)}`,
-			shellPath: 'ssh',
-			shellArgs: ['-t', host, remoteCmd],
-		});
-		terminal.show();
+		openRemoteTerminal(host, `${sec ? ` · ${sec.name}` : ''} · ${sessionId.slice(0, 8)}`, `claude --session-id ${shellQuote(sessionId)}`);
 		provider.refresh();
+	};
+	// The row of a chat on another machine, as the stores for it want it: the
+	// row of the host's list, or that of its tab here.
+	const remoteRowOf = (row) => {
+		if (!row || !row.data) return null;
+		if (row.kind === 'remote') return row.data;
+		if (!row.host) return null;
+		const known = provider.remote && provider.remote.entries().find((e) => e.host === row.host && e.sessionId === row.data.sessionId);
+		return known || { host: row.host, sessionId: row.data.sessionId, login: !!(remoteOf(row.data.sessionId) || {}).login };
 	};
 
 	// One rename for every row: a chat here, a Codex thread, an Antigravity
@@ -6320,8 +6457,11 @@ function register(context) {
 	const applyRename = ({ key, remote, data }, trimmed) => {
 		if (remote) {
 			remoteNames.set(remote.host, remote.sessionId, trimmed || null);
-			if (trimmed && remote.rel && provider.remote) {
-				provider.remote.run(remote.host, renameCommand(remote.rel, trimmed, remote.sessionId))
+			// A chat with a copy here shows its new name when the copy has it.
+			if (trimmed && remotePanel && remotePanel.of(remote.sessionId)) {
+				remotePanel.rename(remote.sessionId, trimmed).catch((err) => log(`remote ${remote.host}: could not save the new name there: ${err.message}`));
+			} else if (trimmed && remote.rel && provider.remote) {
+				provider.remote.run(placeOf(remote.host, remote.login), renameCommand(remote.rel, trimmed, remote.sessionId))
 					.then((out) => { if (out === null) log(`remote ${remote.host}: could not save the new name there`); })
 					.catch(() => {});
 			}
@@ -6387,12 +6527,13 @@ function register(context) {
 			key: x.key, name: labelText(x.label), sectionId, section: sectionName(sectionId), scope: archiveScope(),
 			archivedAt: Number.isFinite(at) ? at : Date.now(), readDirs: folders, ...(memoryDir ? { memoryDir } : {}),
 		};
+		const onHost = remoteRowOf(row);
+		if (onHost && onHost.rel) return { ...job, kind: 'remote', host: onHost.host, ...(onHost.login ? { login: true } : {}), rel: onHost.rel };
 		if (isClaude) {
 			if (!data.file) return null;
 			// Claude's notes for the project sit beside its transcripts.
 			return { ...job, kind: 'claude', file: data.file, readDirs: [...folders, path.join(path.dirname(data.file), 'memory')] };
 		}
-		if (row.kind === 'remote') return data.host && data.rel ? { ...job, kind: 'remote', host: data.host, rel: data.rel } : null;
 		if (row.kind === 'antigravity') {
 			return row.conversationId ? { ...job, kind: 'antigravity', file: path.join(antigravityDir(), 'brain', row.conversationId, '.system_generated', 'logs', 'transcript.jsonl') } : null;
 		}
@@ -6448,6 +6589,11 @@ function register(context) {
 	const archiveChats = (keys, entries) => {
 		for (const key of keys) archivedChats.add(key);
 		const queued = collectOpenItemsOn() ? queueForOpenItems(entries) : 0;
+		// A chat on another machine runs on without a window: archiving ends it.
+		for (const x of entries) {
+			const r = remoteRowOf(x && x.row);
+			if (r && remotePanel && remotePanel.of(r.sessionId)) remotePanel.end(r.sessionId).then((ended) => { if (ended) log(`archive: ended ${r.sessionId.slice(0, 8)} on ${r.host}`); }, (err) => log(`archive: could not end the chat on ${r.host}: ${err.message}`));
+		}
 		provider.refresh();
 		return queued;
 	};
@@ -6937,9 +7083,23 @@ function register(context) {
 			if (text) {
 				try { forkHookReady(); } catch (err) { hookError = err.message; }
 			}
+			// The fork of a chat on another machine runs there too.
+			if (x.row.host && text) throw new Error('a chat on another machine can be forked, but its fork takes no first message');
 			chatFork.sweepForkMessages(claudeConfigDir());
 			const forked = await chatFork.forkClaudeTranscript({ srcFile: data.file, name: forkNameText, cut: working });
 			const sessionId = forked.sessionId;
+			if (x.row.host) {
+				try { await remotePanel.takeFork(data.sessionId, sessionId); } catch (err) {
+					try { fs.unlinkSync(remotePanel.mirrorFile(sessionId)); } catch (_) { /* not written */ }
+					throw err;
+				}
+				if (sectionId) sectionStore.assign(`remote:${x.row.host}:${sessionId}`, sectionId);
+				remoteNames.set(x.row.host, sessionId, forkNameText);
+				log(`fork: "${from}" -> "${forkNameText}" as ${sessionId} on ${x.row.host}`);
+				await openRemoteChat(x.row.host, sessionId, null, !!(remoteOf(sessionId) || {}).login);
+				provider.refresh();
+				return { kind: 'claude', id: sessionId, sessionId, name: forkNameText, from, section: sectionName(sectionId), address: null, cut: forked.cut, started: false, messageError: null };
+			}
 			const key = `claude:${sessionId}`;
 			chatNames.set(key, forkNameText);
 			if (sectionId) sectionStore.assign(key, sectionId);
@@ -7176,7 +7336,7 @@ function register(context) {
 			const row = x.row;
 			applyRename({
 				key: x.key,
-				remote: row.kind === 'remote' ? row.data : null,
+				remote: remoteRowOf(row),
 				data: row.kind === 'claude' || row.kind === 'claude-closed' ? row.data : null,
 			}, name);
 			provider.refresh();
@@ -7303,6 +7463,8 @@ function register(context) {
 		const inFront = vscode.window.tabGroups.all.map((g) => g.activeTab).filter((t) => t && t.input && String(t.input.viewType || '').includes('claudeVSCodePanel'));
 		const defaultModel = claudeDefaultModel(firstFolder());
 		for (const [sid, startedAt] of live) {
+			// A chat on another machine goes on there while this window reloads.
+			if (live.remote.has(sid)) continue;
 			const pid = live.pid.get(sid);
 			if (!pid || !processTools.alive(pid)) continue;
 			const reg = live.status.get(sid) || null;
@@ -7712,16 +7874,17 @@ function register(context) {
 		// chats drifted into the file or Codex group. Focus the Claude column
 		// first, then open. No arguments on purpose — an argument would be
 		// taken as a session id.
-		// Continue a remote chat where it runs. A terminal, not a tab: the
-		// session lives on that host, and `claude --resume` picks it up there.
-		vscode.commands.registerCommand('openEditorsTools.openRemoteChat', async (host, sessionId, cwd) => {
+		// Continue a chat where it runs (openRemoteChat above).
+		vscode.commands.registerCommand('openEditorsTools.openRemoteChat', async (host, sessionId, cwd, login) => {
 			const name = String(host || '').trim();
 			if (!name || !sessionId) return;
-			// -t: an interactive claude needs a terminal on the far side.
-			// cd first: resume is scoped to the directory the chat ran in.
-			const remote = `export IS_SANDBOX=1; ${cwd ? `cd ${shellQuote(String(cwd))} && ` : ''}claude --resume ${shellQuote(String(sessionId))}`;
-			const terminal = vscode.window.createTerminal({ name: `${name} · ${String(sessionId).slice(0, 8)}`, shellPath: 'ssh', shellArgs: ['-t', name, remote] });
-			terminal.show();
+			try {
+				await openRemoteChat(name, String(sessionId), cwd, !!login);
+			} catch (err) {
+				vscode.window.showErrorMessage(`Could not open the chat on ${name}: ${err.message}`);
+				return;
+			}
+			if (archivedChats.remove(`remote:${name}:${sessionId}`)) { log(`archive: remote:${name}:${sessionId} reopened, back in the list`); provider.refresh(); }
 		}),
 
 		// A chat on another host: the name is kept here, and the host gets the
@@ -7732,7 +7895,8 @@ function register(context) {
 		vscode.commands.registerCommand('openEditorsTools.renameChat', async (item) => {
 			const key = item && item.rowKey;
 			if (!key) return;
-			const remote = item.remoteRow;
+			const x = item.remoteRow ? null : (provider.listing || []).find((e) => e.key === key);
+			const remote = item.remoteRow || remoteRowOf(x && x.row);
 			const current = (remote ? remoteNames.get(remote.host, remote.sessionId) : chatNames.get(key))
 				|| (item.label && String(item.label)) || '';
 			const name = await vscode.window.showInputBox({ prompt: 'Name for this chat', value: current });
@@ -8088,7 +8252,9 @@ function register(context) {
 				return;
 			}
 			// Opening a chat on purpose ends its archive.
-			if (sessionId && archivedChats.remove(`claude:${sessionId}`)) { log(`archive: claude:${sessionId} reopened, back in the list`); provider.refresh(); }
+			const remote = remoteOf(sessionId);
+			const key = remote ? `remote:${remote.host}:${sessionId}` : `claude:${sessionId}`;
+			if (sessionId && archivedChats.remove(key)) { log(`archive: ${key} reopened, back in the list`); provider.refresh(); }
 		}),
 		// One palette entry that always brings the panel back, wherever the user
 		// dragged the container: VS Code registers workbench.view.extension.<id>

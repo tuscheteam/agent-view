@@ -262,8 +262,52 @@ A chat renamed while it runs keeps its old address until it is opened again;
 Long jobs belong on a server. With `openEditorsTools.remoteHosts` set to ssh
 hosts, the chats those hosts ran (Claude Code transcripts under
 `~/.claude/projects` there) join this list with a monitor in the icon and their host in the hover text. Click
-one and it opens `claude --resume` on that host in a terminal, so the chat
-continues where the work runs.
+one and it opens in the Claude panel like a local chat, while its Claude Code
+runs on the host. **New Remote Chat…** starts a new one there.
+
+What such a chat does on the host:
+
+- It goes on when the tab, the window or the PC is closed, and shows what
+  happened meanwhile when it opens again. After a dropped connection it connects
+  again by itself.
+- A file link opens the file of the host, for reading. `@` lists the files of
+  the host, and an edit shows its diff before you allow it.
+- A closed chat finishes its turn and ends 15 minutes later. **Archive Chat**
+  ends it at once. A chat that waits for an answer, or whose background command
+  still runs, stays up for a day at most.
+- One window has a chat at a time: the last one that opens it. The chat ends in
+  the other window and goes on there with the next message you write in it.
+- A model or an effort picked in the chat holds for that chat. It changes the
+  defaults of neither machine.
+- Agent View copies one file to `~/.agent-view/` on the host the first time. It
+  installs no service there. `rm -r ~/.agent-view` removes it.
+
+Claude Code has no setting for this, so Agent View changes two places in Claude
+Code's own `extension.js`, only while `openEditorsTools.remoteHosts` names a
+host, and takes the change back when the list is empty or
+`openEditorsTools.remoteChatsInPanel` is off. Local chats start as before. When
+an update of Claude Code looks different there, remote chats open in a terminal
+with `claude --resume`, and the log says so.
+
+How chats run on a host stands in `~/.agent-view/config.json` there, all of it
+optional:
+
+| Key | Meaning |
+| --- | --- |
+| `cwd` | the folder a new chat starts in (the home folder) |
+| `model` | the model of a new chat |
+| `settings` | Claude Code settings for these chats only, such as `{"effortLevel": "xhigh"}` |
+| `env` | variables for the Claude Code process |
+| `claude` | the program, when `claude` is not on `PATH` |
+| `start` | the command that starts the helper of a chat, as a list of words with `{node}`, `{helper}` and `{sid}`, for a host that sets limits with `systemd-run` or hands over a key |
+| `list` | the folders in `~/.claude/projects` whose chats join the list, as one pattern (all) |
+| `idleMinutes` | how long an idle chat without a window stays up (15) |
+
+A line in `~/.agent-view/user` names another Linux user these chats run as; the
+ssh login needs `sudo -n` to that user. The chats the login itself ran stay in the
+list and go on as the login's. What each running chat does stands in
+`~/.agent-view/run/<chat>.json` of its user (`status` is `idle`, `busy`,
+`waiting`, or `shell` while only a background command runs), for scripts that wait until a host is quiet.
 
 A remote chat can be renamed: right-click it, **Rename Chat…**. The name is kept
 here, so it shows even when the host is off, and the host gets the same
@@ -275,9 +319,10 @@ is not fetched again. A transcript too large to read in full still answers with
 its title, model, host and age, without token figures. A host that is off backs off and
 is tried again — the row keeps its last known state meanwhile.
 
-The host needs `claude` on `PATH`, a key-based ssh login, and one working
-Claude login of its own. Running as root needs `IS_SANDBOX=1` in the
-environment (Claude Code refuses bypass-permissions as root otherwise).
+The host needs `node` 18 or newer, `claude` on `PATH`, a key-based ssh login,
+and one working Claude login of its own. The login of this PC is never sent
+there. For root Agent View sets `IS_SANDBOX=1` (Claude Code refuses
+bypass-permissions as root otherwise).
 
 ## Layout
 
@@ -730,7 +775,8 @@ Switch it off with `openEditorsTools.chats.continueAfterReload`.
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `openEditorsTools.codexClosedDays` | `30` | Codex chats quiet for this many days collapse into one "older Codex chats hidden" row (click it to show all). `0` lists every Codex chat |
-| `openEditorsTools.remoteHosts` | `[]` | ssh hosts whose Claude Code chats join this list. Read once a minute in the background; a click opens `claude --resume` there |
+| `openEditorsTools.remoteHosts` | `[]` | ssh hosts whose Claude Code chats join this list. Read once a minute in the background; a click opens the chat in the Claude panel |
+| `openEditorsTools.remoteChatsInPanel` | `true` | Open remote chats in the Claude panel. Off: in a terminal, and Claude Code's files stay unchanged |
 | `openEditorsTools.archive.collectOpenItems` | `false` | Read each archived chat once in the background, keep a digest of it and list its unanswered questions and follow-ups under its section. A few headless Claude runs per archived chat (a long chat in parts, then a check of what it found) |
 | `openEditorsTools.archive.saveFacts` | `true` | With collectOpenItems on: also keep facts that exist only in the archived chat (quoted from it and checked) in Claude Code's memory notes of the project |
 | `openEditorsTools.archive.openItemsModel` | `opus` | Model for that run, as `claude --model` takes it |

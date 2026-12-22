@@ -18,6 +18,9 @@
 // - the SessionStart hook in ~/.claude/settings.json that runs
 //   agent-view/fork-start.mjs (a fork's first message, a chat's note after a
 //   window reload);
+// - the two places in Claude Code's extension.js that ask Agent View about
+//   remote chats (remotePanel.js), and the copies of their transcripts on this
+//   machine; the chats themselves stay on their hosts.
 // A settings file that does not parse as plain JSON (JSONC comments) is left
 // untouched; the README's manual steps cover that case.
 const fs = require('fs');
@@ -141,6 +144,14 @@ try {
 			console.log('agent-view uninstall: Claude Code runs on the /login account again');
 		}
 	} catch (_) { /* locked or read-only */ }
+	try { require('./remotePanel').revert(); } catch (_) { /* locked or read-only */ }
+	try {
+		const dir = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'agent-view', 'remote');
+		for (const name of fs.readdirSync(dir)) {
+			if (name.endsWith('.mirror.json')) { try { fs.unlinkSync(readJson(path.join(dir, name)).file); } catch (_) { /* gone */ } }
+		}
+		fs.rmSync(dir, { recursive: true, force: true });
+	} catch (_) { /* never used */ }
 	// Without the router a bare "deepseek" subagent has nowhere to go: give
 	// Claude Code its original Agent tool model list back.
 	try { require('./tools/patch-claude.cjs').main(['--undo']); } catch (_) { /* binary in use or gone */ }
