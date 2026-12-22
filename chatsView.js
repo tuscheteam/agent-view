@@ -32,28 +32,39 @@ const chatFork = require('./chatFork');
 // record holding the exact tab label, plus one `usage` block per assistant
 // message. That title record is what lets us line a transcript up with a tab.
 
-// Per-million-token rates. Cache reads bill at 0.1x input; cache writes at
+// Per-million-token rates, from
+// platform.claude.com/docs/en/about-claude/pricing (read 2026-12-22). Cache
+// reads bill at 0.1x input unless the model has its own price; cache writes at
 // 1.25x for the 5-minute TTL and 2x for the 1-hour one.
 const CACHE_READ = 0.1;
 const CACHE_WRITE_5M = 1.25;
 const CACHE_WRITE_1H = 2;
 
 // cacheRead, where set, is the model's own cache-read price per MTok; others
-// read at CACHE_READ x input. Keys are matched by prefix in insertion order, so
-// a longer id (claude-opus-5-5) must come before its prefix (claude-opus-5).
+// read at CACHE_READ x input. long, where set, holds the higher prices of a
+// request whose whole prompt, cache included, is over that many tokens. Keys
+// are matched by prefix in insertion order, so a longer id (claude-opus-5-6)
+// must come before its prefix (claude-opus-5).
 const PRICING = {
+	'claude-fable-5-2': { in: 8, out: 40, cacheRead: 0.2, ctx: 1000000 },
 	'claude-fable-5-1': { in: 10, out: 50, cacheRead: 0.25, ctx: 1000000 },
 	'claude-fable-5': { in: 10, out: 50, ctx: 1000000 },
+	'claude-mythos-5-2': { in: 8, out: 40, cacheRead: 0.2, ctx: 1000000 },
+	'claude-mythos-5-1': { in: 10, out: 50, cacheRead: 0.25, ctx: 1000000 },
 	'claude-mythos-5': { in: 10, out: 50, ctx: 1000000 },
+	'claude-opus-5-6': { in: 4, out: 20, cacheRead: 0.2, ctx: 1000000 },
 	'claude-opus-5-5': { in: 4, out: 20, cacheRead: 0.2, ctx: 1000000 },
 	'claude-opus-5': { in: 5, out: 25, ctx: 1000000 },
 	'claude-opus-4-8': { in: 5, out: 25, ctx: 1000000 },
 	'claude-opus-4-7': { in: 5, out: 25, ctx: 1000000 },
 	'claude-opus-4-6': { in: 5, out: 25, ctx: 1000000 },
 	'claude-opus-4-5': { in: 5, out: 25, ctx: 200000 },
+	'claude-sonnet-5-6': { in: 2, out: 10, cacheRead: 0.1, ctx: 1000000 },
+	'claude-sonnet-5-5': { in: 2, out: 10, cacheRead: 0.1, ctx: 1000000 },
 	'claude-sonnet-5': { in: 2, out: 10, ctx: 1000000 },
 	'claude-sonnet-4-6': { in: 3, out: 15, ctx: 1000000 },
 	'claude-sonnet-4-5': { in: 3, out: 15, ctx: 1000000 },
+	'claude-haiku-5-5': { in: 0.1, out: 0.5, ctx: 1000000, long: { over: 100000, in: 0.5, out: 2.5 } },
 	'claude-haiku-4-5': { in: 1, out: 5, ctx: 200000 },
 };
 const DEFAULT_RATES = PRICING['claude-opus-5'];
@@ -72,8 +83,7 @@ const OPENROUTER_FALLBACK_RATES = { in: 0.1, out: 0.3, cacheRead: 0.02, ctx: 100
 // A model the router serves: listed in modelRouter.pickerModels, or an older
 // id the router maps to a listed one (deepseek/deepseek-v4.1-flash runs on
 // 1214 since 2026-12-19). Other "vendor/model" ids (OpenRouter used
-// directly, Bedrock ARNs) keep the Claude rates they had before the router
-// existed.
+// directly, Bedrock ARNs) price as the Claude model they name (ratesFor).
 function isRoutedModel(model) {
 	if (!model || !model.includes('/')) return false;
 	let list = ['deepseek/deepseek-v4-flash-0731'];
@@ -86,8 +96,12 @@ function ratesFor(model) {
 	if (!model) return DEFAULT_RATES;
 	if (isRoutedModel(model)) return OPENROUTER_FALLBACK_RATES;
 	// Transcripts store the bare id ("claude-opus-5"); a dated or suffixed
-	// variant still starts with it.
-	const hit = Object.keys(PRICING).find((id) => model.startsWith(id));
+	// variant still starts with it. Another provider's id has the name further
+	// in ("anthropic/claude-opus-5-6", "global.anthropic.claude-opus-5-6"). A
+	// digit right after the key means another number or a date:
+	// "claude-fable-5-20260609" is Fable 5, not 5.2.
+	const name = model.slice(Math.max(0, model.indexOf('claude-')));
+	const hit = Object.keys(PRICING).find((id) => name.startsWith(id) && !/^\d/.test(name.slice(id.length)));
 	return hit ? PRICING[hit] : DEFAULT_RATES;
 }
 
@@ -157,7 +171,8 @@ function usageContribution(message) {
 	const model = message.model;
 	const billed = model && model.includes('/') && message.id ? routerCosts().costs.get(message.id) : undefined;
 	const routed = typeof billed === 'number' || isRoutedModel(model);
-	const rates = routed ? OPENROUTER_FALLBACK_RATES : ratesFor(model);
+	const listed = routed ? OPENROUTER_FALLBACK_RATES : ratesFor(model);
+	const rates = listed.long && input + cacheRead + writeTotal > listed.long.over ? listed.long : listed;
 	let cost;
 	if (routed) {
 		cost = typeof billed === 'number'
@@ -267,7 +282,9 @@ function stampOf(record, fallback) {
 // calls replayed from request logs), and the state carries whether the agent
 // is awake.
 // 4: the state carries the effort of the newest answer.
-const PARSE_STATE_VERSION = 4;
+// 5: states saved by 4 hold costs at wrong rates for Fable 5.2, Opus 5.6,
+// Sonnet 5.5 and Haiku 5.5.
+const PARSE_STATE_VERSION = 5;
 
 // Why an answer ended. These end the agent's turn; tool_use (and a record
 // written before its stop reason is known) means it goes on.
@@ -1876,8 +1893,8 @@ function currentModelOf(data, liveStart, defaultModel) {
 	const replyAt = data.modelAt || 0;
 	const pickedAt = data.pickedAt || 0;
 	if (liveStart > replyAt && liveStart > pickedAt) return { model: defaultModel, reason: 'restarted' };
-	// Claude Code records a pick by display text: "Default (Opus 5.5)",
-	// "Opus 5.5", or the id for a menu row it does not name.
+	// Claude Code records a pick by display text: "Default (Opus 5.6)",
+	// "Opus 5.6", or the id for a menu row it does not name.
 	if (pickedAt > replyAt) return { model: /^default\b/i.test(String(data.pickedModel)) ? defaultModel : data.pickedModel, reason: 'picked' };
 	return { model: data.model, reason: 'reply' };
 }
@@ -5597,7 +5614,7 @@ class ChatsProvider {
 		const nowModel = row.current ? row.current.model : data.model;
 		md.appendMarkdown(`| Model | ${nowModel ? `\`${nowModel}\`` : restarted ? 'Claude Code default' : '`unknown`'} |\n`);
 		// The last reply's model is worth a row when it differs in kind from the
-		// current one (OpenRouter vs Claude); "Opus 5.5" vs "claude-opus-5-5" is
+		// current one (OpenRouter vs Claude); "Opus 5.6" vs "claude-opus-5-6" is
 		// the same model in two spellings.
 		const routed = (m) => String(m || '').includes('/');
 		const switchedKind = data.model && (restarted || (row.current && row.current.reason === 'picked')) && routed(data.model) !== routed(nowModel);
@@ -5616,7 +5633,7 @@ class ChatsProvider {
 			md.appendMarkdown(`| Subagents (${subagents.all.length}, ${subagents.messages} turns) | ${formatCost(subagents.cost)} |\n`);
 		}
 		md.appendMarkdown(`| API-equivalent cost | **${formatCost(totalCost)}** |\n\n`);
-		md.appendMarkdown(`_Cost is what these tokens would bill at list API rates — cache reads at 0.1x input, writes at 1.25x (5m) / 2x (1h). A Claude subscription is not billed this way._`);
+		md.appendMarkdown(`_Cost is what these tokens would bill at list API rates: cache reads at 0.025x to 0.1x input, depending on the model, writes at 1.25x (5m) / 2x (1h). A Claude subscription is not billed this way._`);
 		if (restarted && routed(data.model) && !samePickerModel(nowModel, data.model)) {
 			// The menu row's id keeps the "[1m]" suffix, and with it the 1M window.
 			const id = pickerModelIds().find((m) => samePickerModel(m, data.model)) || data.model;

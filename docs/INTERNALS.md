@@ -331,9 +331,13 @@ exact tab label — that is what lines a transcript up with a tab — plus one `
 assistant message. Files are cached by mtime+size, so a refresh only re-reads what changed
 (multi-megabyte transcripts parse in on the order of 100 ms).
 
-Cost uses the list rates: input/output per model, cache reads at 0.1x input, cache writes at
-1.25x (5-minute TTL) and 2x (1-hour TTL). It is an API-equivalent figure — a Claude subscription
-is not billed this way.
+Cost uses the list rates (`PRICING` in `chatsView.js`): input/output per model, cache reads at
+0.1x input or the model's own price (0.05x on Opus and Sonnet 5.5 and 5.6, 0.025x on Fable 5.1 and
+5.2), cache writes at 1.25x (5-minute TTL) and 2x (1-hour TTL). Haiku 5.5 has higher prices for a
+request with more than 100,000 prompt tokens. A new model needs its own row above its shorter
+prefix: without one, `claude-opus-5-6` was priced as `claude-opus-5`. A changed price also needs a
+new `PARSE_STATE_VERSION`, because the saved states hold finished sums. The cost is an
+API-equivalent figure: a Claude subscription is not billed this way.
 
 Clicking a row focuses that chat. There is no API to activate an arbitrary tab and a webview tab
 has no URI to re-open, so it focuses the owning editor group and then jumps by tab index.
