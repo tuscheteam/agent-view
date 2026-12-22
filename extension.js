@@ -53,7 +53,7 @@ function activate(context) {
 	// So we do it by hand, sliding whatever you just activated to the top.
 	let moving = false;
 	const bumpActiveEditorToTop = async () => {
-		if (moving) return;
+		if (moving || chatsView.isRevealing()) return;
 		if (!vscode.workspace.getConfiguration('openEditorsTools').get('recentFirst')) return;
 
 		const group = vscode.window.tabGroups.activeTabGroup;
@@ -87,7 +87,7 @@ function activate(context) {
 
 	// The CHATS tree — per-chat last activity, context size and API-equivalent
 	// cost, read out of Claude Code's own session transcripts.
-	try { ({ log } = chatsView.register(context)); } catch (err) {
+	try { ({ log, beforeWindowGoes } = chatsView.register(context)); } catch (err) {
 		// Not rethrown: a failed activation gets no deactivate(), and the
 		// router below needs its shutdown to remove the environment entry.
 		console.error('[agent-view] chats panel failed to start', err);
@@ -105,10 +105,13 @@ function activate(context) {
 }
 
 let routerHandle = null;
+let beforeWindowGoes = null;
 
-// The router's ANTHROPIC_BASE_URL entry must not outlive this window.
-function deactivate() {
-	return routerHandle ? routerHandle.shutdown() : undefined;
+// The chats that work right now are noted for the next start of the window,
+// and the router's ANTHROPIC_BASE_URL entry must not outlive this one.
+async function deactivate() {
+	const noted = beforeWindowGoes ? Promise.resolve().then(beforeWindowGoes).catch((err) => console.error('[agent-view] could not note the working chats', err)) : null;
+	await Promise.all([noted, routerHandle ? routerHandle.shutdown() : null]);
 }
 
 module.exports = { activate, deactivate };

@@ -3,7 +3,7 @@
   "displayName": "Agent View",
   "description": "One panel for every Claude Code, Codex and Antigravity chat: live status, context, cost, running subagents and account usage.",
   "publisher": "tuscheteam",
-  "version": "0.16.32",
+  "version": "0.16.33",
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -13,7 +13,7 @@
   ],
   "main": "./extension.js",
   "activationEvents": [
-    "onStartupFinished"
+    "*"
   ],
   "contributes": {
     "configuration": {
@@ -92,6 +92,11 @@
           "type": "boolean",
           "default": true,
           "description": "Show Codex runs started from a Claude chat (and Claude runs started from a Codex thread) as subagent rows of that chat."
+        },
+        "openEditorsTools.chats.continueAfterReload": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "After a window reload, start every Claude chat again that was in the middle of its work, on the model and effort it ran on. Each of these chats is told that the reload stopped its running commands, background agents and shells, and that it must check its last step before it repeats it. Agent View shows the tabs of these chats for a moment to start them. Chats that were idle, waited for you or were stopped by you stay as they are. Claude Code's own `claudeCode.continueAfterReload` switched off switches this off too."
         },
         "openEditorsTools.subagentRecommendation.enabled": {
           "type": "boolean",

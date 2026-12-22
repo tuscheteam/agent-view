@@ -21,6 +21,7 @@ const { AntigravityIndex, AntigravityWorkspaceState, antigravityStateOf, antigra
 const agentRequests = require('./agentRequests');
 const archiveItems = require('./archiveItems');
 const chatFork = require('./chatFork');
+const reloadResume = require('./reloadResume');
 
 // A CHATS tree of our own, because the built-in OPEN EDITORS rows cannot carry
 // extra information: Claude chats are createWebviewPanel("claudeVSCodePanel")
@@ -353,6 +354,14 @@ function freshParseState() {
 		bgFinished: new Set(),
 		bgLabels: new Map(),
 		toolInputs: new Map(),
+		// Chats this one asked to be told about (SendMessage with
+		// notify_when_idle), by the name or address it used, and chats that
+		// sent it a message: what a window reload has to join again
+		// (reloadResume.js). Name -> time, and name -> { from, at }.
+		idleSubs: new Map(),
+		askers: new Map(),
+		// The person stopped the last turn and nothing came after that.
+		stopped: false,
 		offset: 0,
 		leftover: '',
 		// What the person typed first. It names the chat when a reload gives
@@ -380,6 +389,12 @@ function tallyResult(st) {
 		messages: (st.base.messages || 0) + now.messages,
 		routed: Boolean(st.base.routed) || now.routed,
 	};
+}
+
+// The text of a tool_result block.
+function resultText(block) {
+	return typeof block.content === 'string' ? block.content
+		: Array.isArray(block.content) ? block.content.filter((b) => b && b.type === 'text').map((b) => b.text || '').join('\n') : '';
 }
 
 // The records of one pass, applied to the state. Every field here survives a
@@ -431,9 +446,7 @@ function parseRecords(st, lines) {
 		if (own && message && Array.isArray(message.content)) {
 			for (const block of message.content) {
 				if (block.type === 'tool_result') {
-					const inner = typeof block.content === 'string' ? block.content
-						: Array.isArray(block.content) ? block.content.filter((b) => b && b.type === 'text').map((b) => b.text || '').join('\n') : '';
-					const named = /Output is being written to:\s*(.+?)\.output/.exec(inner);
+					const named = /Output is being written to:\s*(.+?)\.output/.exec(resultText(block));
 					if (named) resultOutputPath = `${named[1]}.output`;
 				}
 				if (block.type === 'tool_use') {
@@ -444,6 +457,7 @@ function parseRecords(st, lines) {
 						name: block.name,
 						description: input.description || null,
 						command: typeof input.command === 'string' ? input.command.slice(0, 4000) : null,
+						...(block.name === 'SendMessage' && input.notify_when_idle === true && input.to ? { tellWhenIdle: String(input.to) } : {}),
 					});
 					if (block.name === 'TaskStop' || block.name === 'KillShell') {
 						const stopped = input.task_id || input.shell_id;
@@ -452,7 +466,9 @@ function parseRecords(st, lines) {
 				} else if (block.type === 'tool_result') {
 					pending.delete(block.tool_use_id);
 					pendingMsg.delete(block.tool_use_id);
-					if (!resultInfo) resultInfo = toolInputs.get(block.tool_use_id) || { name: null, description: null };
+					const asked = toolInputs.get(block.tool_use_id);
+					if (asked && asked.tellWhenIdle && resultText(block).includes('Subscribed')) st.idleSubs.set(asked.tellWhenIdle, stampOf(record, 0));
+					if (!resultInfo) resultInfo = asked || { name: null, description: null };
 					toolInputs.delete(block.tool_use_id);
 				}
 			}
@@ -472,6 +488,21 @@ function parseRecords(st, lines) {
 		if (line.includes('task-notification')) {
 			for (const id of finishedTaskIds(record)) { bgTasks.delete(id); bgFinished.add(id); }
 		}
+		// The one notice an idle request brings ends it. It names the chat; a
+		// request made by address has no name to match, so the oldest one ends.
+		if (record.type === 'queue-operation' && record.operation === 'enqueue' && typeof record.content === 'string') {
+			const told = /^\[Cross-session idle notice\] "(.+?)", which you asked/.exec(record.content);
+			if (told && !st.idleSubs.delete(told[1])) {
+				const byAddress = [...st.idleSubs.keys()].find((to) => to.startsWith('uds:'));
+				if (byAddress) st.idleSubs.delete(byAddress);
+			}
+		}
+		const origin = record.origin || (record.attachment && record.attachment.origin);
+		if (origin && origin.kind === 'peer' && origin.name && !record.isSidechain) {
+			st.askers.delete(origin.name);
+			st.askers.set(String(origin.name), { from: String(origin.from || ''), at: stampOf(record, 0) });
+			if (st.askers.size > 12) st.askers.delete(st.askers.keys().next().value);
+		}
 		if (own && message && message.role === 'assistant' && message.stop_reason !== undefined) {
 			st.lastStop = message.stop_reason;
 			if (message.stop_reason === 'end_turn') st.lastReplyAt = stampOf(record, st.lastReplyAt);
@@ -479,11 +510,13 @@ function parseRecords(st, lines) {
 		// Awake: from an input or a request sent until an answer ends the turn.
 		// An answer is written only once it is complete, so after a prompt the
 		// first record can be minutes away; until then the prompt says "working".
-		if (own && record.type === 'assistant' && message) st.awake = !FINAL_STOPS.has(message.stop_reason);
+		if (own && record.type === 'assistant' && message) { st.awake = !FINAL_STOPS.has(message.stop_reason); st.stopped = false; }
 		else if (own && record.type === 'user' && message) {
 			const effect = userRecordEffect(record);
 			if (effect === 'end') st.awake = false;
 			else if (effect === 'wake') st.awake = true;
+			if (effect === 'end') st.stopped = st.stopped || messageText(message).trimStart().startsWith('[Request interrupted by user');
+			else if (effect === 'wake') st.stopped = false;
 			// A prompt the person typed (not a tool result, not injected context,
 			// not a task notification) starts a new turn: a call still open from
 			// the last one was abandoned with it. So does an interrupt.
@@ -558,6 +591,9 @@ function transcriptSummary(st) {
 		pendingTools: [...st.pending.values()],
 		awake: st.awake,
 		backgroundTasks: [...st.bgTasks.values()],
+		idleSubs: [...st.idleSubs].map(([to, at]) => ({ to, at })),
+		askers: [...st.askers].map(([name, a]) => ({ name, ...a })),
+		stopped: st.stopped,
 	};
 }
 
@@ -629,6 +665,9 @@ function serializeState(st) {
 		bgFinished: [...st.bgFinished],
 		bgLabels: [...st.bgLabels],
 		toolInputs: [...st.toolInputs],
+		idleSubs: [...st.idleSubs],
+		askers: [...st.askers],
+		stopped: st.stopped,
 		offset: st.offset,
 		leftover: st.leftover,
 	};
@@ -662,6 +701,9 @@ function hydrateState(saved) {
 	st.bgFinished = new Set(saved.bgFinished || []);
 	st.bgLabels = new Map(saved.bgLabels || []);
 	st.toolInputs = new Map(saved.toolInputs || []);
+	st.idleSubs = new Map(saved.idleSubs || []);
+	st.askers = new Map(saved.askers || []);
+	st.stopped = !!saved.stopped;
 	st.offset = saved.offset || 0;
 	st.leftover = saved.leftover || '';
 	return st;
@@ -1245,6 +1287,8 @@ function liveSessionIds() {
 	// sessionId -> the name other chats address it by (ListAgents and
 	// SendMessage), from the newest record that names it.
 	ids.name = new Map();
+	// sessionId -> the address its messages go to, "uds:<pipe or socket>".
+	ids.address = new Map();
 	const nameAt = new Map();
 	const fromVscode = new Set();
 	const dir = path.join(claudeConfigDir(), 'sessions');
@@ -1259,6 +1303,7 @@ function liveSessionIds() {
 			const known = ids.get(rec.sessionId);
 			ids.set(rec.sessionId, known === undefined ? started : Math.min(known, started));
 			if (rec.pid && !ids.pid.has(rec.sessionId)) ids.pid.set(rec.sessionId, Number(rec.pid));
+			if (typeof rec.messagingSocketPath === 'string') ids.address.set(rec.sessionId, `uds:${rec.messagingSocketPath}`);
 			if (typeof rec.name === 'string' && rec.name && !(nameAt.get(rec.sessionId) > started)) {
 				ids.name.set(rec.sessionId, rec.name);
 				nameAt.set(rec.sessionId, started);
@@ -1318,9 +1363,11 @@ const SESSION_NAME_ENV = 'CLAUDE_CODE_SESSION_NAME';
 // when its process starts and keeps them for that process; a later change of
 // the file does not move a running chat. The chat can still switch with
 // /model and /effort, and a subagent keeps the effort it is spawned with
-// (tried with 2.1.353 on 2026-12-20). A window reload starts the chat again
-// on the defaults. The variables below would win over the file, so a start
-// against one the user set is refused.
+// (tried with 2.1.353 on 2026-12-20). A window reload starts the chat again:
+// one that worked gets its model and effort back the same way
+// (reloadResume.js), any other starts on the default effort. The variables
+// below would win over the file, so a start against one the user set is
+// refused.
 // Effort max cannot stand in a settings file: Claude Code takes low to xhigh
 // there and drops max, which it allows only for one chat. Max goes through
 // CLAUDE_CODE_EFFORT_LEVEL in claudeCode.environmentVariables for the start,
@@ -1333,8 +1380,8 @@ const EFFORT_ENV = 'CLAUDE_CODE_EFFORT_LEVEL';
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const FILE_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 // What an agent started a chat on, by session id: { model, effort, pid }.
-// Only for that process: a chat Claude Code starts again (a window reload, a
-// crash) runs on the defaults, so the pid must still match.
+// Only for that process: a chat Claude Code starts again by itself runs on
+// the defaults, so the pid must still match.
 const launchedWith = new Map();
 const launchOf = (sessionId, live) => {
 	const l = sessionId ? launchedWith.get(sessionId) : null;
@@ -2027,6 +2074,39 @@ class TranscriptIndex {
 		return this.scanning;
 	}
 
+	// The entry of one transcript, read again only where the file grew. Null
+	// when it is gone or a line is half written.
+	async _entryOf(file) {
+		let stat;
+		try { stat = fs.statSync(file); } catch (_) { return null; }
+		const cached = this.byFile.get(file);
+		let entry;
+		// A chat that used OpenRouter models is re-read when the router's
+		// cost log moves on, since its billed costs land there after the reply.
+		if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size
+			&& !(cached.routed && routerCosts().mtimeMs !== cached.ledgerMtimeMs)) {
+			entry = cached;
+		} else {
+			try {
+				// Only the bytes added since the last pass are parsed. The state
+				// comes from this window if it has it, else from the disk cache a
+				// previous window wrote.
+				entry = await readTranscript(file, (cached && cached.parseState) || (this.states && hydrateState(this.states.get(file))) || undefined);
+			} catch (_) {
+				return null; // half-written line during an active session
+			}
+			entry.ledgerMtimeMs = entry.routed ? routerCosts().mtimeMs : 0;
+			entry.mtimeMs = stat.mtimeMs;
+			entry.size = stat.size;
+			this.rememberState(file, entry.parseState);
+			entry.sessionId = path.basename(file).replace(/\.jsonl$/, '');
+			this.byFile.set(file, entry);
+		}
+		entry.file = file;
+		entry.lastActivity = stat.mtimeMs;
+		return entry;
+	}
+
 	async _scan(workspacePath) {
 		const dir = workspacePath && projectDirFor(workspacePath);
 		if (!dir) return;
@@ -2041,35 +2121,8 @@ class TranscriptIndex {
 		const present = new Set(files.map((name) => path.join(dir, name)));
 		for (const file of [...this.byFile.keys()]) if (path.dirname(file) === dir && !present.has(file)) this.byFile.delete(file);
 		for (const name of files) {
-			const file = path.join(dir, name);
-			let stat;
-			try { stat = fs.statSync(file); } catch (_) { continue; }
-
-			const cached = this.byFile.get(file);
-			let entry;
-			// A chat that used OpenRouter models is re-read when the router's
-			// cost log moves on, since its billed costs land there after the reply.
-			if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size
-				&& !(cached.routed && routerCosts().mtimeMs !== cached.ledgerMtimeMs)) {
-				entry = cached;
-			} else {
-				try {
-				// Only the bytes added since the last pass are parsed. The state
-				// comes from this window if it has it, else from the disk cache a
-				// previous window wrote.
-					entry = await readTranscript(file, (cached && cached.parseState) || (this.states && hydrateState(this.states.get(file))) || undefined);
-				} catch (_) {
-					continue; // half-written line during an active session
-				}
-				entry.ledgerMtimeMs = entry.routed ? routerCosts().mtimeMs : 0;
-				entry.mtimeMs = stat.mtimeMs;
-				entry.size = stat.size;
-				this.rememberState(file, entry.parseState);
-				entry.sessionId = name.replace(/\.jsonl$/, '');
-				this.byFile.set(file, entry);
-			}
-			entry.file = file;
-			entry.lastActivity = stat.mtimeMs;
+			const entry = await this._entryOf(path.join(dir, name));
+			if (!entry) continue;
 
 			// Index under every title the session ever carried, so a tab whose
 			// label is an earlier name still finds its transcript. Newest entry
@@ -2782,6 +2835,10 @@ function sideColumnIndex() {
 // Moves and layouts in flight: the side list is not pruned meanwhile, since a
 // tab on its way still sits in its old group.
 let placementsInFlight = 0;
+// Tabs come to the front for a moment so that Claude Code starts their chats
+// again (reloadResume.js). Nobody reads them then: no chat counts as read and
+// no tab moves to the top.
+let revealing = 0;
 async function whilePlacing(fn) {
 	placementsInFlight++;
 	try { return await fn(); } finally { placementsInFlight--; }
@@ -4173,6 +4230,7 @@ class ChatsProvider {
 	// A tab event: arm every "Mark as Unread" set on a tab other than the one
 	// now in front of the active group. Works with the Chats view hidden.
 	armMarks() {
+		if (revealing) return;
 		const group = vscode.window.tabGroups.all.find((g) => g.isActive);
 		const front = group && group.activeTab ? group.activeTab.label : null;
 		this.seen.armAllBut(front);
@@ -4536,7 +4594,7 @@ class ChatsProvider {
 
 		// The one chat you are actually looking at right now, if any.
 		const activeGroup = vscode.window.tabGroups.all.find((g) => g.isActive);
-		const activeTab = vscode.window.state.focused && activeGroup ? activeGroup.activeTab : null;
+		const activeTab = vscode.window.state.focused && activeGroup && !revealing ? activeGroup.activeTab : null;
 
 		const rows = resolved.map(({ t, isDefault, data }) => {
 			// A tab with no transcript: an empty new chat (it still carries the
@@ -4549,7 +4607,7 @@ class ChatsProvider {
 			// A tab that is not the one in front (another tab got picked): a
 			// "Mark as Unread" set on it now clears when it is opened again. A
 			// window that merely lost focus does not count.
-			else if (data && !(activeGroup && activeGroup.activeTab === t.tab)) this.seen.arm(data.sessionId);
+			else if (data && !revealing && !(activeGroup && activeGroup.activeTab === t.tab)) this.seen.arm(data.sessionId);
 			const isLive = !!(data && live.has(data.sessionId));
 			let state = stateOf(data, isLive, this.seen, isLive && live.status ? live.status.get(data.sessionId) : null);
 			// Every chat gets the subagent scan, not just running ones: their
@@ -6725,7 +6783,7 @@ function register(context) {
 		const script = chatFork.installHookScript(path.join(__dirname, 'tools', 'fork-start.mjs'), claudeDir);
 		const node = chatFork.findNode();
 		const command = node ? chatFork.hookCommand(node, script, false) : chatFork.hookCommand(process.execPath, script, true);
-		if (chatFork.ensureForkHook(claudeDir, command)) log(`fork: added the SessionStart hook that gives a fork its first message (${command})`);
+		if (chatFork.ensureForkHook(claudeDir, command)) log(`added the SessionStart hook that gives a fork its first message and a chat its note after a reload (${command})`);
 	};
 	// The registry record of the fork's process: the session id is new, so
 	// the first live record that carries it is the fork's.
@@ -7143,6 +7201,198 @@ function register(context) {
 			if (chatFork.hasForkHook(settings)) forkHookReady();
 		} catch (_) { /* no settings, or not plain JSON: no hook of ours */ }
 		requests.start();
+	}
+
+	// ── Chats a window reload interrupts (reloadResume.js) ──────────────────
+	// The file stands in this window's own storage, so no other window takes
+	// it. A window without a folder has no such storage and no settings file
+	// for the model and the effort: nothing goes on by itself there.
+	const firstFolder = () => {
+		const f = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders[0];
+		return f ? f.uri.fsPath : null;
+	};
+	// Whether this window runs the process: its parent is this extension host.
+	// A process younger than the last process list counts by its tab, or as
+	// the chat of the side panel.
+	const shownHere = (sid, matches) => claudeState.sidePanelSession === sid
+		|| claudeTabs().some((t) => boundTabs.get(t.tab) === sid || matches(titleKey(t.tab.label)));
+	const runsHere = (sid, pid, startedAt, data) => {
+		const parent = processList.procs && processList.takenAt > startedAt ? processList.procs.get(pid) : undefined;
+		if (parent !== undefined) return parent === process.pid;
+		refreshProcessList();
+		return shownHere(sid, (key) => entryCarries(data, key));
+	};
+	// Claude tabs closed a moment ago, by label: their processes end a second
+	// later, and somebody closed them on purpose.
+	let closedTabs = [];
+	const justClosed = (sid, data) => {
+		closedTabs = closedTabs.filter((c) => Date.now() - c.at < 30000);
+		return closedTabs.some((c) => entryCarries(data, c.key)) && !shownHere(sid, (key) => entryCarries(data, key));
+	};
+	const chatsOfWindow = async () => {
+		const chats = [];
+		const elsewhere = [];
+		const live = liveSessionIds();
+		const dir = firstFolder() && projectDirFor(firstFolder());
+		const inFront = vscode.window.tabGroups.all.map((g) => g.activeTab).filter((t) => t && t.input && String(t.input.viewType || '').includes('claudeVSCodePanel'));
+		const defaultModel = claudeDefaultModel(firstFolder());
+		for (const [sid, startedAt] of live) {
+			const pid = live.pid.get(sid);
+			if (!pid || !processTools.alive(pid)) continue;
+			const reg = live.status.get(sid) || null;
+			const names = { sid, name: live.name.get(sid) || null, address: live.address.get(sid) || null };
+			const data = dir && !live.foreign.has(sid) ? await index._entryOf(path.join(dir, `${sid}.jsonl`)) : null;
+			if (data && justClosed(sid, data)) continue;
+			if (!data || !runsHere(sid, pid, startedAt, data)) {
+				if (reg && reg.status === 'busy') elsewhere.push(names);
+				continue;
+			}
+			const launch = launchOf(sid, live) || {};
+			chats.push({
+				...names, title: data.title || null, state: stateOf(data, true, null, reg), awake: data.awake, stopped: !!data.stopped,
+				tasks: liveBackgroundTasks(data, startedAt, Date.now(), { pid }),
+				subs: (data.idleSubs || []).filter((s) => s.at >= startedAt), askers: data.askers || [],
+				lastUserAt: data.lastUserAt, lastReplyAt: data.lastReplyAt, startedAt, file: data.file,
+				model: currentModelOf(data, startedAt, launch.model || defaultModel).model,
+				effort: data.effort && (data.effortAt || 0) >= startedAt ? data.effort : launch.effort || null,
+				front: inFront.some((t) => { const owner = ownerOfTab(t); return owner ? owner === sid : entryCarries(data, titleKey(t.label)); }),
+			});
+		}
+		return { chats, elsewhere };
+	};
+	// Runs fn while a Claude process that starts gets this model and effort.
+	// Whatever keeps them out (a variable that wins over them, a model that is
+	// gone, another window that starts a chat) goes to the log, and the chats
+	// start all the same.
+	let endStart = null;
+	const startOn = async ({ model, effort }, fn) => {
+		const dir = firstFolder();
+		const launch = {};
+		try { launch.model = resolveClaudeModel(model, dir); } catch (err) { log(`reload: ${err.message}`); }
+		try { launch.effort = resolveClaudeEffort(effort); } catch (err) { log(`reload: ${err.message}`); }
+		let release;
+		try { release = await agentRequests.acquireLaunchLock(launchLock); } catch (err) { log(`reload: chats start without their model and effort: ${err.message}`); return fn(); }
+		if (resume.gone) { release(); await new Promise(() => {}); }
+		endStart = release;
+		try {
+			// First what a start before this one left: it would look like a
+			// variable the user set.
+			if (hasLaunchSettings()) await takeLaunchStart().catch((err) => log(`reload: ${err.message}`));
+			const conflict = launchConflict(launch, dir);
+			if (conflict) log(`reload: chats start without their model and effort: ${conflict}`);
+			let opened = false;
+			try { return await withLaunchSettings(dir, conflict ? null : launch, () => { opened = true; return fn(); }, log); } catch (err) {
+				if (opened) throw err;
+				log(`reload: chats start without their model and effort: ${err.message}`);
+				return await fn();
+			}
+		} finally { endStart = null; release(); }
+	};
+	// The next window starts its chats at once and needs the lock. What cannot
+	// be taken back any more (effort max sits in a VS Code setting) stays in
+	// the mark, and the next start takes it out.
+	const leaveStart = async () => {
+		if (!endStart) return;
+		// A variable still on its way into the setting: the mark stays for it.
+		const env = (readLaunchMark() || {}).env;
+		const onItsWay = isSettingsObject(env) && !Object.keys(env).every((name) => (envEntries().cur || []).some((e) => e && e.name === name));
+		if (!onItsWay) await Promise.race([takeLaunchStart().catch(() => {}), sleep(700)]);
+		endStart();
+	};
+	// Claude Code brings the tab of an open chat to the front and answers
+	// before it is there. Its page goes on loading behind the next tab.
+	let lastShown = null;
+	let theirScreen = null;
+	// By name: after a restart of the extension host Claude Code closes the
+	// dead tab and opens a new one in its place.
+	const showsLast = () => { const a = activeClaudeTab(); return !!a && titleMatches(titleKey(a.tab.label), lastShown); };
+	const showChat = async (sid, name) => {
+		// Somebody clicked another tab since the last one was shown: that is
+		// the tab to end on.
+		if (lastShown && !showsLast()) theirScreen = screenNow();
+		await vscode.commands.executeCommand('claude-vscode.editor.open', sid);
+		lastShown = name;
+		const until = Date.now() + 2000;
+		while (!showsLast() && Date.now() < until) await sleep(50);
+		if (!showsLast()) lastShown = null;
+		await sleep(400);
+	};
+	const screenNow = () => vscode.window.tabGroups.all.filter((g) => g.activeTab)
+		.map((g) => ({ column: g.viewColumn, index: g.tabs.indexOf(g.activeTab), label: g.activeTab.label, active: !!g.isActive }));
+	// Whoever changed to another tab meanwhile keeps it.
+	const backTo = async (screen) => {
+		const groups = () => vscode.window.tabGroups.all;
+		if (lastShown && !showsLast()) return;
+		for (const s of [...(theirScreen || screen)].sort((x, y) => Number(x.active) - Number(y.active))) {
+			const g = groups().findIndex((x) => x.viewColumn === s.column);
+			const tabs = g === -1 ? [] : groups()[g].tabs;
+			const i = tabs[s.index] && tabs[s.index].label === s.label ? s.index : tabs.findIndex((t) => t.label === s.label);
+			if (i !== -1 && (s.active || !tabs[i].isActive)) await activateTab(g, i).catch(() => {});
+		}
+	};
+	const whileRevealing = async (fn) => {
+		revealing++;
+		try { return await fn(); } finally { setTimeout(() => { revealing--; provider.refresh(); }, 1000); }
+	};
+	let recordsAt = 0;
+	let records = [];
+	const recordOf = (sid, fits) => {
+		if (Date.now() - recordsAt > 200) { records = sessionRecords(); recordsAt = Date.now(); }
+		return records.find((r) => r.sessionId === sid && r.pid && fits(r) && processTools.alive(r.pid)) || null;
+	};
+	const fromVscode = (r) => !r.entrypoint || r.entrypoint === 'claude-vscode';
+	const resume = context.storageUri && context.storageUri.fsPath && firstFolder() && answerAgents ? new reloadResume.ReloadResume({
+		file: path.join(context.storageUri.fsPath, 'working-chats.json'),
+		claudeDir: claudeConfigDir(),
+		log,
+		// Claude Code has a switch of its own for the chat in front. Whoever
+		// turned that off wants no chat to go on by itself.
+		enabled: () => settingOn('chats.continueAfterReload') && vscode.workspace.getConfiguration('claudeCode').get('continueAfterReload', true) !== false
+			&& !!vscode.extensions.getExtension('Anthropic.claude-code'),
+		chats: chatsOfWindow,
+		turnOf: (lines) => { const st = freshParseState(); st.awake = null; parseRecords(st, lines); return { awake: st.awake, lastReplyAt: st.lastReplyAt, lastUserAt: st.lastUserAt, asks: [...st.pending.values()].some((name) => QUESTION_TOOLS.has(name)), stopped: st.stopped, tasks: [...st.bgTasks.values()] }; },
+		hookReady: forkHookReady,
+		closed: (sid, name, file) => justClosed(sid, index.byFile.get(file) || { title: name }),
+		heldElsewhere: (sid) => !!recordOf(sid, (r) => !fromVscode(r)),
+		up: (sid, at) => recordOf(sid, (r) => fromVscode(r) && r.startedAt > at),
+		busy: (sid) => { const s = liveSessionIds().status.get(sid); return !!s && s.status !== 'idle'; },
+		start: startOn,
+		leave: leaveStart,
+		inFront: (name) => {
+			const tabs = claudeTabs();
+			return tabs.length ? tabs.some((t) => t.tab.isActive && titleMatches(titleKey(t.tab.label), name)) : null;
+		},
+		show: showChat,
+		screen: screenNow,
+		backTo,
+		progress: (title, fn) => whileRevealing(() => vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title }, (p) => fn((message) => p.report({ message })))),
+		started: (sid, launch) => launchedWith.set(sid, launch),
+		failed: (names) => {
+			vscode.window.showWarningMessage(`Agent View could not make ${names.map((n) => `"${n}"`).join(', ')} go on after the window reload. Open ${names.length > 1 ? 'these chats' : 'the chat'} and tell ${names.length > 1 ? 'them' : 'it'} to continue.`);
+		},
+	}) : null;
+	if (resume) {
+		const tabsThere = async () => { const until = Date.now() + 8000; while (!claudeTabs().length && Date.now() < until) await sleep(100); };
+		try { if (resume.claim()) resume.run(tabsThere()); } catch (err) { log(`reload: ${err && err.stack ? err.stack : err}`); }
+		let saving = false;
+		const saveWorking = () => {
+			if (saving) return;
+			saving = true;
+			resume.save().catch((err) => log(`reload: ${err && err.message ? err.message : err}`)).finally(() => { saving = false; });
+		};
+		const saveTimer = setInterval(saveWorking, 10000);
+		// A closed tab ends its chat's process a moment later: a chat somebody
+		// just closed must not count as working.
+		let afterClose = null;
+		context.subscriptions.push(
+			vscode.window.tabGroups.onDidChangeTabs((e) => {
+				const closed = ((e && e.closed) || []).filter((t) => t.input && String(t.input.viewType || '').includes('claudeVSCodePanel'));
+				if (!closed.length) return;
+				closedTabs.push(...closed.map((t) => ({ key: titleKey(t.label), at: Date.now() })));
+				clearTimeout(afterClose);
+				afterClose = setTimeout(saveWorking, 3000);
+			}),
+			{ dispose: () => { clearInterval(saveTimer); clearTimeout(afterClose); } });
 	}
 
 	context.subscriptions.push(
@@ -7943,13 +8193,14 @@ function register(context) {
 		}),
 		{ dispose: () => { pendingSections.clear(); if (pending) clearTimeout(pending); clearInterval(sweep); clearInterval(agySweep); clearInterval(usageTick); clearInterval(renderLog); clearInterval(archiveTick); if (openItemsTimer) clearTimeout(openItemsTimer); if (provider._parkTimer) clearTimeout(provider._parkTimer); leaderboard.dispose(); provider.stopSpinner(); watchers.forEach((w) => w.close()); accountWatchers.forEach((w) => w.close()); if (accountsDebounce) clearTimeout(accountsDebounce); } }
 	);
-	return { log };
+	return { log, beforeWindowGoes: () => (resume ? resume.flush() : undefined) };
 }
 
 // Exported so the transcript maths can be checked against real .jsonl files
 // outside VS Code by a local test harness.
 module.exports = {
 	register,
+	isRevealing: () => revealing > 0,
 	_internal: {
 		readTranscript, currentModelOf, claudeDefaultModel, pickerModelIds, codexInWindow, projectDirFor, ratesFor, usageContribution, isRoutedModel, samePickerModel, formatAge, formatTokens, formatCost,
 		stateOf, withBackground, userRecordEffect, DECORATION, PARSE_STATE_VERSION, liveSessionIds, CodexIndex, codexConversationId,

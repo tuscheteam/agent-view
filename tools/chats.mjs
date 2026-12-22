@@ -65,8 +65,8 @@
 // xhigh or max. The chat can still switch with /model and /effort, and its
 // subagents keep the effort they are spawned with. Max is the exception:
 // Claude Code allows it only for one process, so it holds for the chat's
-// whole process and for every subagent it starts. A window reload starts
-// the chat again on the defaults. An Antigravity model carries its effort in
+// whole process and for every subagent it starts. A chat at work gets both
+// back after a window reload. An Antigravity model carries its effort in
 // its name: "Gemini Carbon (High)", or "Gemini Carbon" with --effort high.
 // list shows what each chat runs on, from its newest answer. Agent View
 // 0.16.31 or later answers these.

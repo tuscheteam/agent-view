@@ -185,8 +185,8 @@ node ~/.claude/agent-view/chats.mjs section delete --section "<section>"
   its subagents keep the effort they are spawned with. Max is the exception:
   Claude Code allows it only for one process, so it holds for the chat's whole
   process and for every subagent it starts, and `/effort` cannot change it. A
-  window reload starts the chat again on your settings (a DeepSeek chat keeps
-  its model through the model router). The values stand in the
+  chat that works while the window reloads gets its model and effort back; an
+  idle one starts again on your default effort. The values stand in the
   `.claude/settings.local.json` of the window's folder for the few seconds of
   the start (max in `claudeCode.environmentVariables`), and a `claude` started
   in that folder in those seconds takes them too. An Antigravity model
@@ -489,7 +489,8 @@ right-click on an account opens **Use This Account**, **Rename Account...** and
   token as `CLAUDE_CODE_OAUTH_TOKEN` into the `env` block of
   `~/.claude/settings.json`; using the `/login` account takes it out again. New
   chats start on the new account at once, open chats after **Reload Window**
-  (a reload stops replies that are still running). Chats, skills, settings and
+  (chats at work go on after it, see "Chats go on after a window reload").
+  Chats, skills, settings and
   memory stay where they are: nothing is copied, and old chats continue on the
   new account.
 - When the account in use has spent its week (or its 5-hour window), the panel
@@ -609,10 +610,9 @@ subagent patch (standard VS Code, Insiders and VSCodium installs).
 
 ## What to know before you start
 
-- **A chat's model resets to your global default after a window reload or restart.**
-  Claude Code keeps no model per chat: `/model <id>` applies to the running chat, and
-  a chat the window restores starts on the default again. Re-run `/model` in the chats
-  where you want DeepSeek. The Chats panel shows the model a chat runs on now, and its
+- **An idle chat's effort resets to your default after a window reload or restart**, and
+  with older versions of Claude Code its model too (2.1.354 keeps the model). A chat that
+  was at work gets both back. The Chats panel shows the model a chat runs on now, and its
   tooltip prints the exact `/model` line to switch back.
 - **Subagents get a default model of their own** while the router is on
   (`modelRouter.subagentModel`, the cheap DeepSeek flash). A chat that names a model,
@@ -652,10 +652,8 @@ Three DeepSeek models sit in Claude Code's model menu while the router is on:
   flash. Seven zero-data-retention providers serve it, so it qualifies like the
   others.
 
-Claude Code keeps no model per chat. A pick from the model menu becomes the
-global default (Agent View puts the previous default back, see
-`modelRouter.defaultModelGuard`), and a chat that a window reload restores
-starts on that default again. The Chats panel shows the model a chat runs on
+A pick from the model menu becomes the global default (Agent View puts the
+previous default back, see `modelRouter.defaultModelGuard`). The Chats panel shows the model a chat runs on
 now. Its tooltip names the last reply's model and the `/model` command that
 switches back.
 
@@ -689,6 +687,40 @@ VSIX…* while connected, or from a shell on the remote:
 It then reads that machine's `~/.claude` and `~/.codex`, and shows only chats
 running there.
 
+## Chats go on after a window reload
+
+A window reload ends every Claude chat of the window. Claude Code brings back only the chat
+in the tab you see, and at your default effort. Agent View starts all the others again that
+were at work, so you can reload while chats are running:
+
+- **Who goes on.** A chat in the middle of a turn; a chat whose background agent, monitor or
+  shell was still running (a shell counts for an hour, or when the chat started it after your
+  last message, so an old dev server wakes nobody); and a chat that waits to hear from a
+  working chat, such as a master chat. A chat that was idle, had asked you something or was
+  stopped by you stays as it is.
+- **How.** The tabs of these chats come to the front one after the other, each for half a
+  second, because Claude Code starts a chat only when its tab is shown. Then the tab you had
+  in front comes back, or the one you clicked meanwhile. Each chat runs on the model and
+  effort it had.
+- **What a chat is told.** That the window was reloaded, which of its commands, background
+  agents and shells were stopped, and that it must check how far its last step got before it
+  repeats it, so that a deploy or an e-mail does not go out twice. A message it had not read
+  yet comes with it word for word.
+- **Never twice.** Each window keeps its own list of working chats, and the list is used
+  once. A window that was closed for more than ten minutes starts nothing, and a turn that
+  five reloads in a row cut off waits for you.
+- The same happens after a crash of VS Code, after **Restart Extensions** and when you quit
+  VS Code and open it again within ten minutes.
+- **Limits.** The window needs an open folder. The chat in front can start on your default
+  effort when several windows reload in the same moment, when several editor groups show
+  working chats, or when Claude Code starts before Agent View (it can do so while the Agent
+  View panel is hidden). A chat in another window that waited for one of these chats is told that it
+  "exited" and has to ask again.
+- Codex and Antigravity chats are left alone. Antigravity takes its interrupted chats up
+  again by itself. A Codex turn stops, and Codex offers no way to continue it from outside.
+
+Switch it off with `openEditorsTools.chats.continueAfterReload`.
+
 ## Settings
 
 | Setting | Default | Effect |
@@ -701,6 +733,7 @@ running there.
 | `openEditorsTools.closedChatHours` | `720` | How long closed Claude chats stay listed. 720 hours (30 days) matches how long Claude Code keeps a transcript. `0` hides them |
 | `openEditorsTools.recentFirst` | `false` | Move the editor you just activated to the top of its group |
 | `openEditorsTools.codexOpenTarget` | `auto` | Where a Codex row opens: `sidebar` panel, `editor` tab, or `auto` |
+| `openEditorsTools.chats.continueAfterReload` | `true` | Start every Claude chat again that was at work when the window reloaded, on its model and effort. Switching off Claude Code's own `claudeCode.continueAfterReload` switches this off too |
 | `openEditorsTools.chats.showBackgroundTasks` | `true` | Spinner rows for background shells, agents, workflows and monitors a chat waits on. A shell row goes when the command ends: Claude Code appends its outcome to the task's output file, and the shell process itself is checked, so a killed wait loop stops showing as running |
 | `openEditorsTools.chats.showCrossProviderSubagents` | `true` | Codex runs started from a Claude chat (and the reverse) as subagent rows |
 | `openEditorsTools.leaderboard.showDeepSeek` | `auto` | DeepSeek row on the leaderboard: `auto` (while the router is on), `always`, `never` |

@@ -528,8 +528,9 @@ section Tom worked in.
   Code starts in those seconds. Claude Code writes the effort of each answer as a top-level `effort` on the
   assistant record (parse state version 4); `list` shows it with the row's model. Before the first
   answer a chat shows what it was started on, kept in memory per session with its pid
-  (`launchedWith`): a process Claude Code starts again runs on the defaults, and an open tab without
-  a process shows no effort. A DeepSeek chat keeps its model after a reload through the router's pin.
+  (`launchedWith`): a process Claude Code starts again by itself runs on the default effort, and an
+  open tab without a process shows no effort. A chat that worked during a window reload gets both
+  values back (see "Chats go on after a window reload").
   An Antigravity model id carries its effort (`gemini-4-carbon-high`, label "Gemini Carbon (High)"),
   so `--effort` picks the row of the family the model names, also beside a model of the family's
   name without levels; with an effort the request is `new-antigravity-effort`, which an older window
@@ -1022,6 +1023,86 @@ presence switched off the colour of every chat in its section.
   in its section.
 - **Tests.** `tests/mastertest.js` cases q, a2 to a4 and c to c5; `tests/antigravitytest.js` case
   4e2; `tests/forktest.js` (fork names).
+
+### Chats go on after a window reload (0.16.33)
+
+**What a reload does (Claude Code 2.1.354, tried in a separate VS Code window on 2026-12-22).**
+
+- The extension host ends and with it every Claude process of the window: tool calls, background
+  agents, background shells and monitors.
+- VS Code revives the tab in front of each editor group. A chat in any other tab has no process, no
+  record in `~/.claude/sessions` and no message address until its tab is shown. The old `uds:`
+  addresses are dead, the names stay.
+- When a remembered tab is shown, Claude Code goes on with an unfinished turn by itself: the cut
+  tool call gets the result "This command was cut off…", then a meta user row "Continue from where
+  you left off." It refuses when the chat had loaded a skill with hooks (the bundled `claude-api`
+  skill is one), after two continues of the same turn, when the newest message is older than an
+  hour, after the stop button and while a question is open.
+- A chat whose turn was over while a background agent or shell ran is only told about the loss and
+  stays idle.
+- The model is kept, the effort is not: it falls back to `modelSettings` or the default.
+- Requests made with `notify_when_idle` live in the memory of both processes and are gone. Messages
+  still in a chat's queue are gone too. A request to a chat that is idle already is answered at once.
+
+**The list.** `reloadResume.js` keeps `working-chats.json` in the window's own `storageUri`: written every
+10 s, 3 s after a tab closed (a chat somebody just closed must not count) and in `deactivate`, which
+awaits it and also writes the notes (below). Each entry has the reason (`why`), model, effort, transcript,
+start time, background tasks and the names it waits for. `pickWorking()` decides: `turn`, `background`,
+`waits` (an open idle request on a working chat) and `asked` (it sent a working chat its task; it only
+needs its process and address back, so it gets no note). A chat whose user stopped the last turn is left
+out even when its background work still runs, and so is a chat whose tab was closed in the last seconds.
+New parser fields: `idleSubs`, `askers` and `stopped`. They are optional in the disk cache, so
+`PARSE_STATE_VERSION` stays and no transcript is read again.
+
+**The start.** `claim()` runs synchronously in `register()`: it reads and deletes the list, looks at the
+end of each transcript again (after a crash the list is up to ten seconds old: a chat can have finished,
+asked its user or been stopped since), leaves out a chat that a terminal has resumed, and writes a note
+per chat to `~/.claude/agent-view/reload-notes/<session id>.json`. `run()` then puts model and effort of
+the chat in front into the folder's `settings.local.json` (the launch settings of 0.16.31, under the start
+lock), and shows the hidden tabs with `claude-vscode.editor.open`, grouped by model and effort, working
+chats before waiting ones. While tabs are shown (`revealing`) no chat counts as read, no "Mark as Unread"
+is armed and `recentFirst` moves nothing.
+
+**The note.** `tools/fork-start.mjs`, the SessionStart hook that forks use, prints the note as
+`additionalContext`, so it stands before Claude Code's own "Continue". A detached copy watches the chat's
+status in the session registry: `busy` for a second means it went on by itself (receipt `continued`); idle
+for 8 s (3 s when the turn had been over) means it did not, and the note goes out as a message over the
+chat's own socket (`sent`). A waiting chat's message is held until all others are up (`.go`), so its new
+idle request finds them. The hook leaves a note that is newer than its own process: that process is one
+the reload is about to end. It takes no note older than ten minutes (`until`), so a tab opened later wakes
+nothing.
+
+**Twice.** The list is deleted before anything starts. Chats that are not up yet stay in the file, so a
+second reload in between takes them again; a chat whose note already has a receipt is taken again only
+when its transcript is still unfinished. The same turn (same last answer) is started at most five times. A
+list older than ten minutes starts nothing.
+
+The extension host of the old window lives on for a second or two beside the new one. From `flush()` on
+(`gone`) it writes no list, shows no tab and drops no note, takes its start values out of the settings
+file and gives the start lock back. Before that, two reloads five seconds apart left the lock with the
+old process, and the chat in front started on the default effort.
+
+**Activation.** Agent View activates on `*`, and earlier when its Chats view shows. Claude Code can still
+be faster (its own tab event comes first; `*` extensions followed 0.3 to 6 s later in the logs of one PC
+with many extensions). For that case `flush()` leaves the notes already, and the hook stands since the
+first time a chat worked: the chat in front gets its note, `claim()` finds it up and leaves it alone, and
+only its effort falls back to the default. `onWebviewPanel:claudeVSCodePanel` would come early enough, but
+Claude Code looks for that event in other extensions, takes such an extension for a second Claude Code
+build and then no longer brings back its dead tabs after a restart of the extension host.
+`tests/reloadresumetest.js` guards this.
+
+**Limits.** Start values stand once per folder: of several editor groups that show working chats, only one
+chat's effort can be given, and a second window that starts chats in the same moment holds the start lock.
+The model stays right in both cases. A window without a folder has no storage and no settings file for the
+values. A waiting chat in another window is not touched: Claude Code tells it that the chat "exited".
+`/loop` timers end with the process.
+
+**Other agents.** Antigravity's `agy --hub` ends with the extension host, and the new hub takes
+interrupted conversations up again by itself within two seconds, on their model. Codex's `app-server` ends
+as well; the restored tab loads the thread and does not go on, and the Codex extension has no command to
+continue it.
+
+- **Tests.** `tests/reloadresumetest.js`.
 
 ## Most-recent-first ordering
 

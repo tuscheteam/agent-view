@@ -16,7 +16,8 @@
 // - env.CLAUDE_CODE_OAUTH_TOKEN in ~/.claude/settings.json when the Accounts
 //   panel wrote it (~/.agent-view/accounts-written.json holds its fingerprint);
 // - the SessionStart hook in ~/.claude/settings.json that runs
-//   agent-view/fork-start.mjs (a fork's first message);
+//   agent-view/fork-start.mjs (a fork's first message, a chat's note after a
+//   window reload);
 // A settings file that does not parse as plain JSON (JSONC comments) is left
 // untouched; the README's manual steps cover that case.
 const fs = require('fs');
@@ -129,7 +130,7 @@ try {
 		try { if (stripRouterEnv(file)) console.log(`agent-view uninstall: removed router environment entries from ${file}`); } catch (_) { /* locked or read-only */ }
 	}
 	try { if (stripPickerRows()) console.log('agent-view uninstall: removed Agent View rows from the Claude Code model menu'); } catch (_) { /* locked or read-only */ }
-	try { if (stripForkHook()) console.log('agent-view uninstall: removed the SessionStart hook that gave forks their first message'); } catch (_) { /* locked or read-only */ }
+	try { if (stripForkHook()) console.log('agent-view uninstall: removed the SessionStart hook that gave forks their first message and chats their note after a reload'); } catch (_) { /* locked or read-only */ }
 	// An added Claude account the Accounts panel put into Claude Code's
 	// settings: back to the /login account. A token the user set by hand stays.
 	try {
