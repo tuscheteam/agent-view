@@ -1,9 +1,9 @@
 {
   "name": "agent-view",
   "displayName": "Agent View",
-  "description": "One panel for every Claude Code, Codex and Antigravity chat: live status, context, cost, running subagents and account usage.",
+  "description": "One panel for every Claude Code, Codex and Antigravity chat: live status, model, running subagents and account usage.",
   "publisher": "tuscheteam",
-  "version": "0.16.33",
+  "version": "0.16.34",
   "engines": {
     "vscode": "^1.90.0"
   },

@@ -33,6 +33,8 @@ const HUB_TIMEOUT_MS = 2500;
 const HUB_SEND_TIMEOUT_MS = 15000;
 const QUOTA_TIMEOUT_MS = 5000;
 const AGY_CLI_TIMEOUT_MS = 15000;
+const LABELS_EVERY_MS = 3600000;
+const LABELS_RETRY_MS = 60000;
 const TRANSCRIPT_MAX_BYTES = 4 * 1024 * 1024;
 const UNREAD_SLACK_MS = 2000;
 const SUBAGENT_ACTIVE_MS = 120000;
@@ -421,6 +423,33 @@ class AntigravityIndex {
 		this._annCache = new Map();
 		this._transcriptCache = new Map();
 		this._watchRev = 0;
+		// Model id -> its name in Antigravity's model menu, for the rows.
+		this.modelLabels = {};
+		this.onModelLabels = null;
+		this._labelsDueAt = 0;
+	}
+
+	// "Gemini Carbon (High)" for gemini-4-carbon-high; an id the menu does not
+	// list stays an id. A conversation can record "-tiered-" in an id whose
+	// menu row lacks it (gemini-4-hydrogen-tiered-high, 2026-12-22).
+	modelName(id) {
+		if (!id) return null;
+		return this.modelLabels[id] || this.modelLabels[String(id).replace('-tiered-', '-')] || String(id);
+	}
+
+	// Asks the hub for its model names once an hour, beside the render. Names
+	// it no longer lists stay for the chats that ran on them.
+	async refreshModelLabels() {
+		if (this.now() < this._labelsDueAt) return;
+		this._labelsDueAt = this.now() + LABELS_RETRY_MS;
+		const configs = await this._modelConfigs();
+		if (!configs) return;
+		this._labelsDueAt = this.now() + LABELS_EVERY_MS;
+		const next = { ...this.modelLabels };
+		for (const c of configs) if (c.label) next[c.modelId] = String(c.label);
+		if (JSON.stringify(next) === JSON.stringify(this.modelLabels)) return;
+		this.modelLabels = next;
+		if (this.onModelLabels) this.onModelLabels(next);
 	}
 
 	dataDir() {
@@ -461,6 +490,7 @@ class AntigravityIndex {
 		const dbRows = dbRead.rows || new Map();
 		const hub = this.findHub(dir);
 		this.hub = hub;
+		if (hub) this.refreshModelLabels().catch(() => {});
 		// Trust and the hold belong to one hub process: a restarted
 		// Antigravity, or a hub file whose process id another program reused,
 		// starts over.
@@ -754,12 +784,16 @@ class AntigravityIndex {
 	// The models the conversation picker offers: [{ id, label }], or null
 	// when the hub does not answer.
 	async models() {
+		const configs = await this._modelConfigs();
+		return configs && configs.filter((c) => !c.disabled).map((c) => ({ id: String(c.modelId), label: String(c.label || c.modelId) }));
+	}
+
+	async _modelConfigs() {
 		const hub = this.findHub(this.dataDir()) || this.hub;
 		if (!hub) return null;
 		const res = await this.post(hub, '/exa.language_server_pb.LanguageServerService/GetCascadeModelConfigData', {}, { timeoutMs: QUOTA_TIMEOUT_MS });
 		if (!res || !res.ok) return null;
-		const configs = (res.data && res.data.clientModelConfigs) || [];
-		return configs.filter((c) => c && c.modelId && !c.disabled).map((c) => ({ id: String(c.modelId), label: String(c.label || c.modelId) }));
+		return ((res.data && res.data.clientModelConfigs) || []).filter((c) => c && c.modelId);
 	}
 
 	async renameConversation(id, title) {

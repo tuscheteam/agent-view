@@ -17,9 +17,12 @@ const SSH_TIMEOUT_MS = 20000;
 const INDEX_EVERY_MS = 60000;
 const MAX_FETCH_PER_PASS = 6;
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
-// How much of a bigger transcript is read: enough for the title record and
-// the model of the first reply.
+// How much of a bigger transcript is read: enough of its start for the title
+// record, and enough of its end for the model of the last reply.
 const HEAD_BYTES = 1024 * 1024;
+const TAIL_BYTES = 1024 * 1024;
+// A line of its own between the two ends; the reader skips what is not JSON.
+const TAIL_MARK = '#tail';
 // A transcript untouched for a month is history, not work in progress.
 const WINDOW_DAYS = 30;
 
@@ -161,24 +164,32 @@ class RemoteChats {
 		const todo = files
 			.filter((f) => {
 				const rec = this.cache.get(f.key);
-				return !rec || rec.mtime !== f.mtime || rec.size !== f.size;
+				// `ends`: a big file cached before both ends were read knows only
+				// the model of its first reply.
+				return !rec || rec.mtime !== f.mtime || rec.size !== f.size || (rec.entry && rec.entry.partial && !rec.entry.ends);
 			})
 			.sort((a, b) => b.mtime - a.mtime)
 			.slice(0, MAX_FETCH_PER_PASS);
 		for (const file of todo) {
 			// A long-running chat's transcript passes any sane cap. Its tail
-			// is what changed, so a big file is read from the top only far
-			// enough to learn its title and model; the row then shows the
-			// host and age without token figures it cannot know.
+			// is what changed, so of a big file only the two ends are read, to
+			// learn its title and model; the hover text then shows the host
+			// and age without token figures it cannot know.
 			const headOnly = file.size > MAX_FILE_BYTES;
 			// The listing names files relative to the projects folder, so the
 			// fetch goes back there first instead of assuming a home directory.
 			const read = headOnly
-				? `head -c ${HEAD_BYTES} ${shellQuote(file.rel)} 2>/dev/null`
+				? `{ head -c ${HEAD_BYTES} ${shellQuote(file.rel)}; echo; echo '${TAIL_MARK}'; tail -c ${TAIL_BYTES} ${shellQuote(file.rel)}; } 2>/dev/null`
 				: `cat ${shellQuote(file.rel)} 2>/dev/null`;
 			const text = await this.run(host, `cd ~/.claude/projects 2>/dev/null && ${read}`);
 			const entry = text ? await this.parse(host, file, text) : null;
-			if (entry && headOnly) entry.partial = true;
+			if (entry && headOnly) {
+				entry.partial = true;
+				entry.ends = true;
+				// No whole reply in the end that was read: the model is not known.
+				const tail = text.split(`\n${TAIL_MARK}\n`).pop();
+				if (!tail.split('\n').some((line) => line.endsWith('}') && line.startsWith('{') && line.includes('"type":"assistant"') && line.includes('"model":"'))) entry.model = null;
+			}
 			this.cache.set(file.key, { host, entry, rel: file.rel, mtime: file.mtime, size: file.size, sessionId: path.basename(file.rel, '.jsonl') });
 			changed = true;
 		}

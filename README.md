@@ -1,7 +1,8 @@
 # Agent View
 
 One panel for every AI chat in your VS Code window. Claude Code and Codex conversations become
-rows in a tree view — live status, context size, API-equivalent cost, running subagents — with
+rows in a tree view — live status, model, running subagents, with context size and API-equivalent
+cost in the hover text — with
 your account's rate-limit windows drawn as bars above them.
 
 ![Agent View — chats, subagents and usage bars](docs/screenshot.jpg)
@@ -10,16 +11,19 @@ your account's rate-limit windows drawn as bars above them.
 
 | Element | Meaning |
 | --- | --- |
-| `450k/1.0M` | Context in play vs the model's window — the last request's input + cache |
-| `$12.34` | What the session's tokens (subagents included) would bill at list API rates. A Claude subscription is not billed this way; it is a what-if figure |
+| `Opus 5.6` | The model the chat runs on, by its name in the model menu of Claude Code or Antigravity; Codex rows show the model id. A chat whose model is not known shows nothing here |
+| monitor with a logo on its screen | A chat on another machine; the logo names its program (Claude Code or Antigravity) |
 | blue `●` badge | The agent is working right now: from your message on (also while it still thinks before the first word), through tool calls, retries and hook feedback, and while background agents, workflows or monitors it waits for still run |
 | orange `?` badge | The agent asked a question (or shows a plan to approve) and is blocked on your answer. Answered questions clear at once |
 | green `●` badge | The agent replied and you have not read it yet. Clears when you look at the tab, or when you reply. Right-click an open chat → **Mark as Unread** makes a read chat green again, to answer later: it stays green until you open it again (after switching to another tab) or reply in it |
-| `⠹` child rows | Subagents working in the last 2 minutes, named by their spawn description, with model, total tokens, age and cost. Codex subagents appear the same way, named by the nickname Codex gave them. The rows start closed: the chat's own line says how many agents run, and the arrow in front of the chat shows them |
-| `🕘` rows | Chats whose tab was closed; click to reopen the session. A chat still running without a tab here reads "open elsewhere", or "in Claude's side panel" when Claude Code's own side panel shows it. Tabs in the side column read "side panel" |
+| `⠹` child rows | Subagents working in the last 2 minutes, named by their spawn description, with model, total tokens, age and cost. Codex subagents appear the same way, named by the nickname Codex gave them. The rows start closed: the arrow in front of the chat shows them, and the chat's hover text says how many agents run |
+| `🕘` rows | Chats whose tab was closed; click to reopen the session. The hover text says when a chat still runs without a tab here, or sits in Claude Code's own side panel |
 | "N tabs without a transcript" | Open Claude tabs with nothing to list: a new chat with no message sent yet, or a chat whose transcript is no longer on this machine (Claude Code deletes chats idle longer than `cleanupPeriodDays`, 30 days unless set). Click to show or hide them |
 
-Hover any row for the full breakdown (model, turns, cache reads/writes, reset times).
+Hover a chat for everything else: status, time of the turn or of the last activity, context in
+play against the model's window (`450k/1.0M`: the last request's input + cache), tokens, cost,
+host of a remote chat, archived or not. The cost is what the session's tokens (subagents
+included) would bill at list API rates; a Claude subscription is not billed this way.
 
 The list is one history of both tools, newest first: open and closed Claude chats and
 Codex chats, ordered by their last activity the way Claude Code's and Codex's own
@@ -257,7 +261,7 @@ A chat renamed while it runs keeps its old address until it is opened again;
 
 Long jobs belong on a server. With `openEditorsTools.remoteHosts` set to ssh
 hosts, the chats those hosts ran (Claude Code transcripts under
-`~/.claude/projects` there) join this list with their host in the row. Click
+`~/.claude/projects` there) join this list with a monitor in the icon and their host in the hover text. Click
 one and it opens `claude --resume` on that host in a terminal, so the chat
 continues where the work runs.
 
@@ -268,7 +272,7 @@ here, so it shows even when the host is off, and the host gets the same
 Transcripts are read over ssh once a minute, in the background — a render
 never waits on the network. A file that changed is fetched once; one untouched
 is not fetched again. A transcript too large to read in full still answers with
-its title, host and age, without token figures. A host that is off backs off and
+its title, model, host and age, without token figures. A host that is off backs off and
 is tried again — the row keeps its last known state meanwhile.
 
 The host needs `claude` on `PATH`, a key-based ssh login, and one working
@@ -305,12 +309,12 @@ first use at a side panel's width (30 %) and remembered per workspace. Every Cla
 move is a tab move, so a chat in the middle of a turn keeps working, and its
 background shells and monitors keep running. Open in Middle moves it back.
 Arrange Layout keeps the side column at the right edge. A tab dragged out of the
-side column by hand leaves it. Side-column rows read "side panel".
+side column by hand leaves it. The hover text of a side-column row says "side panel".
 
 Claude Code's own side panel is not used for this. Claude Code cannot hand a running
 chat between its side panel and a tab: opening a tab on a chat its side panel holds
 only reveals the side panel again. A chat that got into Claude Code's side panel
-through Claude Code itself reads "in Claude's side panel". Open in Middle or Open in
+through Claude Code itself says so in its hover text. Open in Middle or Open in
 Side Panel on it ends that chat's process, which this window's Claude Code must have
 started (checked by parent process, name and start time), and opens it as a tab.
 The transcript stays. A chat at work asks first. A chat whose process runs in
@@ -421,7 +425,7 @@ minutes.
 
 Web search in a DeepSeek chat runs on Claude (`claude-sonnet-5`), because only
 Anthropic can run that server tool. In the Chats panel a chat whose current model
-is DeepSeek shows the DeepSeek logo, and its cost is the amount OpenRouter actually
+is DeepSeek shows the DeepSeek logo, and the cost in its hover text is the amount OpenRouter actually
 billed. **Model Router: Status** shows the port, key, provider order and the last
 requests; **Model Router: Re-check OpenRouter Providers** re-runs the check.
 
@@ -800,7 +804,7 @@ Everything runs locally. Concretely, the extension:
 
 The Claude name and logo are trademarks of Anthropic, PBC. The ChatGPT/Codex name and logo are
 trademarks of OpenAI. The DeepSeek name and logo are trademarks of DeepSeek; the logo file comes
-from LobeHub's icon set. They are used here to identify those products; the logo files are not
+from LobeHub's icon set. The monitor of a remote chat is from Microsoft's Codicons (CC BY 4.0). They are used here to identify those products; the logo files are not
 covered by this project's MIT licence, and this project is not affiliated with or endorsed by
 Anthropic, OpenAI or DeepSeek.
 

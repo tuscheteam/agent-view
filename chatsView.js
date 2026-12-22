@@ -1882,6 +1882,37 @@ const bareModelId = (m) => String(m || '').replace(/\[[^\]]*\]$/, '');
 // router maps it to (an older DeepSeek id to its successor).
 const samePickerModel = (row, model) => bareModelId(row) === bareModelId(model) || bareModelId(row) === resolveAliasedModel(bareModelId(model));
 
+// The model behind the name of a Claude row: the label the model menu gives it
+// ("Opus 5.6"), else the name read out of the id ("claude-opus-4-8" is
+// "Opus 4.8"), else the id without its vendor. A pick Claude Code recorded by
+// display text stays as it is. null: not known, the row then shows nothing.
+function claudeModelName(model) {
+	const bare = bareModelId(String(model || '').trim());
+	if (!bare || bare.startsWith('<') || /^default$/i.test(bare)) return null;
+	const json = readSettingsFile(path.join(claudeConfigDir(), 'settings.json'));
+	const options = json && json.modelPicker && Array.isArray(json.modelPicker.options) ? json.modelPicker.options : [];
+	const row = options.find((o) => o && typeof o.model === 'string' && typeof o.label === 'string' && o.label.trim() && samePickerModel(o.model, bare));
+	if (row) return row.label.trim();
+	const word = (w) => w[0].toUpperCase() + w.slice(1).toLowerCase();
+	if (CLAUDE_FAMILIES.includes(bare.toLowerCase())) {
+		// A name never breaks the list: settings that lead nowhere leave the word.
+		let id = '';
+		try { id = bareModelId(resolveClaudeModel(bare)); } catch (_) { /* a menu row the router would have to serve */ }
+		return !id || CLAUDE_FAMILIES.includes(id.toLowerCase()) ? word(bare) : claudeModelName(id);
+	}
+	const named = /(?:^|[./])claude-([a-z]+)-(\d{1,2})(?!\d)(?:[-.](\d{1,2})(?!\d))?/i.exec(bare);
+	if (named) return `${word(named[1])} ${named[2]}${named[3] ? `.${named[3]}` : ''}`;
+	const older = /(?:^|[./])claude-(\d{1,2})(?:[-.](\d{1,2}))?-([a-z]+)/i.exec(bare);
+	if (older) return `${word(older[3])} ${older[1]}${older[2] ? `.${older[2]}` : ''}`;
+	return bare.split('/').pop();
+}
+
+// One more line in the hover text of a row, whichever form it has.
+function addHoverLine(item, text) {
+	if (item.tooltip && typeof item.tooltip === 'object') item.tooltip.appendMarkdown(`\n\n${text}`);
+	else item.tooltip = [item.tooltip, text].filter(Boolean).join('\n');
+}
+
 // The model a chat an agent opens starts on, from what the agent typed: a row
 // of the model menu by its id or its label ("Fable 5.2"), a family name
 // (fable, opus, sonnet, haiku; the id the env of Claude Code's settings gives
@@ -1944,6 +1975,25 @@ function currentModelOf(data, liveStart, defaultModel) {
 	// "Opus 5.6", or the id for a menu row it does not name.
 	if (pickedAt > replyAt) return { model: /^default\b/i.test(String(data.pickedModel)) ? defaultModel : data.pickedModel, reason: 'picked' };
 	return { model: data.model, reason: 'reply' };
+}
+
+// currentModelOf for a row, with two things it does not know. The model router
+// puts a chat that ran on one of its models back on it after a restart (the
+// pin rememberModels writes wins over the default Claude Code sends), and a
+// pick of the default names the model when the settings do not.
+function rowModelOf(data, liveStart, defaultModel) {
+	const now = currentModelOf(data, liveStart, defaultModel);
+	if (!data) return now;
+	const picked = (data.pickedAt || 0) > (data.modelAt || 0) ? data.pickedModel : null;
+	if (now.reason === 'restarted') {
+		const last = picked || data.model;
+		if (isRoutedModel(last) && vscode.workspace.getConfiguration('openEditorsTools').get('modelRouter.enabled', false)) return { model: last, reason: 'pinned' };
+	}
+	if (now.reason === 'picked' && !now.model) {
+		const named = /\(([^)]+)\)/.exec(String(picked));
+		if (named) return { model: named[1], reason: 'picked' };
+	}
+	return now;
 }
 
 // Only states that want something from you earn a dot. A chat you have already
@@ -4128,6 +4178,15 @@ class PendingSectionQueue {
 }
 const pendingSections = new PendingSectionQueue();
 
+// Age, tokens and running agents of a Codex row, for its hover text.
+function codexFigures(data, agents = 0) {
+	return [
+		agents ? `Working now: ${agents} agent${agents > 1 ? 's' : ''}` : null,
+		formatAge(data.lastActivity) && `Last activity: ${formatAge(data.lastActivity)}`,
+		data.tokens ? `Tokens used: ${data.tokens.toLocaleString()}` : null,
+	].filter(Boolean).join('\n');
+}
+
 class ChatsProvider {
 	constructor(index, extensionUri, decorations, seen) {
 		this.index = index;
@@ -4142,6 +4201,13 @@ class ChatsProvider {
 		this.codexIcon = vscode.Uri.joinPath(extensionUri, 'resources', 'codex.svg');
 		this.deepseekIcon = vscode.Uri.joinPath(extensionUri, 'resources', 'deepseek.svg');
 		this.antigravityIcon = vscode.Uri.joinPath(extensionUri, 'resources', 'antigravity.svg');
+		// A chat on another machine: the monitor with the logo of its program on
+		// the screen. VS Code draws one 16 px icon per row, so both share it.
+		const remoteIcon = (kind) => ({
+			light: vscode.Uri.joinPath(extensionUri, 'resources', `remote-${kind}-light.svg`),
+			dark: vscode.Uri.joinPath(extensionUri, 'resources', `remote-${kind}-dark.svg`),
+		});
+		this.remoteIcons = { claude: remoteIcon('claude'), antigravity: remoteIcon('antigravity') };
 		this.codex = new CodexIndex();
 		this.antigravity = new AntigravityIndex();
 		// codexTabs() is a free function shared by commands that run outside
@@ -4627,7 +4693,7 @@ class ChatsProvider {
 			state = withBackground(state, isLive, subagents.running, tasks, data && data.lastReplyAt);
 			return { ...t, kind: 'claude', data, state, subagents, subs: subagents.running, tasks, noTranscript,
 				// A process an agent started on a model runs on it until its first answer says so.
-				current: currentModelOf(data, data && live.has(data.sessionId) ? live.get(data.sessionId) : null, (data && (launchOf(data.sessionId, live) || {}).model) || defaultModel) };
+				current: rowModelOf(data, data && live.has(data.sessionId) ? live.get(data.sessionId) : null, (data && (launchOf(data.sessionId, live) || {}).model) || defaultModel) };
 		});
 		// Cross-provider: a Codex exec thread that wrote within the last
 		// SUBAGENT_ACTIVE_MS is shown under the Claude session closest to
@@ -4755,7 +4821,9 @@ class ChatsProvider {
 				// A live process with no tab here: the chat sits in the side
 				// panel, another window or a terminal. Not closed.
 				const isLive = live.has(entry.sessionId);
-				rows.push({ kind: 'claude-closed', data: entry, live: isLive, side: isLive && sideHeld.has(entry.sessionId) });
+				// The model a running one is on; a closed one shows its last.
+				const runs = isLive ? rowModelOf(entry, live.get(entry.sessionId), (launchOf(entry.sessionId, live) || {}).model || defaultModel).model : entry.model;
+				rows.push({ kind: 'claude-closed', data: entry, live: isLive, side: isLive && sideHeld.has(entry.sessionId), runs });
 			}
 			const openCodexIds = new Set(rows.filter((r) => r.kind === 'codex').map((r) => r.conversationId));
 			const liveSince = Date.now() - CODEX_LIVE_MS;
@@ -4846,7 +4914,7 @@ class ChatsProvider {
 		const items = rows.map((row) => {
 			const item = row.kind === 'codex' ? this._codexItem(row)
 				: row.kind === 'codex-live' ? this._codexLiveItem(row)
-				: row.kind === 'claude-closed' ? this._closedClaudeItem(row.data, row.live, row.side)
+				: row.kind === 'claude-closed' ? this._closedClaudeItem(row.data, row.live, row.side, row.runs)
 				: row.kind === 'codex-hidden' ? this._hiddenCodexItem(row)
 				: row.kind === 'antigravity-hidden' ? this._hiddenAntigravityItem(row)
 				: row.kind === 'claude-hidden' ? this._hiddenClaudeItem(row)
@@ -4889,7 +4957,7 @@ class ChatsProvider {
 			}
 			if (archivedChats.has(key)) {
 				x.item.contextValue = `${x.item.contextValue}Archived`;
-				x.item.description = ['archived', x.item.description].filter(Boolean).join(' · ');
+				addHoverLine(x.item, 'Archived.');
 			}
 			return { item: x.item, key, row };
 		});
@@ -5140,18 +5208,20 @@ class ChatsProvider {
 		item.contextValue = 'remoteChat';
 		// The rename command needs the row's own record, not the item.
 		item.remoteRow = data;
-		item.iconPath = new vscode.ThemeIcon('vm');
-		// A transcript too big to read in full has no trustworthy token figures;
-		// the row shows the host and the age instead of a made-up number.
-		item.description = [data.host, formatAge(data.lastActivity), data.partial ? null : formatTokens(data.contextTokens), data.partial ? null : formatCost(data.cost)].filter(Boolean).join(' · ');
+		// data.kind names the program; only Claude Code runs remotely so far.
+		const antigravity = data.kind === 'antigravity';
+		item.iconPath = this.remoteIcons[antigravity ? 'antigravity' : 'claude'];
+		item.description = (antigravity ? this.antigravity.modelName(data.model) : claudeModelName(data.model)) || '';
 		const md = new vscode.MarkdownString();
 		md.appendMarkdown(`**${title}** _(${data.host})_\n\n`);
 		md.appendMarkdown(`| | |\n|---|---|\n`);
+		md.appendMarkdown(`| Agent | ${antigravity ? 'Antigravity' : 'Claude Code'} |\n`);
 		md.appendMarkdown(`| Host | ${data.host} |\n`);
 		md.appendMarkdown(`| Session | \`${data.sessionId}\` |\n`);
 		if (data.model) md.appendMarkdown(`| Model | \`${data.model}\` |\n`);
 		md.appendMarkdown(`| Last activity | ${formatAge(data.lastActivity)} |\n`);
 		if (data.messages) md.appendMarkdown(`| Replies | ${data.messages} |\n`);
+		// A transcript too big to read in full has no trustworthy token figures.
 		if (data.partial) md.appendMarkdown(`| Transcript | too large to read in full; token figures unavailable |\n`);
 		else {
 			md.appendMarkdown(`| Context | ${formatTokens(data.contextTokens)} |\n`);
@@ -5167,23 +5237,27 @@ class ChatsProvider {
 		return item;
 	}
 
-	_closedClaudeItem(data, live = false, inSidePanel = false) {
+	_closedClaudeItem(data, live = false, inSidePanel = false, model = data.model) {
 		const stored = chatNames.get(`claude:${data.sessionId}`);
 		const item = new vscode.TreeItem(namedLabel(stored, data, data.title), vscode.TreeItemCollapsibleState.None);
 		item.givenName = data.customTitle || stored || null;
 		item.id = `closed:${data.sessionId}`;
 		item.chatData = data;
 		// The logo, open or closed — a row says which agent it is before it
-		// says how old it is; "closed" in the description carries the state.
+		// says how old it is; the hover text carries the state.
 		item.iconPath = this.icon;
 		item.contextValue = 'closedClaudeChat';
-		const where = inSidePanel ? "in Claude's side panel" : live ? 'open elsewhere' : 'closed';
-		item.description = [formatAge(data.lastActivity), where, formatCost(data.cost)].join(' · ');
+		item.description = claudeModelName(model) || '';
 		item.tooltip = inSidePanel
 			? `${data.title} — in Claude Code's own side panel. Click to show it there. Right-click → Open in Middle or Open in Side Panel moves it into a tab; Claude Code cannot hand a running chat out of its side panel, so that move restarts the chat's process (its transcript stays).`
 			: live
 				? `${data.title} — running without a tab in this window (another window, a terminal or Claude Code's own side panel). Click to open it here in a tab; a chat in Claude Code's side panel opens there.`
 				: `${data.title} — closed. Click to reopen this session in a tab.`;
+		addHoverLine(item, [
+			formatAge(data.lastActivity) && `Last activity: ${formatAge(data.lastActivity)}`,
+			data.contextTokens ? `Context: ${formatTokens(data.contextTokens)}${data.contextLimit ? `/${formatTokens(data.contextLimit)}` : ''}` : null,
+			`API-equivalent cost: ${formatCost(data.cost)}`,
+		].filter(Boolean).join('\n'));
 		item.command = {
 			command: 'openEditorsTools.reopenClaudeSession',
 			title: 'Reopen session',
@@ -5234,14 +5308,9 @@ class ChatsProvider {
 				return child;
 			});
 		}
-		item.description = [
-			allSubs.length ? `${allSubs.length} agent${allSubs.length > 1 ? 's' : ''}` : null,
-			formatAge(data.lastActivity),
-			data.tokens ? `${formatTokens(data.tokens)} tok` : null,
-			data.model,
-			'sidebar',
-		].filter(Boolean).join(' · ');
+		item.description = data.model || '';
 		item.tooltip = `${data.title} — running in the Codex sidebar. Click to open it.`;
+		addHoverLine(item, codexFigures(data, allSubs.length));
 		return item;
 	}
 
@@ -5388,12 +5457,7 @@ class ChatsProvider {
 
 		const live = state === 'running' || state === 'question';
 		const elapsed = live && data.lastUserAt ? formatSpan(Math.max(0, Date.now() - data.lastUserAt)) : null;
-		item.description = [
-			hasSubs ? `${subs.length} agent${subs.length > 1 ? 's' : ''}` : null,
-			live ? (elapsed ? `${elapsed} turn` : 'working…') : formatAge(data.lastActivity),
-			data.contextTokens ? `${formatTokens(data.contextTokens)}/${formatTokens(data.contextLimit)}` : null,
-			data.model || null,
-		].filter(Boolean).join(' · ');
+		item.description = this.antigravity.modelName(data.model) || '';
 
 		const pct = data.contextLimit && data.contextTokens ? Math.round((data.contextTokens / data.contextLimit) * 100) : 0;
 		const md = new vscode.MarkdownString();
@@ -5401,7 +5465,9 @@ class ChatsProvider {
 		md.appendMarkdown(`| | |\n|---|---|\n`);
 		md.appendMarkdown(`| Agent | Antigravity |\n`);
 		md.appendMarkdown(`| Status | ${(DECORATION[state] && DECORATION[state].tooltip) || 'Idle'} |\n`);
+		if (hasSubs) md.appendMarkdown(`| Working now | ${subs.length} agent${subs.length > 1 ? 's' : ''} |\n`);
 		if (data.model) md.appendMarkdown(`| Model | \`${data.model}\` |\n`);
+		if (elapsed) md.appendMarkdown(`| Turn so far | ${elapsed} |\n`);
 		md.appendMarkdown(`| Last activity | ${formatAge(data.lastActivity)} |\n`);
 		if (data.contextTokens) md.appendMarkdown(`| Context in play | ${data.contextTokens.toLocaleString()} / ${data.contextLimit.toLocaleString()} (${pct}%) |\n`);
 		if (data.turns) md.appendMarkdown(`| Turns | ${data.turns.toLocaleString()} |\n`);
@@ -5424,8 +5490,9 @@ class ChatsProvider {
 		// agent it is before it says how old it is.
 		item.iconPath = this.codexIcon;
 		item.contextValue = 'closedCodexChat';
-		item.description = [formatAge(row.data.lastActivity), 'closed', row.data.model].filter(Boolean).join(' · ');
+		item.description = row.data.model || '';
 		item.tooltip = `${row.data.title} — closed Codex thread. Click to open it.`;
+		addHoverLine(item, codexFigures(row.data));
 		item.command = {
 			command: 'openEditorsTools.openCodexHere',
 			title: 'Open thread',
@@ -5453,12 +5520,10 @@ class ChatsProvider {
 		};
 
 		if (!conversationId) {
-			item.description = 'new agent';
 			item.tooltip = 'Fresh Codex agent — appears with metadata once the conversation is underway.';
 			return item;
 		}
 		if (!data) {
-			item.description = 'no thread record';
 			item.tooltip = `Codex conversation ${conversationId} is not in ~/.codex.`;
 			return item;
 		}
@@ -5489,17 +5554,13 @@ class ChatsProvider {
 			});
 		}
 
-		item.description = [
-			allSubs.length ? `${allSubs.length} agent${allSubs.length > 1 ? 's' : ''}` : null,
-			formatAge(data.lastActivity),
-			data.tokens ? `${formatTokens(data.tokens)} tok` : null,
-			data.model,
-		].filter(Boolean).join(' · ');
+		item.description = data.model || '';
 
 		const md = new vscode.MarkdownString();
 		md.appendMarkdown(`**${tab.label}**\n\n`);
 		md.appendMarkdown(`| | |\n|---|---|\n`);
 		md.appendMarkdown(`| Agent | Codex |\n`);
+		if (allSubs.length) md.appendMarkdown(`| Working now | ${allSubs.length} agent${allSubs.length > 1 ? 's' : ''} |\n`);
 		if (data.model) md.appendMarkdown(`| Model | \`${data.model}\` |\n`);
 		if (data.effort) md.appendMarkdown(`| Effort | ${data.effort} |\n`);
 		md.appendMarkdown(`| Last activity | ${formatAge(data.lastActivity)} |\n`);
@@ -5633,11 +5694,9 @@ class ChatsProvider {
 			// No session id to place yet: the right-click menu skips this row.
 			item.contextValue = 'claudeChatPending';
 			if (row.noTranscript === 'gone') {
-				item.description = 'no transcript on disk';
 				item.tooltip = 'This tab\'s session has no transcript on this machine, usually because Claude Code\'s cleanup deleted it after `cleanupPeriodDays` of inactivity. The tab cannot resume it.';
 			} else {
-				item.description = tab.isDirty ? 'working…' : 'no message yet';
-				item.tooltip = 'A new chat: it gets a transcript with its first message.';
+				item.tooltip = `A new chat${tab.isDirty ? ', working' : ' with no message yet'}: it gets a transcript with its first message.`;
 			}
 			return item;
 		}
@@ -5653,14 +5712,11 @@ class ChatsProvider {
 		const quietAges = data && data.sessionId ? tasks.map((t) => taskQuietFor(t, data.sessionId)) : [];
 		const allQuiet = tasks.length > 0 && quietAges.every((q) => q > TASK_QUIET_MS);
 		const quietFor = allQuiet ? Math.min(...quietAges) : 0;
-		item.description = [
+		item.description = claudeModelName(current.model) || '';
+		const working = [
 			totalAgentCount ? `${totalAgentCount} agent${totalAgentCount > 1 ? 's' : ''}` : null,
 			tasks.length ? `${tasks.length} task${tasks.length > 1 ? 's' : ''}${allQuiet ? ` silent ${formatSpan(quietFor)}` : ''}` : null,
-			worked ? (live ? `⏱ ${worked}` : `${worked} turn`) : formatAge(data.lastActivity),
-			`${formatTokens(data.contextTokens)}/${formatTokens(data.contextLimit)}`,
-			formatCost(totalCost),
-			row.inSide ? 'side panel' : null,
-		].filter(Boolean).join(' · ');
+		].filter(Boolean).join(', ');
 
 		const billed = data.totals.input + data.totals.output + data.totals.cacheRead
 			+ data.totals.write5m + data.totals.write1h;
@@ -5677,6 +5733,9 @@ class ChatsProvider {
 		const routed = (m) => String(m || '').includes('/');
 		const switchedKind = data.model && (restarted || (row.current && row.current.reason === 'picked')) && routed(data.model) !== routed(nowModel);
 		if (switchedKind) md.appendMarkdown(`| Last reply | \`${data.model}\` |\n`);
+		if (working) md.appendMarkdown(`| Working now | ${working} |\n`);
+		if (row.inSide) md.appendMarkdown(`| Place | side panel |\n`);
+		if (worked) md.appendMarkdown(`| ${live ? 'Turn so far' : 'Last turn'} | ${worked} |\n`);
 		md.appendMarkdown(`| Last activity | ${formatAge(data.lastActivity)} |\n`);
 		md.appendMarkdown(`| Context in play | ${data.contextTokens.toLocaleString()} / ${data.contextLimit.toLocaleString()} (${pct}%) |\n`);
 		md.appendMarkdown(`| Assistant turns | ${data.messages.toLocaleString()} |\n`);
@@ -5732,6 +5791,7 @@ async function gatherViews() {
 
 // Once per install, on the release that introduced the third view: without it
 // the Leaderboard sat alone in a hidden container for anyone with moved views.
+const AGY_MODEL_LABELS_KEY = 'openEditorsTools.antigravityModelLabels';
 const GATHERED_KEY = 'openEditorsTools.viewsGathered.v1';
 async function gatherOnce(context) {
 	if (context.globalState.get(GATHERED_KEY)) return;
@@ -5800,6 +5860,12 @@ function register(context) {
 	});
 	provider.log = log;
 	provider.antigravity.log = log;
+	// The names of its model menu, kept for the time Antigravity is not running.
+	provider.antigravity.modelLabels = context.globalState.get(AGY_MODEL_LABELS_KEY, {}) || {};
+	provider.antigravity.onModelLabels = (labels) => {
+		context.globalState.update(AGY_MODEL_LABELS_KEY, labels);
+		provider.refresh();
+	};
 	// One cache feeds the bars; it repaints them itself whenever a lookup lands.
 	const usage = new UsageCache(() => { usageView.render(); if (!usageView.isVisible()) leaderboardView.render(); accountsView.render(); }, log);
 	// Accounts panel (opt-in). While an added account is in use, the Claude
@@ -8202,7 +8268,7 @@ module.exports = {
 	register,
 	isRevealing: () => revealing > 0,
 	_internal: {
-		readTranscript, currentModelOf, claudeDefaultModel, pickerModelIds, codexInWindow, projectDirFor, ratesFor, usageContribution, isRoutedModel, samePickerModel, formatAge, formatTokens, formatCost,
+		readTranscript, currentModelOf, rowModelOf, claudeModelName, claudeDefaultModel, pickerModelIds, codexInWindow, projectDirFor, ratesFor, usageContribution, isRoutedModel, samePickerModel, formatAge, formatTokens, formatCost,
 		stateOf, withBackground, userRecordEffect, DECORATION, PARSE_STATE_VERSION, liveSessionIds, CodexIndex, codexConversationId,
 		liveSessionRecord, endClaudeProcess, claudeProcessOwner, processTools, sideColumnSessions, sideColumnIndex, claudeColumn, loadSideColumn, codexViewColumn, newCodexInTab, claudeState, ClaudeCodeState, titleMatches,
 		chatRowKey, isMasterName, isQuietName, placementTarget, sectionStore, pendingSections, PendingSectionQueue, SECTIONS_KEY, remoteNames, chatNames, archivedChats, openItems, archiveScope, openItemText, notifyToolItems, RemoteChats, shellQuote, renameCommand,
