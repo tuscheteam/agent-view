@@ -342,6 +342,29 @@ API-equivalent figure: a Claude subscription is not billed this way.
 Clicking a row focuses that chat. There is no API to activate an arbitrary tab and a webview tab
 has no URI to re-open, so it focuses the owning editor group and then jumps by tab index.
 
+### A click on a row that was just repainted (0.16.37)
+
+"Actual command not found, wanted to execute openEditorsTools.focusChat /54984" came up 23 times
+between 2026-12-11 and 2026-12-23, without a broken tree: the Agent View log shows no rebuild around
+any of them, and the last one fell into ten minutes with no root render at all.
+- **Cause.** VS Code (read in 1.151.1, `CommandsConverter.toInternal`) keeps a row command with
+  arguments in a table of the extension host, under "<command> /<number>". `_refreshNode` drops the
+  old number on every repaint, before the window has the new one. A click that waits while the
+  extension host builds the list, or that the window handles before the repaint, still carries the
+  old number.
+- **Wrong chat.** The arguments were the group and tab index at the last build. With `recentFirst`
+  moving each clicked tab to the front, a click before the next build opened another chat.
+- **Fix.** A command without arguments travels by its name and has no table entry. `rowCommands`
+  gives every chat its own command (`_openEditorsTools.row:claude:<session>`), which stays registered
+  for the life of the window. What it does is looked up at the click: the newest build of the list
+  says it, and `showTab()` finds the tab by its Tab object, at its position of that moment. A Claude
+  chat whose tab is gone goes through `reopenClaudeSession`.
+- **Fewer repaints.** Tokens, cost and age in the hover text change with every transcript write. A
+  row where only that text changed is repainted at most every 30 s (`TOOLTIP_REPAINT_MS`).
+- `tests/rowclicktest.js` holds a copy of VS Code's table and clicks rows drawn before the repaint.
+  In two real VS Code windows with writing chats, the same clicks gave the error and wrong chats on
+  0.16.36 and neither on 0.16.37.
+
 ### Subagent rows, the spinner and a tree that broke for good (0.16.7)
 
 On 2026-11-13, 2026-11-23, 2026-11-29 and 2026-11-30 the Chats view broke the same way:
@@ -408,7 +431,7 @@ Since 0.16.11:
 - **In-place updates.** `refresh()` builds the list in `_buildRoot()` without touching the tree.
   When the same rows stand in the same order and nesting, `_patch()` copies the new fields onto the
   rows VS Code already shows and fires only the rows whose label, description, tooltip, icon,
-  context value, URI or command changed. A leaf repaint fetches no children, so no bar shows. A
+  context value, URI or command changed (a tooltip alone at most every 30 s, since 0.16.37). A leaf repaint fetches no children, so no bar shows. A
   row that came, went or moved still gets a root render, which builds the list anew.
 - **Closed sections are stored.** `sectionStore.state.collapsed` (workspace state) lists the
   sections the user closed, written from `onDidCollapseElement` and `onDidExpandElement`. A section

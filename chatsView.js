@@ -976,12 +976,21 @@ const TREE_STRIKES = 2;
 const TREE_REBUILD_GAP_MS = 60000;
 // Row fields an in-place update leaves alone: the row's identity, its place
 // in the tree and whether VS Code shows it open (VS Code keeps that itself).
-const PATCH_KEEP = new Set(['id', 'collapsibleState', 'subagentItems', 'parentItem']);
+const PATCH_KEEP = new Set(['id', 'collapsibleState', 'subagentItems', 'parentItem', 'paintedTooltip', 'tooltipAt']);
 // Appended to the id of a row while it has child rows, so VS Code builds the
 // row anew, open, when its first child row appears (see _buildRoot).
 const PARENT_ID_SUFFIX = '#rows';
-// Everything VS Code draws for a row, as one string: two rows with the same
-// key look the same, so a repaint can be skipped.
+// The hover text of a running chat (tokens, cost, age) changes with every
+// transcript write. A row where nothing else changed is repainted for its
+// hover text at most this often.
+const TOOLTIP_REPAINT_MS = 30000;
+const tooltipKeyOf = (item) => {
+	const t = item.tooltip;
+	return t && typeof t === 'object' ? `md:${t.value}` : String(t === undefined || t === null ? '' : t);
+};
+// Everything VS Code draws for a row in the list, as one string: two rows with
+// the same key look the same, so a repaint can be skipped. The hover text is
+// compared on its own (tooltipKeyOf).
 function visibleKeyOf(item) {
 	const icon = (i) => {
 		if (!i) return '';
@@ -995,7 +1004,7 @@ function visibleKeyOf(item) {
 	const label = item.label && typeof item.label === 'object' ? json(item.label) : String(item.label === undefined ? '' : item.label);
 	const cmd = item.command ? `${item.command.command}|${json(item.command.arguments || [])}` : '';
 	return [
-		label, text(item.description), text(item.tooltip), icon(item.iconPath), item.contextValue || '',
+		label, text(item.description), icon(item.iconPath), item.contextValue || '',
 		item.resourceUri ? String(item.resourceUri) : '', cmd,
 		item.checkboxState === undefined ? '' : json(item.checkboxState),
 		item.accessibilityInformation ? json(item.accessibilityInformation) : '',
@@ -3419,6 +3428,101 @@ async function activateTab(groupIndex, tabIndex) {
 	await vscode.commands.executeCommand('workbench.action.openEditorAtIndex', tabIndex);
 }
 
+// ── Row clicks ─────────────────────────────────────────────────────────────
+// VS Code (read in 1.151) keeps a row command WITH arguments in a table of the
+// extension host, under "<command> /<number>", and gives the row a new number
+// on every repaint. The old number is dropped before the window has the new
+// one, so a click that lands during a repaint answered "Actual command not
+// found, wanted to execute openEditorsTools.focusChat /54984" (23 times in
+// December 2026). A command WITHOUT arguments travels by its name alone and has
+// no such table. So every row gets a command of its own, named after its chat,
+// and what the click does is looked up when it runs: the newest build of the
+// list says it. The leading underscore keeps the names out of the Keyboard
+// Shortcuts editor. A name stays registered until the window closes, because a
+// row the window still shows can be older than the list.
+const ROW_COMMAND = '_openEditorsTools.row:';
+const rowCommands = {
+	runs: new Map(),
+	registered: [],
+	clicks: 0, // counts row clicks: an older one gives way (see showTab)
+	of(key, title, run) {
+		const command = `${ROW_COMMAND}${key}`;
+		if (!this.runs.has(command)) {
+			this.registered.push(vscode.commands.registerCommand(command, () => {
+				this.clicks += 1;
+				const now = this.runs.get(command);
+				return now ? now() : undefined;
+			}));
+		}
+		this.runs.set(command, run);
+		return { command, title };
+	},
+	dispose() {
+		for (const d of this.registered.splice(0)) { try { d.dispose(); } catch (_) { /* gone */ } }
+		this.runs.clear();
+	},
+};
+// A tab with no chat id yet (a new chat) gets its command by the tab itself.
+const tabNumbers = new WeakMap();
+let lastTabNumber = 0;
+function tabKey(tab) {
+	if (!tabNumbers.has(tab)) tabNumbers.set(tab, ++lastTabNumber);
+	return `tab:${tabNumbers.get(tab)}`;
+}
+// Where a tab sits right now, or null when it is gone.
+function tabPosition(tab) {
+	const all = vscode.window.tabGroups.all;
+	for (let groupIndex = 0; groupIndex < all.length; groupIndex++) {
+		const tabIndex = all[groupIndex].tabs.indexOf(tab);
+		if (tabIndex !== -1) return { groupIndex, tabIndex };
+	}
+	return null;
+}
+// Brings a tab to the front, wherever it sits by now. False when it is gone or
+// VS Code did not focus its group: openEditorAtIndex counts in the focused
+// group, so going on would open another chat. When another row is clicked
+// meanwhile, that click decides and this one stops, which counts as done.
+async function showTab(tab) {
+	const click = rowCommands.clicks;
+	for (let attempt = 0; attempt < 2; attempt++) {
+		const at = tabPosition(tab);
+		if (!at) return false;
+		await focusGroup(at.groupIndex);
+		if (rowCommands.clicks !== click) return true;
+		// recentFirst may be moving the tab clicked before this one.
+		const now = tabPosition(tab);
+		if (!now) return false;
+		if (vscode.window.tabGroups.all[now.groupIndex].isActive === false) continue;
+		await vscode.commands.executeCommand('workbench.action.openEditorAtIndex', now.tabIndex);
+		if (rowCommands.clicks !== click) return true;
+		const group = vscode.window.tabGroups.all.find((g) => g.isActive);
+		if (group && group.activeTab === tab) return true;
+	}
+	return false;
+}
+// A Claude chat: its tab, else Claude Code brings up the session itself (it
+// focuses the panel that holds the session, or opens the closed chat).
+async function showClaudeChat(sessionId, tab) {
+	if (tab && await showTab(tab)) return;
+	const moved = sessionTab(sessionId);
+	if (moved && moved.tab !== tab && await showTab(moved.tab)) return;
+	await vscode.commands.executeCommand('openEditorsTools.reopenClaudeSession', sessionId);
+}
+async function showCodexChat(conversationId, tab) {
+	if (tab && await showTab(tab)) return;
+	const moved = codexTabs().find((t) => t.conversationId === conversationId);
+	if (moved && moved.tab !== tab && await showTab(moved.tab)) return;
+	await vscode.commands.executeCommand('openEditorsTools.openCodexHere', conversationId);
+}
+// A new chat has no id to look for. A tab moved to another column is a new Tab
+// object, so a tab that is gone may still be there under the same name: taken
+// when only one tab carries it.
+async function showNewChat(tab, tabs) {
+	if (await showTab(tab)) return;
+	const same = tabs().filter((t) => t.tab.label === tab.label);
+	if (same.length === 1 && same[0].tab !== tab) await showTab(same[0].tab);
+}
+
 function formatAge(ms) {
 	if (!ms) return '';
 	const mins = Math.floor((Date.now() - ms) / 60000);
@@ -4299,6 +4403,7 @@ class ChatsProvider {
 		this._fullRender = false;
 		this._rootSeq = 0;
 		this._parkTimer = null;
+		this._tooltipTimer = null;
 		// "N open items" rows the user opened, by row id; they start closed.
 		this.openGroupsExpanded = new Set();
 		// Counted for the 10-minute line in the Agent View log.
@@ -5232,23 +5337,38 @@ class ChatsProvider {
 	// differ, also inside a closed section: VS Code keeps those rows and
 	// shows them as they were when the section opens again, so they must be
 	// repainted too. A row the tree does not hold is dropped by VS Code.
+	// A row where only the hover text changed waits until its last repaint is
+	// TOOLTIP_REPAINT_MS old; _tooltipTimer brings the text that waits.
 	_patch(oldList, newList) {
 		const shape = (list) => (list || []).map((it) => `${it.id}${it.collapsibleState ? '+' : '-'}(${shape(it.subagentItems)})`).join(',');
 		if (!oldList.length || shape(oldList) !== shape(newList)) return null;
 		const pairs = new Map();
 		const changed = [];
+		const at = Date.now();
+		let wait = 0;
 		const walk = (olds, news) => {
 			olds.forEach((o, i) => {
 				const n = news[i];
 				pairs.set(n, o);
 				const before = visibleKeyOf(o);
+				if (o.paintedTooltip === undefined) o.paintedTooltip = tooltipKeyOf(o);
 				for (const k of Object.keys(o)) if (!PATCH_KEEP.has(k) && !Object.prototype.hasOwnProperty.call(n, k)) delete o[k];
 				for (const k of Object.keys(n)) if (!PATCH_KEEP.has(k)) o[k] = n[k];
-				if (visibleKeyOf(o) !== before) changed.push(o);
+				const tooltip = tooltipKeyOf(o);
+				const due = (o.tooltipAt || 0) + TOOLTIP_REPAINT_MS - at;
+				if (visibleKeyOf(o) !== before || (tooltip !== o.paintedTooltip && due <= 0)) {
+					o.paintedTooltip = tooltip;
+					o.tooltipAt = at;
+					changed.push(o);
+				} else if (tooltip !== o.paintedTooltip) wait = wait ? Math.min(wait, due) : due;
 				walk(o.subagentItems || [], n.subagentItems || []);
 			});
 		};
 		walk(oldList, newList);
+		if (wait && !this._tooltipTimer) {
+			this._tooltipTimer = setTimeout(() => { this._tooltipTimer = null; this.refresh(); }, wait + 50);
+			if (typeof this._tooltipTimer.unref === 'function') this._tooltipTimer.unref();
+		}
 		return { pairs, changed };
 	}
 
@@ -5307,11 +5427,8 @@ class ChatsProvider {
 		}
 		md.appendMarkdown(`\n_Click to continue this chat${remoteInPanel() ? '' : ` in a terminal on ${data.host}`}._`);
 		item.tooltip = md;
-		item.command = {
-			command: 'openEditorsTools.openRemoteChat',
-			title: 'Continue on the host',
-			arguments: [data.host, data.sessionId, data.cwd, !!data.login],
-		};
+		item.command = rowCommands.of(`remote:${data.host}:${data.sessionId}`, 'Continue on the host',
+			() => vscode.commands.executeCommand('openEditorsTools.openRemoteChat', data.host, data.sessionId, data.cwd, !!data.login));
 		return item;
 	}
 
@@ -5337,11 +5454,8 @@ class ChatsProvider {
 			data.contextTokens ? `Context: ${formatTokens(data.contextTokens)}${data.contextLimit ? `/${formatTokens(data.contextLimit)}` : ''}` : null,
 			`API-equivalent cost: ${formatCost(data.cost)}`,
 		].filter(Boolean).join('\n'));
-		item.command = {
-			command: 'openEditorsTools.reopenClaudeSession',
-			title: 'Reopen session',
-			arguments: [data.sessionId],
-		};
+		item.command = rowCommands.of(`claude:${data.sessionId}`, 'Reopen session',
+			() => vscode.commands.executeCommand('openEditorsTools.reopenClaudeSession', data.sessionId));
 		return item;
 	}
 
@@ -5358,11 +5472,8 @@ class ChatsProvider {
 		item.conversationId = conversationId;
 		item.iconPath = this.codexIcon;
 		item.contextValue = 'codexChat';
-		item.command = {
-			command: 'openEditorsTools.openCodexHere',
-			title: 'Open thread',
-			arguments: [conversationId],
-		};
+		item.command = rowCommands.of(`codex:${conversationId}`, 'Open thread',
+			() => vscode.commands.executeCommand('openEditorsTools.openCodexHere', conversationId));
 		if (allSubs.length) {
 			item.subagentItems = allSubs.map((sub) => {
 				const label = sub.isXprov ? (sub.name || 'claude -p') : sub.name;
@@ -5422,9 +5533,8 @@ class ChatsProvider {
 			row.tooltip = md;
 			row.openItem = it;
 			row.parentItem = group;
-			// Not the row itself: it points back at its group, and a command
-			// argument is compared by its JSON when the tree is patched.
-			row.command = { command: 'openEditorsTools.openItemDigest', title: 'Open Chat Digest', arguments: [{ openItem: it }] };
+			row.command = rowCommands.of(`open-item:${it.id}`, 'Open Chat Digest',
+				() => vscode.commands.executeCommand('openEditorsTools.openItemDigest', { openItem: it }));
 			return row;
 		});
 		return group;
@@ -5515,11 +5625,8 @@ class ChatsProvider {
 		item.iconPath = this.antigravityIcon;
 		item.contextValue = 'antigravityChat';
 		item.resourceUri = uriFor(`antigravity:${conversationId}`);
-		item.command = {
-			command: 'openEditorsTools.openAntigravityChat',
-			title: 'Open Antigravity conversation',
-			arguments: [conversationId],
-		};
+		item.command = rowCommands.of(`antigravity:${conversationId}`, 'Open Antigravity conversation',
+			() => vscode.commands.executeCommand('openEditorsTools.openAntigravityChat', conversationId));
 
 		if (hasSubs) {
 			item.subagentItems = subs.map((sub) => {
@@ -5572,11 +5679,8 @@ class ChatsProvider {
 		item.description = row.data.model || '';
 		item.tooltip = `${row.data.title} — closed Codex thread. Click to open it.`;
 		addHoverLine(item, codexFigures(row.data));
-		item.command = {
-			command: 'openEditorsTools.openCodexHere',
-			title: 'Open thread',
-			arguments: [row.conversationId],
-		};
+		item.command = rowCommands.of(`codex:${row.conversationId}`, 'Open thread',
+			() => vscode.commands.executeCommand('openEditorsTools.openCodexHere', row.conversationId));
 		return item;
 	}
 
@@ -5592,11 +5696,10 @@ class ChatsProvider {
 		item.iconPath = this.codexIcon;
 		// A new tab has no thread id yet: the right-click menu skips it.
 		item.contextValue = conversationId ? 'codexChat' : 'codexChatPending';
-		item.command = {
-			command: 'openEditorsTools.focusChat',
-			title: 'Focus chat',
-			arguments: [groupIndex, tabIndex],
-		};
+		item.rowTab = tab;
+		item.command = conversationId
+			? rowCommands.of(`codex:${conversationId}`, 'Focus chat', () => showCodexChat(conversationId, tab))
+			: rowCommands.of(tabKey(tab), 'Focus chat', () => showNewChat(tab, codexTabs));
 
 		if (!conversationId) {
 			item.tooltip = 'Fresh Codex agent — appears with metadata once the conversation is underway.';
@@ -5765,11 +5868,10 @@ class ChatsProvider {
 		item.contextValue = 'claudeChat';
 		// Carries the status decoration; nothing on disk is behind this URI.
 		if (data && data.sessionId) item.resourceUri = uriFor(data.sessionId);
-		item.command = {
-			command: 'openEditorsTools.focusChat',
-			title: 'Focus chat',
-			arguments: [groupIndex, tabIndex],
-		};
+		item.rowTab = tab;
+		item.command = data && data.sessionId
+			? rowCommands.of(`claude:${data.sessionId}`, 'Focus chat', () => showClaudeChat(data.sessionId, tab))
+			: rowCommands.of(tabKey(tab), 'Focus chat', () => showNewChat(tab, claudeTabs));
 
 		if (!data) {
 			// No session id to place yet: the right-click menu skips this row.
@@ -7641,8 +7743,9 @@ function register(context, remote = null) {
 		output,
 		watchCredentials(onCredentials),
 		{ dispose: () => credentialsDebounce && clearTimeout(credentialsDebounce) },
+		rowCommands,
 		// The current tree view: rebuildView() replaces it.
-		{ dispose: () => { provider.onRootRendered = null; for (const d of viewDisposables.splice(0)) { try { d.dispose(); } catch (_) { /* gone */ } } if (view) view.dispose(); } },
+		{ dispose: () => { provider.onRootRendered = null; clearTimeout(provider._tooltipTimer); for (const d of viewDisposables.splice(0)) { try { d.dispose(); } catch (_) { /* gone */ } } if (view) view.dispose(); } },
 		vscode.commands.registerCommand('openEditorsTools.rebuildChatsView', () => rebuildView('command')),
 		vscode.window.registerWebviewViewProvider('openEditorsTools.usage', usageView, {
 			// Cheap to keep alive, and it avoids a blank flash every time the
@@ -7761,12 +7864,20 @@ function register(context, remote = null) {
 			const target = placementTarget(item);
 			placementLog(`middle: ${item && item.contextValue} ${item && item.id} -> ${target ? target.kind : 'ignored'}, command=${item && item.command && item.command.command}`);
 			if (!target) return;
-			// A row with a tab (its click is focusChat): move that tab.
-			const tabAt = item.command && item.command.command === 'openEditorsTools.focusChat' ? item.command.arguments : null;
-			if (tabAt) {
-				await moveTabToClaudeColumn(...tabAt, target.kind === 'claude' ? target.sessionId : null);
+			// A row with a tab: move that tab, from where it sits now.
+			if (item.rowTab && target.kind === 'claude') {
+				await moveTabToClaudeColumn(null, null, target.sessionId);
 				provider.refresh();
 				return;
+			}
+			if (item.rowTab && target.kind === 'codex') {
+				const moved = codexTabs().find((t) => t.conversationId === target.conversationId);
+				const at = tabPosition(item.rowTab) || (moved && tabPosition(moved.tab));
+				if (at) {
+					await moveTabToClaudeColumn(at.groupIndex, at.tabIndex);
+					provider.refresh();
+					return;
+				}
 			}
 			if (target.kind === 'claude' && sessionTab(target.sessionId)) {
 				await moveTabToClaudeColumn(null, null, target.sessionId);
