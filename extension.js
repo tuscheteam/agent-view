@@ -1,9 +1,12 @@
 const vscode = require('vscode');
+// Before everything else, and not in activate(): VS Code calls that seconds
+// later in a busy start, and Claude Code has read its own file by then.
+const remoteClaude = require('./remoteClaude');
+remoteClaude.prepare();
 const chatsView = require('./chatsView');
 const modelRouter = require('./modelRouter');
 const claudePatch = require('./claudePatch');
 const externalFiles = require('./externalFiles');
-const remoteClaude = require('./remoteClaude');
 
 // Buttons live in the OPEN EDITORS pane header (MenuId.ViewTitle, scoped by the
 // `view` context key each ViewPane sets to its own id). The per-row right-click
@@ -25,11 +28,12 @@ async function forwardCommand(id) {
 function activate(context) {
 	const forward = (id) => () => forwardCommand(id);
 
-	let log = (line) => console.log(`[agent-view] ${line}`);
+	// The log opens with the chats panel; what comes before goes into it then.
+	const early = [];
+	let log = (line) => { early.push(line); console.log(`[agent-view] ${line}`); };
 	const logLine = (line) => log(line);
 
-	// First of all: Claude Code loads its own file a moment after this, and its
-	// first restored tab may hold a remote chat.
+	// What prepare() above could not do without the context.
 	let remotePanel = null;
 	try { remotePanel = remoteClaude.register(context, logLine); } catch (err) { console.error('[agent-view] remote chats stay in the terminal', err); }
 
@@ -92,7 +96,10 @@ function activate(context) {
 
 	// The CHATS tree — per-chat last activity, context size and API-equivalent
 	// cost, read out of Claude Code's own session transcripts.
-	try { ({ log, beforeWindowGoes } = chatsView.register(context, remotePanel)); } catch (err) {
+	try {
+		({ log, beforeWindowGoes } = chatsView.register(context, remotePanel));
+		early.splice(0).forEach((line) => log(line));
+	} catch (err) {
 		// Not rethrown: a failed activation gets no deactivate(), and the
 		// router below needs its shutdown to remove the environment entry.
 		console.error('[agent-view] chats panel failed to start', err);

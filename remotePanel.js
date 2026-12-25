@@ -113,12 +113,17 @@ function rewrite(file, change) {
 	if (next === null) return 'other-build';
 	if (next === text) return 'already';
 	const tmp = `${file}.${process.pid}.agent-view`;
-	fs.writeFileSync(tmp, next, 'latin1');
-	fs.renameSync(tmp, file);
+	try {
+		fs.writeFileSync(tmp, next, 'latin1');
+		fs.renameSync(tmp, file);
+	} catch (e) { try { fs.unlinkSync(tmp); } catch (_) { /* not written */ } throw e; }
 	return 'done';
 }
-const apply = (roots) => bundles(roots).map((file) => { try { return { file, action: rewrite(file, patchText) }; } catch (e) { return { file, action: 'error', error: e.message }; } });
-const revert = (roots) => bundles(roots).map((file) => { try { return { file, action: rewrite(file, unpatchText) }; } catch (e) { return { file, action: 'error', error: e.message }; } });
+const change = (how) => (file) => { try { return { file, action: rewrite(file, how) }; } catch (e) { return { file, action: 'error', error: e.message }; } };
+const applyTo = change(patchText);
+const revertIn = change(unpatchText);
+const apply = (roots) => bundles(roots).map(applyTo);
+const revert = (roots) => bundles(roots).map(revertIn);
 
 // ── One host ──────────────────────────────────────────────────────────────
 // Questions to a host go over one line of the connection to it.
@@ -654,4 +659,4 @@ class RemotePanel {
 
 const isApplied = (file) => { try { return isPatched(fs.readFileSync(file, 'latin1')); } catch (_) { return false; } };
 
-module.exports = { RemotePanel, Host, patchText, unpatchText, apply, revert, bundles, isApplied, isRecent, UUID };
+module.exports = { RemotePanel, Host, patchText, unpatchText, apply, applyTo, revert, revertIn, bundles, isApplied, isRecent, UUID };

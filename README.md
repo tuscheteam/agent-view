@@ -289,9 +289,17 @@ What such a chat does on the host:
 Claude Code has no setting for this, so Agent View changes two places in Claude
 Code's own `extension.js`, only while `openEditorsTools.remoteHosts` names a
 host, and takes the change back when the list is empty or
-`openEditorsTools.remoteChatsInPanel` is off. Local chats start as before. When
-an update of Claude Code looks different there, remote chats open in a terminal
-with `claude --resume`, and the log says so.
+`openEditorsTools.remoteChatsInPanel` is off. Local chats start as before. The
+change counts from the next start of Claude Code. When Claude Code was faster
+than Agent View after an update, a click on a remote chat asks for a reload of
+the window, and nothing reloads by itself.
+
+When an update of Claude Code looks different in these places, or the setting is
+off, remote chats open in a terminal, and the log says so. The chat has the same
+folder, model, settings and login there as in the panel. For that, Agent View
+sets in Claude Code's `~/.claude.json` on the host that its first screens are
+done and that the chat's folder is trusted. An `ANTHROPIC_API_KEY` of the host is
+left out, there and in the panel, unless `env` below or a start command sets one.
 
 How chats run on a host stands in `~/.agent-view/config.json` there, all of it
 optional:
@@ -304,6 +312,7 @@ optional:
 | `env` | variables for the Claude Code process |
 | `claude` | the program, when `claude` is not on `PATH` |
 | `start` | the command that starts the helper of a chat, as a list of words with `{node}`, `{helper}` and `{sid}`, for a host that sets limits with `systemd-run` or hands over a key |
+| `terminal` | the same for a chat in a terminal; it runs `{node} {helper} interactive {sid}` and ends with it |
 | `list` | the folders in `~/.claude/projects` whose chats join the list, as one pattern (all) |
 | `idleMinutes` | how long an idle chat without a window stays up (15) |
 

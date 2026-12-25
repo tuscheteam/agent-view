@@ -1137,9 +1137,19 @@ and the holder owns the real claude process.
 - `remotePanel.js` changes two places in Claude Code's `extension.js` (`patchText`):
   where it answers a request of its webview and where it picks the program of a
   chat. Both ask `globalThis.__agentViewRemote` first and go on as always on
-  `undefined`. `remoteClaude.js` makes the change at activation. Agent View (`*`)
-  starts before Claude Code (`onStartupFinished`), so one reload is enough, also
-  after an update of Claude Code.
+  `undefined`. `remoteClaude.prepare()` makes the change and sets that object while
+  `extension.js` loads (0.16.38). VS Code calls `activate()` only when the module and
+  the stored state of the extension are there, in a busy start seconds after the
+  request, and a restored Claude tab makes Claude Code load meanwhile. With the change
+  in `activate()`, 0.16.37 came about 0.4 s too late in four of four test starts.
+- A restored tab can ask for Claude Code even before `*`. That matters only for a file
+  that came unchanged, and the watcher in `register()` changes the file of an update 0.2 s
+  after VS Code has moved it into place. `whereToOpen()` covers the rest: `panel`,
+  `reload` (the change is in the file, the running Claude Code lacks it: `askReload`)
+  or `terminal` (it does not fit, or the setting is off).
+- `remote-holder.js terminal <chat>` runs a chat in a terminal. `skipFirstRun` writes
+  `~/.claude.json` under the lock folder that Claude Code uses too, and leaves it alone
+  when it cannot have the lock.
 - `claudeProcessWrapper`, Claude Code's own setting, holds for all chats of the
   window and switches features off for local ones, so it was no way to do this.
 - The panel reads history from `~/.claude/projects/<window folder>/<chat>.jsonl`.

@@ -14,6 +14,11 @@
 //                of files, one file, the end of a chat. Ends with its ssh.
 //   link         many of the two above over one ssh connection, which
 //                tools/remote-link.js on the PC keeps up.
+//   terminal <sid>     one chat in a terminal, for a Claude Code on the PC whose
+//                panel cannot show it. Runs the command "terminal" of
+//                config.json, else the next one.
+//   interactive <sid>  claude itself in this terminal, with the same folder,
+//                settings and login as in the panel.
 //
 // ~/.agent-view/config.json (optional) says how chats run on this host:
 //   cwd       the folder a new chat starts in (default: the home folder)
@@ -25,6 +30,7 @@
 //             wants limits on it (systemd-run, for example): a list of words
 //             with {node}, {helper} and {sid} in them. A key for the claude
 //             process comes in here too, as a variable the command sets.
+//   terminal  the same for a chat in a terminal; ends with it
 //   idleMinutes  how long an idle chat without a window stays up (15)
 //   list      the folders in ~/.claude/projects whose chats the list shows, as
 //             one pattern ("-srv-work*"), for a user that also runs a service
@@ -299,6 +305,12 @@ function lastCwd(file) {
 	const all = [...text.matchAll(/"cwd":("(?:[^"\\]|\\.)*")/g)];
 	try { return all.length ? JSON.parse(all[all.length - 1][1]) : null; } catch (_) { return null; }
 }
+// A key in the profile of this host would be paid by the token. These chats use
+// the login of the host, or what config.json or its start command gives them.
+function withoutKey(env, cfg, command) {
+	if (!command && !(cfg.env || {}).ANTHROPIC_API_KEY) delete env.ANTHROPIC_API_KEY;
+	return env;
+}
 const startFolder = (cfg) => expand(cfg.cwd || os.homedir());
 
 // Where a complete line starts at or after this byte.
@@ -541,7 +553,7 @@ function endChat({ sid }) {
 function serve() {
 	const ops = {
 		open: (q) => { const r = openTranscript(q); return { ...r, heldElsewhere: heldElsewhere(q.sid), running: !!holderOf(q.sid) }; },
-		before, put: putTranscript, rename, files: listFiles, find: findFile, read: readFile, end: endChat, status,
+		before, put: putTranscript, rename, files: listFiles, find: findFile, read: readFile, end: endChat, release, status,
 		folder: () => ({ cwd: startFolder(config()), home: os.homedir() }),
 	};
 	process.stdout.on('error', () => process.exit(0));
@@ -600,13 +612,22 @@ function attach() {
 				if (sock) return process.exit(1);
 				if (Date.now() - since > START_MS) return fail('the helper on this host did not start');
 				if (starts < 5 && mayStart()) {
+					// A terminal can have taken the chat since, or its last claude is
+					// just ending.
+					const now = heldElsewhere(key);
+					if (now) {
+						try { fs.unlinkSync(lock); } catch (_) { /* gone */ }
+						if (Date.now() - since > ENDING_MS) return fail(`This chat is open in a terminal on this host (process ${now.pid}). Close it there first.`);
+						setTimeout(go, 200, n + 1);
+						return;
+					}
 					starts++;
 					try { fs.unlinkSync(sp); } catch (_) { /* none left */ }
 					sweep();
 					const log = fs.openSync(path.join(RUN, `${h.sid}.log`), 'a', 0o600);
 					fs.writeFileSync(path.join(RUN, `${h.sid}.start`), line, { mode: 0o600 });
 					const words = config().start || ['{node}', '{helper}', 'hold', '{sid}'];
-					const [cmd, ...rest] = words.map((w) => String(w).replace(/\{(node|helper|sid)\}/g, (m, k) => ({ node: process.execPath, helper: __filename, sid: h.sid })[k]));
+					const [cmd, ...rest] = withWords(words, h.sid);
 					const c = spawn(cmd, rest, { detached: true, stdio: ['ignore', log, log], cwd: os.homedir() });
 					c.on('error', (e) => fail(`${cmd}: ${e.message}`));
 					// The start command said no (the old process is just ending, for
@@ -622,6 +643,121 @@ function attach() {
 	});
 	process.stdin.on('end', () => process.exit(0));
 }
+const withWords = (words, sid) => words.map((w) => String(w).replace(/\{(node|helper|sid)\}/g, (m, k) => ({ node: process.execPath, helper: __filename, sid })[k]));
+
+// ── A chat in a terminal ──────────────────────────────────────────────────
+// VS Code closes a terminal whose program has ended: the reason stays to read.
+function ask(text) {
+	process.stdout.write(`\r\n${text}\r\n`);
+	return new Promise((r) => {
+		process.stdin.once('end', () => process.exit(0));
+		process.stdin.once('data', () => { process.stdin.pause(); r(); });
+		process.stdin.resume();
+	});
+}
+const sayAndWait = (text) => ask(`${text}\r\n\r\nPress Enter to close this terminal.`).then(() => process.exit(0));
+const FAILED_MS = 20000;
+// The program has the terminal; this one only waits for its end.
+function inThisTerminal(cmd, args, options = {}) {
+	for (const s of ['SIGINT', 'SIGQUIT']) process.on(s, () => {});
+	const at = Date.now();
+	const p = spawn(cmd, args, { ...options, stdio: 'inherit' });
+	// An error after the start is a signal that sudo does not take from here; it
+	// hears of a closed terminal by itself.
+	p.on('error', (e) => { if (!p.pid) sayAndWait(`${cmd} could not start: ${e.message}`); });
+	p.on('exit', (code) => {
+		// From 128 on: somebody ended it, another terminal for example.
+		if (code && code < 128 && Date.now() - at < FAILED_MS) sayAndWait('The chat did not start. The reason stands above.');
+		else process.exit(code === null ? 1 : code);
+	});
+	for (const s of ['SIGTERM', 'SIGHUP']) process.on(s, () => { p.kill(s); if (s === 'SIGHUP') setTimeout(() => process.exit(1), 5000).unref(); });
+}
+// Ends the claude of a chat that runs in a terminal here. A connection that
+// broke off can leave one behind for a long time.
+async function release({ sid }) {
+	const other = heldElsewhere(sid);
+	if (!other) return { released: true };
+	for (const [signal, ms] of [['SIGTERM', 8000], ['SIGKILL', 2000]]) {
+		try { process.kill(other.pid, signal); } catch (_) { /* gone */ }
+		for (const until = Date.now() + ms; alive(other.pid) && Date.now() < until;) await new Promise((r) => setTimeout(r, 100));
+		if (!alive(other.pid)) return { released: true };
+	}
+	return { released: false };
+}
+function terminal(sid) {
+	if (!UUID.test(sid)) throw new Error('not a chat id');
+	const words = config().terminal;
+	if (!words) return interactive(sid);
+	const [cmd, ...rest] = withWords(words, sid);
+	return inThisTerminal(cmd, rest, { cwd: os.homedir() });
+}
+async function interactive(sid) {
+	if (!UUID.test(sid)) throw new Error('not a chat id');
+	const own = holderOf(sid);
+	if (own && own.status !== 'idle') return sayAndWait('This chat is working in the background on this host. Open it again when it has finished.');
+	if (own) {
+		await endChat({ sid: own.sid });
+		for (const until = Date.now() + ENDING_MS; holderOf(sid) && Date.now() < until;) await new Promise((r) => setTimeout(r, 200));
+	}
+	const other = heldElsewhere(sid);
+	if (other) {
+		await ask(`This chat is open in another terminal on this host (process ${other.pid}).\r\n\r\nPress Enter to end it there and go on here, or close this terminal.`);
+		if (!(await release({ sid })).released) return sayAndWait('It could not be ended there.');
+	}
+	// A window that opens the chat in this moment waits, and then finds claude.
+	fs.mkdirSync(RUN, { recursive: true, mode: 0o700 });
+	const lock = path.join(RUN, `${sid}.lock`);
+	try {
+		fs.closeSync(fs.openSync(lock, 'wx', 0o600));
+		let mine = true;
+		const open = () => { if (mine) { mine = false; try { fs.unlinkSync(lock); } catch (_) { /* gone */ } } };
+		setTimeout(open, 10000).unref();
+		process.on('exit', open);
+	} catch (_) { /* a start is under way, or was cut off */ }
+	const cfg = config();
+	const old = transcriptOf(sid);
+	const cwd = (old && cwdOf(old.file)) || startFolder(cfg);
+	const env = withoutKey({ ...process.env, ...(cfg.env || {}) }, cfg, cfg.terminal);
+	if (process.getuid && process.getuid() === 0) env.IS_SANDBOX = '1';
+	await skipFirstRun(cwd, env);
+	const args = withSettings([], cfg.settings || {});
+	if (!old && cfg.model) args.push(`--model=${cfg.model}`);
+	args.push(old ? `--resume=${sid}` : `--session-id=${sid}`);
+	const [bin, ...first] = [].concat(cfg.claude || 'claude');
+	return inThisTerminal(expand(bin), [...first, ...args], { cwd, env });
+}
+// A user that has only had chats in the panel never saw Claude Code's first
+// screens (theme, login, trust in the folder), and a terminal would begin with
+// them. Only what is missing is written, under the lock Claude Code takes too.
+async function skipFirstRun(cwd, env = process.env) {
+	const real = (p) => { try { return fs.realpathSync(p); } catch (_) { return p; } };
+	const file = real(path.join(env.CLAUDE_CONFIG_DIR || os.homedir(), '.claude.json'));
+	cwd = real(cwd);
+	const lock = `${file}.lock`;
+	const missing = (c) => !c.hasCompletedOnboarding || !((c.projects || {})[cwd] || {}).hasTrustDialogAccepted;
+	const read = () => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return e.code === 'ENOENT' ? {} : null; } };
+	const now = read();
+	if (!now || !missing(now)) return false;
+	let mine = false;
+	for (let i = 0; i < 50 && !mine; i++) {
+		try { fs.mkdirSync(lock); mine = true; } catch (_) { await new Promise((r) => setTimeout(r, 100)); }
+	}
+	if (!mine) return false; // then the screens come, and nothing is lost
+	try {
+		const c = read();
+		if (!c || !missing(c)) return false;
+		c.hasCompletedOnboarding = true;
+		c.projects = c.projects || {};
+		c.projects[cwd] = { ...c.projects[cwd], hasTrustDialogAccepted: true };
+		let mode = 0o600;
+		try { mode = fs.statSync(file).mode & 0o777; } catch (_) { /* a new one */ }
+		const tmp = `${file}.${process.pid}.agent-view`;
+		fs.writeFileSync(tmp, JSON.stringify(c, null, 2), { mode });
+		fs.renameSync(tmp, file);
+		return true;
+	} catch (_) { return false; } finally { try { fs.rmdirSync(lock); } catch (_) { /* gone */ } }
+}
+
 // Old copies of this file and what ended chats left.
 function sweep() {
 	const old = Date.now() - 7 * 24 * 3600000;
@@ -713,7 +849,7 @@ function hold(sid) {
 	const old = transcriptOf(sid);
 	if (!old && Number(h.upto) > 0) throw new Error('its transcript is no longer on this host');
 	const cwd = (old && cwdOf(old.file)) || startFolder(cfg);
-	const env = { ...process.env, ...h.env, ...(cfg.env || {}) };
+	const env = withoutKey({ ...process.env, ...h.env, ...(cfg.env || {}) }, cfg, cfg.start);
 	// Claude Code refuses some permission modes to root without this.
 	if (process.getuid && process.getuid() === 0) env.IS_SANDBOX = '1';
 	const args = withSettings(h.args || [], cfg.settings || {});
@@ -1030,7 +1166,8 @@ if (require.main === module) {
 		});
 	} else if (mode === 'serve') serve();
 	else if (mode === 'link') link();
-	else { console.error('usage: attach | hold <chat> | serve | link'); process.exit(2); }
+	else if (mode === 'terminal' || mode === 'interactive') Promise.resolve().then(() => (mode === 'terminal' ? terminal : interactive)(arg)).catch((e) => sayAndWait(e.message));
+	else { console.error('usage: attach | hold <chat> | serve | link | terminal <chat> | interactive <chat>'); process.exit(2); }
 }
 
 module.exports = { Mux, LINK_READY, withSettings, notIn, shorter, putTranscript, keepSettings, isPick, openTranscript, before, titlesBefore, lineStart, listFiles, findFile, cwdOf };

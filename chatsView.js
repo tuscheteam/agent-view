@@ -8,8 +8,8 @@ const { promisify } = require('util');
 const execFileAsync = promisify(require('child_process').execFile);
 const { UsageCache, watchCredentials } = require('./usage');
 const { RemoteChats, shellQuote, renameCommand } = require('./remoteChats');
-const { asOwner, placeOf } = require('./tools/remote-ssh');
-const { isRecent } = require('./remotePanel');
+const { asOwner, placeOf, helperCommand, sshEnv } = require('./tools/remote-ssh');
+const { isRecent, UUID: CHAT_ID } = require('./remotePanel');
 const { writePins, fingerprintOfText } = require('./modelPins');
 const { resolveAliasedModel } = require('./router');
 const restyle = require('./restyle');
@@ -1511,26 +1511,44 @@ async function waitForNewSession(beforeIds, name, startedAt, { waitMs = NEW_CHAT
 // window puts a name into the setting while this chat starts. A lock that
 // stays taken for 30 s is ignored: the chat opens anyway.
 const HAND_HOLD_MS = 6000;
-// A chat on another machine: in the panel, or in a terminal while Claude Code
-// lacks what remotePanel.js needs from it.
+// A chat on another machine: in the panel, or in a terminal when the change of
+// remotePanel.js does not fit this Claude Code. The helper on the host starts
+// the chat there too (tools/remote-holder.js, "terminal"), so its folder, its
+// settings and its login are those of the panel.
 const remoteInPanel = () => !!remotePanel && remotePanel.wanted() && remotePanel.ready();
-function openRemoteTerminal(host, label, command, login = false) {
-	const terminal = vscode.window.createTerminal({ name: `${host}${label}`, shellPath: 'ssh', shellArgs: ['-t', host, asOwner(placeOf(host, login), `export IS_SANDBOX=1; ${command}`)] });
+async function openRemoteTerminal(host, label, sessionId, login = false) {
+	if (!CHAT_ID.test(String(sessionId))) throw new Error('not a chat id');
+	if (!remotePanel) throw new Error('the part of Agent View for remote chats did not start; its log says why');
+	const place = placeOf(host, login);
+	// Any question brings the helper to a host that lacks it.
+	await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `Connecting to ${host}…` }, () => remotePanel.host(place).call('status'));
+	remotePanel.d.log(`remote ${host}: chat ${String(sessionId).slice(0, 8)} opens in a terminal`);
+	const env = sshEnv();
+	const terminal = vscode.window.createTerminal({
+		name: `${host}${label}`, shellPath: 'ssh', shellArgs: ['-t', '--', host, asOwner(place, helperCommand(remotePanel.helper, `terminal ${sessionId}`))],
+		...(env === process.env ? {} : { env: { HOME: env.HOME, USERPROFILE: env.USERPROFILE } }),
+	});
 	terminal.show();
 }
 async function openRemoteChat(host, sessionId, cwd = null, login = false) {
-	const inTerminal = () => {
-		// cd first: resume is scoped to the directory the chat ran in.
-		openRemoteTerminal(host, ` · ${String(sessionId).slice(0, 8)}`, `${cwd ? `cd ${shellQuote(String(cwd))} && ` : ''}claude --resume ${shellQuote(String(sessionId))}`, login);
-	};
-	if (!remoteInPanel()) return inTerminal();
+	const inTerminal = () => openRemoteTerminal(host, ` · ${String(sessionId).slice(0, 8)}`, sessionId, login);
+	const where = remotePanel ? await remotePanel.whereToOpen() : 'terminal';
+	if (where === 'reload') { remotePanel.askReload(`a click on the chat ${String(sessionId).slice(0, 8)} on ${host}`); return false; }
+	if (where === 'terminal') return inTerminal();
 	const place = placeOf(host, login);
-	const held = (r) => vscode.window.showWarningMessage(`This chat is open in a terminal on ${host} (process ${r.heldElsewhere.pid}). It opens in the panel once it has ended there.`, 'Open in Terminal').then((pick) => (pick ? inTerminal() : undefined));
+	const held = async (r) => {
+		const pick = await vscode.window.showWarningMessage(`This chat is open in a terminal on ${host} (process ${r.heldElsewhere.pid}). Open it here and end it there?`, 'Open Here');
+		if (!pick) return false;
+		try {
+			if (!(await remotePanel.host(place).call('release', { sid: sessionId })).released) throw new Error('the process there did not end');
+			return await openRemoteChat(host, sessionId, cwd, login);
+		} catch (err) { vscode.window.showErrorMessage(`Could not open the chat on ${host}: ${err.message}`); return false; }
+	};
 	// Claude Code opens an empty local chat for an id without a transcript here,
 	// so the copy comes first. One that is here shows at once, and what is new
 	// is asked for meanwhile.
 	if (remotePanel.copyReady(sessionId)) {
-		remotePanel.sync(sessionId, place).then((r) => (r.heldElsewhere && !r.running ? held(r) : undefined)).catch((err) => log(`remote ${host}: ${err.message}`));
+		remotePanel.sync(sessionId, place).then((r) => (r.heldElsewhere && !r.running ? held(r) : undefined)).catch((err) => remotePanel.d.log(`remote ${host}: ${err.message}`));
 	} else {
 		const r = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `Loading the chat from ${host}…` }, () => remotePanel.sync(sessionId, place))
 			.catch((err) => { if (err.code === 'LOCAL_CHAT') return null; throw err; });
@@ -5425,7 +5443,7 @@ class ChatsProvider {
 			md.appendMarkdown(`| Context | ${formatTokens(data.contextTokens)} |\n`);
 			md.appendMarkdown(`| Cost | ${formatCost(data.cost)} |\n`);
 		}
-		md.appendMarkdown(`\n_Click to continue this chat${remoteInPanel() ? '' : ` in a terminal on ${data.host}`}._`);
+		md.appendMarkdown(`\n_Click to continue this chat${remotePanel && remotePanel.opensIn() !== 'terminal' ? '' : ` in a terminal on ${data.host}`}._`);
 		item.tooltip = md;
 		item.command = rowCommands.of(`remote:${data.host}:${data.sessionId}`, 'Continue on the host',
 			() => vscode.commands.executeCommand('openEditorsTools.openRemoteChat', data.host, data.sessionId, data.cwd, !!data.login));
@@ -6080,9 +6098,11 @@ function register(context, remote = null) {
 		// anybody writes in it; extension.js asks for the reload.
 		let rounds = 0;
 		const watch = setInterval(() => {
-			if (remotePanel.ready()) { clearInterval(watch); return; }
+			rounds++;
+			// The same happens in the moment before Agent View is there to answer.
+			if (remotePanel.ready() && rounds > 15) { clearInterval(watch); return; }
 			// A tab that nobody has looked at yet starts its process later.
-			if (++rounds > 60 && rounds % 3) return;
+			if (rounds > 60 && rounds % 3) return;
 			for (const r of sessionRecords()) {
 				if (remoteOf(r.sessionId)) endClaudeProcess(r.sessionId).then((how) => log(`remote chats: a local process on the copy of ${r.sessionId.slice(0, 8)}: ${how}`), () => {});
 			}
@@ -6512,6 +6532,12 @@ function register(context, remote = null) {
 			}
 			return;
 		}
+		let where = 'terminal';
+		try { if (remotePanel) where = await remotePanel.whereToOpen(); } catch (err) {
+			vscode.window.showErrorMessage(`Could not open a remote chat: ${err.message}`);
+			return;
+		}
+		if (where === 'reload') { remotePanel.askReload('a new remote chat'); return; }
 		let host = hosts[0];
 		if (hosts.length > 1) {
 			const picked = await vscode.window.showQuickPick(
@@ -6520,13 +6546,18 @@ function register(context, remote = null) {
 			if (!picked) return;
 			host = picked.host;
 		}
-		const inPanel = remoteInPanel();
 		const sessionId = crypto.randomUUID();
-		if (sectionId && sectionStore.byId(sectionId)) {
+		const assigned = !!sectionId && !!sectionStore.byId(sectionId);
+		if (assigned) {
 			sectionStore.assign(`remote:${host}:${sessionId}`, sectionId);
 			log(`section: assigned new remote chat ${host}:${sessionId} to ${sectionId}`);
 		}
-		if (inPanel) {
+		const failed = (why) => {
+			if (assigned) sectionStore.assign(`remote:${host}:${sessionId}`, null);
+			log(`remote ${host}: no new chat: ${why}`);
+			vscode.window.showErrorMessage(`Could not open a new chat on ${host}: ${why}`);
+		};
+		if (where === 'panel') {
 			await serializeLaunch(async () => {
 				const beforeTabs = new Set(claudeTabs().map((t) => t.tab));
 				const column = claudeColumn();
@@ -6537,22 +6568,23 @@ function register(context, remote = null) {
 					await vscode.commands.executeCommand('claude-vscode.editor.open');
 				} catch (err) {
 					remotePanel.tookNew(sessionId);
-					vscode.window.showErrorMessage(`Could not open a new chat on ${host}: ${err.message}`);
+					failed(err.message);
 					return;
 				}
-				const tab = await waitNewTab(claudeTabs, beforeTabs);
-				for (let i = 0; i < 25 && remotePanel.taken !== sessionId; i++) await sleep(200);
+				const first = await waitNewTab(claudeTabs, beforeTabs);
+				// In a window that has just started, the first tab takes its time.
+				for (let i = 0; i < 50 && remotePanel.taken !== sessionId; i++) await sleep(200);
+				const tab = first || await waitNewTab(claudeTabs, beforeTabs, 1);
 				if (remotePanel.tookNew(sessionId)) { if (tab) boundTabs.set(tab, sessionId); return; }
 				// Never a local chat where a remote one was asked for.
 				if (tab) await vscode.window.tabGroups.close(tab);
-				log(`remote ${host}: Claude Code's new tab did not ask where to run, so the chat opens in a terminal`);
-				openRemoteTerminal(host, ` · ${sessionId.slice(0, 8)}`, `claude --session-id ${shellQuote(sessionId)}`);
+				failed('the new tab of Claude Code did not ask where to run. Please try again.');
 			});
 			provider.refresh();
 			return;
 		}
 		const sec = sectionId ? sectionStore.byId(sectionId) : null;
-		openRemoteTerminal(host, `${sec ? ` · ${sec.name}` : ''} · ${sessionId.slice(0, 8)}`, `claude --session-id ${shellQuote(sessionId)}`);
+		try { await openRemoteTerminal(host, `${sec ? ` · ${sec.name}` : ''} · ${sessionId.slice(0, 8)}`, sessionId); } catch (err) { failed(err.message); }
 		provider.refresh();
 	};
 	// The row of a chat on another machine, as the stores for it want it: the
@@ -8003,7 +8035,7 @@ function register(context, remote = null) {
 			const name = String(host || '').trim();
 			if (!name || !sessionId) return;
 			try {
-				await openRemoteChat(name, String(sessionId), cwd, !!login);
+				if ((await openRemoteChat(name, String(sessionId), cwd, !!login)) === false) return;
 			} catch (err) {
 				vscode.window.showErrorMessage(`Could not open the chat on ${name}: ${err.message}`);
 				return;
@@ -8370,7 +8402,7 @@ function register(context, remote = null) {
 		}),
 		vscode.commands.registerCommand('openEditorsTools.reopenClaudeSession', async (sessionId) => {
 			try {
-				await openClaudeChatByHand(sessionId);
+				if ((await openClaudeChatByHand(sessionId)) === false) return;
 			} catch (err) {
 				vscode.window.showErrorMessage(`Could not reopen session ${sessionId} — ${err.message}`);
 				return;
