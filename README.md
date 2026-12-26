@@ -362,6 +362,10 @@ searched for keys and passwords. A chat with one stays here. So does a chat that
 worked with files of a private folder, or that read such a chat. The workspace
 names these folders in `.agent-view.json` at its root, and nothing is sent
 before that file is there: `{ "privateFolders": ["finance"] }`, or `[]` for none.
+Single files with private content elsewhere go into `"privateFiles": ["my-bank-notes.md"]`.
+The rules look at the tool calls of a chat and of its subagents, at programs that read
+such a folder, at reports made from it, and at the messages themselves: a text that
+looks like bank data stays too. Where it is not clear, a chat stays on the machine.
 A chat on the host that asks for one that stayed is told why it is missing. A string that only
 might be a key is taken out of the copy. The files there can be read only by the
 user the chats run as. When you delete a transcript, its readable versions go too;

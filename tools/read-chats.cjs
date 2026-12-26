@@ -26,10 +26,10 @@ const path = require('path');
 const crypto = require('crypto');
 const { parserFor, renderParts, stamp, oneLine } = require('./chat-text.cjs');
 const check = require('./chat-check.cjs');
-const { privateFolders, rules } = require('./chat-private.cjs');
+const { privateNames, rules } = require('./chat-private.cjs');
 
 // A change here makes every version anew.
-const VERSION = 1;
+const VERSION = 2;
 const PIECE = 4 * 1024 * 1024;
 const WHOLE = { user: Infinity, agent: Infinity, tools: false };
 const MAX_LINE = 1000;
@@ -60,7 +60,10 @@ const drop = (file) => { try { fs.unlinkSync(file); } catch (_) { /* gone */ } }
 
 // ── Reading a transcript ──────────────────────────────────────────────────
 // Calls fn for each whole line from byte `from` on; returns where it stopped.
-function eachLine(file, from, fn) {
+// look: only a piece of the file that holds it is taken apart, and of that only
+// the lines that do.
+function eachLine(file, from, fn, look = null) {
+	const has = (b) => look.some((x) => b.includes(x));
 	const fd = fs.openSync(file, 'r');
 	const buf = Buffer.allocUnsafe(PIECE);
 	let at = from;
@@ -71,13 +74,26 @@ function eachLine(file, from, fn) {
 			const n = fs.readSync(fd, buf, 0, PIECE, at);
 			if (!n) return done;
 			let start = 0;
+			if (look && !has(buf.subarray(0, n))) {
+				// The line across the border may still have it: it is kept whole.
+				const first = buf.indexOf(10);
+				const last = buf.lastIndexOf(10, n - 1);
+				if (first !== -1 && first < n) {
+					const line = Buffer.concat([...rest, buf.subarray(0, first)]);
+					if (has(line)) fn(line);
+					rest = [Buffer.from(buf.subarray(last + 1, n))];
+					done = at + last + 1;
+				} else rest.push(Buffer.from(buf.subarray(0, n)));
+				at += n;
+				continue;
+			}
 			for (let i = buf.indexOf(10); i !== -1 && i < n; i = buf.indexOf(10, i + 1)) {
 				const own = buf.subarray(start, i);
 				const line = rest.length ? Buffer.concat([...rest, own]) : own;
 				rest = [];
 				done = at + i + 1;
 				start = i + 1;
-				if (line.length) fn(line);
+				if (line.length && (!look || has(line))) fn(line);
 			}
 			if (start < n) rest.push(Buffer.from(buf.subarray(start, n)));
 			at += n;
@@ -89,24 +105,64 @@ const BRANCH = [
 	[/agent-worktree\.mjs["']?\s+add\s+([\w.-]+)/g, (m) => `wt/${m[1]}`],
 	[/\bgit\b[^\n;&|]*?\b(?:checkout\s+-[bB]|switch\s+-c|worktree\s+add\b[^\n;&|]*?\s-[bB])\s+["']?([\w./-]+)/g, (m) => m[1]],
 ];
-// A readable version or a transcript, by its file.
-const CHAT_FILE = /\b([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:\.older)?\.(?:md|jsonl)\b/gi;
-const refer = (facts, text, find, isChat) => { for (const m of text.matchAll(find)) { const id = m[1].toLowerCase(); if (isChat(id) && !facts.refs.includes(id)) facts.refs.push(id); } };
+// Which chats this one may know from: it named them to a tool, or a search
+// printed lines of their files. whose(text) finds chats by the start of an id.
+const ID_START = /(?<![0-9a-z])([0-9a-f]{8})(?![0-9a-z])/gi;
+const ID_LINE = /(?<![0-9a-z])([0-9a-f]{8})(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\.older)?\.(?:md|jsonl|txt)[:-]/gi;
+const add = (list, v) => { if (v && !list.includes(v)) list.push(v); };
+const refer = (facts, text, find, whose) => { for (const m of text.matchAll(find)) add(facts.refs, whose(m[1])); };
 const ask = (facts, text, list = 'asks') => { const s = fold(text); if (s && !facts[list].includes(s)) facts[list] = [...facts[list], s].slice(-500); };
-const ASKED = /chats\.mjs["'\\]*\s+(?:read|wait)\b/;
-const asked = (facts, text) => { if (ASKED.test(text)) for (const s of text.split('chats.mjs').slice(1)) if (/^["'\\]*\s+(?:read|wait)\b/.test(s)) ask(facts, s.slice(0, 300)); };
-function note(facts, row, isChat) {
+const TOOL_PATH = /[^\s"']*chats\.mjs/g;
+const asked = (facts, text) => { if (/chats\.mjs/.test(text)) for (const m of text.replace(TOOL_PATH, ' ').matchAll(/(?:--chat[= ]|\b(?:read|wait)\s+(?!--))\s*["'\\]*([^"'\\\n|;&]{3,80})/g)) ask(facts, m[1]); };
+// An id says something when it stands for a file or for chats.mjs; the scratch
+// folder of a chat carries its id too.
+const LOOKS_AT = /\.jsonl|\.md\b|\.txt|chats\.mjs|agent-view|[\\/]projects[\\/]/;
+// The readable version of a chat, opened to take over what it knows.
+const TAKEN = /chats[^\s"']*?([0-9a-f]{8})-[0-9a-f]{4}-[0-9a-f-]{22}(?:\.older)?\.md/gi;
+const pointsAt = (facts, input, whose) => { if (LOOKS_AT.test(input)) refer(facts, input.replace(/[\\/]Temp[\\/]+claude[\\/]+[^\\/\s]+[\\/]+[0-9a-f-]{36}/gi, ''), ID_START, whose); };
+// Lists that quote many chats: the open items and digests of archived ones.
+const QUOTES = /agent-view[\\/]+archive|open-items\.json|\bitems\s+list\b/;
+// The readable versions as a whole, without saying which.
+const ALL_TEXTS = /agent-view[\\/]+chats[\\/]+(?:text|work)\b/;
+const RAN = /(?:[\w.~:$%-]+[\\/]+)*[\w.-]+\.(?:py|js|mjs|cjs|ts|ps1|sh|bash|bat|cmd|sql|rb|php|vbs|r)(?![\w.])/gi;
+const scriptName = (p) => String(p).toLowerCase().split(/[\\/]+/).slice(-2).join('/');
+// Files that may hold a report. A name that every folder has counts together
+// with its folder only.
+const DATA = /(?:[\w.~:$%-]+[\\/]+)*[\w.-]+\.(?:html?|csv|tsv|jsonl?|ya?ml|toml|ini|env|cfg|md|txt|xlsx?|ods|pdf|png|jpe?g|svg|db|sqlite)(?![\w.])/gi;
+const COMMON = /^(?:package(?:-lock)?|tsconfig|settings(?:\.local)?|skill|agents|claude|memory|readme|manifest|config|index|data|report|output|out|result|results|summary|test|tmp|temp|notes?|plan|a|b|x)\.\w+$/;
+const LAUNCHES = /[\\/]node_modules[\\/]|\.jsonl$/i;
+function leaves(facts, b, cwd, guard) {
+	const { programs, reports } = guard.made(b, cwd, facts.soon > 0);
+	if (facts.soon > 0) facts.soon--;
+	for (const p of programs) add(facts.scripts, scriptName(p));
+	for (const p of reports) if (!guard.inside(p) && !LAUNCHES.test(p)) add(facts.wrote, scriptName(/[\\/]/.test(p) || !cwd ? p : `${cwd}/${p}`));
+}
+// Every file a call names: a long list, so it is a set while a chat is read.
+function names(facts, text) {
+	const seen = facts.seenFiles || (Object.defineProperty(facts, 'seenFiles', { value: new Set(facts.saw), configurable: true, enumerable: false }), facts.seenFiles);
+	for (const m of text.matchAll(DATA)) if (!LAUNCHES.test(m[0])) { const n = scriptName(m[0]); if (!seen.has(n)) { seen.add(n); facts.saw.push(n); } }
+}
+function note(facts, row, whose, guard, only = false) {
 	const content = row.message && Array.isArray(row.message.content) ? row.message.content : [];
 	for (const b of content) {
 		if (b && b.type === 'tool_result') {
-			// A search over the readable versions prints lines of them.
-			const s = JSON.stringify(b.content || '');
-			if (s.includes('.md')) refer(facts, s, /([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:\.older)?\.md[:-]\d+/gi, isChat);
+			const s = (typeof b.content === 'string' ? [b.content] : (Array.isArray(b.content) ? b.content : []).map((c) => (c && c.text) || '')).join(' ');
+			if (s.includes('.jsonl') || s.includes('.md') || s.includes('.txt')) refer(facts, s, ID_LINE, whose);
+			if (facts.lists.includes(b.tool_use_id)) { refer(facts, s, ID_START, whose); ask(facts, s.slice(0, 20000), 'quoted'); }
 		}
 		if (!b || b.type !== 'tool_use' || !b.input) continue;
-		// The chats this one was pointed at: what it knows it may have from them.
-		refer(facts, JSON.stringify(b.input), CHAT_FILE, isChat);
-		if (typeof b.input.command === 'string') asked(facts, b.input.command);
+		const input = JSON.stringify(b.input);
+		pointsAt(facts, input, whose);
+		for (const m of input.matchAll(TAKEN)) add(facts.took, whose(m[1]));
+		if (QUOTES.test(input)) facts.lists = [...facts.lists, b.id].slice(-100);
+		if (ALL_TEXTS.test(input) && !/[0-9a-f]{8}-[0-9a-f]{4}/.test(input)) add(facts.refs, '*');
+		if (typeof b.input.command === 'string') {
+			asked(facts, b.input.command);
+			for (const m of b.input.command.matchAll(RAN)) add(facts.ran, scriptName(m[0]));
+			if (guard.on) names(facts, b.input.command);
+		} else if (guard.on) for (const k of ['file_path', 'notebook_path', 'path']) if (typeof b.input[k] === 'string') names(facts, b.input[k]);
+		if (guard.on) leaves(facts, b, row.cwd || facts.cwd, guard);
+		if (only) continue;
 		const file = b.input.file_path || b.input.notebook_path;
 		if (file && /^(Edit|Write|MultiEdit|NotebookEdit)$/.test(b.name)) {
 			facts.files = facts.files.filter((f) => f !== file);
@@ -120,18 +176,25 @@ function note(facts, row, isChat) {
 }
 
 // derived: it knows of the folder only through another chat.
-function judge(state, found) {
+// spreads: 'said' when the chat itself opened a file there, 'found' when only a
+// subagent of it did, null when it is held back for a lesser sign.
+function judge(state, found, opened, by = 'said') {
 	if (found === 'worked') state.derived = false;
+	if (found === 'worked' && opened()) {
+		state.soon = 40; // calls
+		if (state.spreads !== 'said') state.spreads = by;
+	}
 	if (found && state.privacy !== 'worked') state.privacy = found;
 }
 
 // Takes what is new in a transcript into its state. -> whether anything a
 // reader sees has changed.
-// the rules say what is private; isChat knows the ids of all chats.
-function take(state, file, kind, partsFile, { guard = rules([]), rule = '', isChat = () => false } = {}) {
+// guard says what is private; whose knows the ids of all chats.
+function take(state, file, kind, partsFile, { guard = rules(null), rule = '', whose = () => null } = {}) {
 	const st = fs.statSync(file);
 	const known = state.v === VERSION && state.rule === rule;
 	if (known && state.file === file && state.size === st.size && state.mtime === st.mtimeMs) return false;
+	const held = !known && state.v && state.file === file && state.privacy === 'worked' && !state.derived ? { privacy: 'worked', derived: false, spreads: state.spreads || null, subs: Object.keys(state.subs || {}) } : null;
 	let goesOn = known && state.file === file && st.size >= state.offset && state.head === headOf(file, state.headSize);
 	let old = [];
 	// A run that was cut off may have added messages the state does not know of,
@@ -146,7 +209,7 @@ function take(state, file, kind, partsFile, { guard = rules([]), rule = '', isCh
 	if (!goesOn) {
 		for (const k of Object.keys(state)) delete state[k];
 		old = [];
-		Object.assign(state, { v: VERSION, rule, kind, file, offset: 0, partsSize: 0, refs: [], asks: [], heard: [], derived: false, questions: [], cwd: null, title: null, aiTitle: null, entrypoint: null, files: [], branches: [], prs: [], privacy: null });
+		Object.assign(state, { v: VERSION, rule, kind, file, offset: 0, partsSize: 0, refs: [], took: [], asks: [], quoted: [], heard: [], spreads: null, lists: [], ran: [], scripts: [], wrote: [], saw: [], sums: [], soon: 0, names: [], subs: {}, derived: false, questions: [], cwd: null, title: null, aiTitle: null, entrypoint: null, files: [], branches: [], prs: [], privacy: null });
 		drop(partsFile);
 	}
 	const parser = parserFor(kind);
@@ -161,9 +224,23 @@ function take(state, file, kind, partsFile, { guard = rules([]), rule = '', isCh
 		if (kind !== 'claude') {
 			let row = null;
 			try { row = JSON.parse(s); } catch (_) { return; }
-			refer(state, s, CHAT_FILE, isChat);
-			asked(state, s);
-			if (state.privacy !== 'worked' || state.derived) judge(state, guard.line(row, s, parser.state.cwd));
+			if (/tool|function|command/i.test(s)) {
+				pointsAt(state, s, whose);
+				for (const m of s.matchAll(TAKEN)) add(state.took, whose(m[1]));
+				asked(state, s);
+				const plain = s.replace(/\\+/g, '/');
+				for (const m of plain.matchAll(RAN)) add(state.ran, scriptName(m[0]));
+				if (guard.on) {
+					names(state, plain);
+					const p = (row && row.payload) || row || {};
+					let input = p.input || p.arguments || (p.tool_calls ? p : null);
+					try { if (typeof input === 'string' && /^\s*\{/.test(input)) input = JSON.parse(input); } catch (_) { /* a text */ }
+					if (input && typeof input === 'object' && !input.command && (input.cmd || input.CommandLine)) input = { command: input.cmd || input.CommandLine };
+					if (input && Array.isArray(input.command)) input = { command: input.command.join(' ') };
+					if (input) { leaves(state, { name: 'Bash', input }, parser.state.cwd, guard); for (const f of guard.programsOf(typeof input === 'string' ? input : String(input.command || ''))) add(state.scripts, scriptName(f)); }
+				}
+			}
+			if (state.privacy !== 'worked' || state.derived || !state.spreads) judge(state, guard.line(row, s, parser.state.cwd), () => true);
 			try { parser.push(row, parts); } catch (_) { /* a record this reader does not know */ }
 			return;
 		}
@@ -172,24 +249,31 @@ function take(state, file, kind, partsFile, { guard = rules([]), rule = '', isCh
 		if (s.includes('"custom-title"') || s.includes('"ai-title"') || s.includes('"pr-link"')) {
 			try {
 				const r = JSON.parse(s);
-				if (r.type === 'custom-title') state.title = r.customTitle || state.title;
-				else if (r.type === 'ai-title') state.aiTitle = r.aiTitle || state.aiTitle;
+				if (r.type === 'custom-title') { state.title = r.customTitle || state.title; add(state.names, state.title); }
+				else if (r.type === 'ai-title') { state.aiTitle = r.aiTitle || state.aiTitle; add(state.names, state.aiTitle); }
 				else if (r.type === 'pr-link' && r.prUrl && !state.prs.includes(r.prUrl)) state.prs.push(r.prUrl);
 			} catch (_) { /* half a line */ }
 		}
 		const said = s.includes('"type":"user"') || s.includes('"type":"assistant"');
-		const mayBePrivate = (state.privacy !== 'worked' || state.derived) && guard.names(s);
+		const mayBePrivate = guard.names(s);
 		if (!said && !s.includes('"queued_command"') && !(mayBePrivate && s.includes('"type":"attachment"'))) return;
 		let row = null;
 		try { row = JSON.parse(s); } catch (_) { return; }
+		if (mayBePrivate) judge(state, guard.of(row, state.cwd), () => guard.opened(row, state.cwd));
+		note(state, row, whose, guard, !!row.isSidechain);
 		if (row.isSidechain) return;
 		if (row.entrypoint && !state.entrypoint) state.entrypoint = row.entrypoint;
-		note(state, row, isChat);
 		// What another chat reported stands in this one in full.
-		if (row.type !== 'assistant') for (const m of s.matchAll(/<cross-session-message\b[^>]*?\bfrom-name=\\"([^"]*?)\\"/g)) ask(state, m[1], 'heard');
-		if (mayBePrivate) judge(state, guard.of(row, state.cwd));
+		const from = row.type === 'assistant' ? [] : [...s.matchAll(/<cross-session-message\b[^>]*?\bfrom-name=\\"([^"]*?)\\"/g)].map((m) => m[1]);
+		const origin = (row.origin || (row.attachment && row.attachment.origin) || {}).name;
+		if (typeof origin === 'string') from.push(origin);
+		for (const f of from) { ask(state, f, 'heard'); if (guard.amounts(s)) ask(state, f, 'sums'); }
 		try { parser.push(row, parts); } catch (_) { /* a record this reader does not know */ }
 	});
+	if (kind === 'claude') takeSubagents(state, file.slice(0, -6), { guard, whose });
+	// New rules look at everything again. What a subagent did whose transcript is
+	// gone by now cannot be seen again: the old answer stays.
+	if (held && state.privacy !== 'worked' && held.subs.some((r) => !fs.existsSync(path.join(file.slice(0, -6), r)))) Object.assign(state, { privacy: held.privacy, derived: held.derived, spreads: held.spreads });
 	state.cwd = parser.state.cwd;
 	state.questions = parser.state.questions ? [...parser.state.questions].slice(-50) : [];
 	state.size = st.size;
@@ -203,6 +287,34 @@ function take(state, file, kind, partsFile, { guard = rules([]), rule = '', isCh
 		state.partsSize = fs.statSync(partsFile).size;
 	}
 	return !goesOn || fresh.length > 0 || was !== JSON.stringify([state.title, state.aiTitle, state.privacy, state.files, state.branches, state.prs]);
+}
+// The subagents of a chat have transcripts of their own. They are not part of
+// the readable version, but what they found is: only the lines that say
+// something about a private folder or another chat are looked at.
+function takeSubagents(state, dir, { guard, whose }) {
+	if (!guard.on) return;
+	const look = [...guard.needles, ...['chats.mjs', 'agent-view/c', 'agent-view\\\\c', 'agent-view/a', 'agent-view\\\\a', 'open-items.json', '.jsonl', '"command"', '"file_path"'].map((x) => Buffer.from(x))];
+	const walk = (at, rel) => {
+		let list = [];
+		try { list = fs.readdirSync(at, { withFileTypes: true }); } catch (err) { if (err.code === 'ENOENT') return; throw err; }
+		for (const e of list) {
+			const p = path.join(at, e.name);
+			const r = rel ? `${rel}/${e.name}` : e.name;
+			if (e.isDirectory()) { if (e.name !== 'tool-results') walk(p, r); continue; }
+			if (!e.name.endsWith('.jsonl')) continue;
+			const size = fs.statSync(p).size;
+			const from = state.subs[r] || 0;
+			if (size === from) continue;
+			state.subs[r] = eachLine(p, size < from ? 0 : from, (raw) => {
+				let row = null;
+				try { row = JSON.parse(raw.toString('utf8')); } catch (_) { return; }
+				if (!row) return;
+				if (state.privacy !== 'worked' || state.derived || !state.spreads) { const found = guard.of(row, state.cwd); if (found === 'worked') judge(state, found, () => guard.opened(row, state.cwd), 'found'); }
+				note(state, row, whose, guard, true);
+			}, look);
+		}
+	};
+	walk(dir, '');
 }
 function headOf(file, size) {
 	const fd = fs.openSync(file, 'r');
@@ -331,18 +443,33 @@ function keptDays(claudeDir) {
 // judge: the caller knows all keys of this machine. A verdict without them
 // stands until such a run looks at the chat again.
 function build(claudeDir, { known = [], judge = false, now = Date.now(), log = () => {}, alive = () => {} } = {}) {
-	const judged = judge ? sumOf(JSON.stringify([...known].sort())) : null;
 	const root = rootIn(claudeDir);
 	const work = path.join(root, 'work');
 	const texts = path.join(root, 'text');
 	fs.mkdirSync(work, DIR_MODE);
 	const { labels, chats, away } = sources(claudeDir);
-	const folders = privateFolders(new Set(labels.folders)) || [];
-	const how = { guard: rules(folders, labels.folders), rule: sumOf(JSON.stringify(folders)), isChat: (id) => chats.has(id) };
+	const names = privateNames(new Set(labels.folders));
+	const guard = rules(names, labels.folders);
+	const starts = new Map();
+	const forNames = sumOf(JSON.stringify(names));
+	// Better rules look at every chat again.
+	const how = { guard, rule: sumOf(JSON.stringify(names) + fs.readFileSync(require.resolve('./chat-private.cjs'), 'utf8')), whose: (start) => starts.get(start.toLowerCase()) || null };
+	const judged = judge ? sumOf(JSON.stringify([how.rule, ...[...known].sort()])) : null;
 	const was = new Map(((readJson(path.join(root, 'index.json')) || {}).chats || []).map((c) => [c.id, c]));
 	const index = [];
 	const days = keptDays(claudeDir);
-	const forget = (id) => { for (const f of [path.join(work, `${id}.json`), path.join(work, `${id}.parts.jsonl`), path.join(texts, `${id}.md`), path.join(texts, `${id}.older.md`)]) drop(f); };
+	// Private chats that somebody deleted: others may know from them still.
+	const goneFile = path.join(work, 'gone.list');
+	const gone = readJson(goneFile) || {};
+	const forget = (id) => {
+		const s = readJson(path.join(work, `${id}.json`));
+		if (s && ((s.privacy === 'worked' && s.spreads) || (s.scripts || []).length)) {
+			const c = was.get(id);
+			gone[id] = { names: [...new Set([...(s.names || []), s.name, c && c.name].filter(Boolean).map(fold))].filter((n) => n.length > 2), own: s.privacy === 'worked' && !!s.spreads && !s.derived, said: s.spreads === 'said' && !s.derived, secret: s.privacy === 'worked' && !!s.spreads, scripts: s.scripts || [], wrote: s.privacy === 'worked' && !s.derived ? s.wrote || [] : [] };
+			write(goneFile, JSON.stringify(gone));
+		}
+		for (const f of [path.join(work, `${id}.json`), path.join(work, `${id}.parts.jsonl`), path.join(texts, `${id}.md`), path.join(texts, `${id}.older.md`)]) drop(f);
+	};
 	for (const f of fs.readdirSync(work)) {
 		if (/\.tmp$/.test(f)) { drop(path.join(work, f)); continue; }
 		const id = /^([\w-]+)\.json$/.test(f) ? f.slice(0, -5) : null;
@@ -356,11 +483,14 @@ function build(claudeDir, { known = [], judge = false, now = Date.now(), log = (
 		// With a file: one that no open window lists right now.
 		chats.set(id, { id, kind: state.kind || 'claude', key: `${state.kind || 'claude'}:${id}`, file });
 	}
+	for (const id of [...Object.keys(gone), ...chats.keys()]) starts.set(id.slice(0, 8).toLowerCase(), id);
 	for (const f of fs.existsSync(texts) ? fs.readdirSync(texts) : []) if (/\.tmp$/.test(f)) drop(path.join(texts, f));
 
 	// First every transcript, then the verdicts: a chat that read a private one
 	// knows what stands in it.
 	const seen = [];
+	const unread = [];
+	const unreadStates = [];
 	for (const c of chats.values()) {
 		alive();
 		try {
@@ -369,7 +499,11 @@ function build(claudeDir, { known = [], judge = false, now = Date.now(), log = (
 			let state = {};
 			try { state = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch (err) { if (err.code !== 'ENOENT' && !(err instanceof SyntaxError)) throw err; if (!c.file) throw err; }
 			const stood = `${state.offset}/${state.mtime}`;
-			const changed = c.file ? take(state, c.file, c.kind, partsFile, how) : false;
+			let changed = c.file ? take(state, c.file, c.kind, partsFile, how) : false;
+			// Its transcript is gone, and a folder was named private since: nobody can
+			// say any more whether it worked there.
+			if (!c.file && state.forNames && state.forNames !== forNames && names && state.privacy !== 'worked') { Object.assign(state, { privacy: 'worked', derived: true, spreads: null }); changed = true; }
+			if (state.forNames !== forNames) { state.forNames = forNames; changed = changed || !c.file; }
 			// On disk before the text: a text never stands beside an older verdict.
 			// "open" makes the next run finish what this one may not.
 			if (changed) state.open = true;
@@ -377,24 +511,51 @@ function build(claudeDir, { known = [], judge = false, now = Date.now(), log = (
 			seen.push({ c, state, stateFile, partsFile });
 		} catch (err) {
 			log(`${c.id}: ${err.message}`);
-			if (was.has(c.id)) index.push(was.get(c.id));
+			// It could not be read this time: what is known of it still counts.
+			const s = readJson(path.join(work, `${c.id}.json`));
+			const old = was.get(c.id);
+			if ((s && s.privacy === 'worked' && s.spreads) || (!s && old && old.stays === 'private')) unread.push([c.id, { names: [...new Set([...((s && s.names) || []), old && old.name].filter(Boolean).map(fold))], own: !s || !s.derived, said: !s || (s.spreads === 'said' && !s.derived) }]);
+			if (s) unreadStates.push(s);
+			if (old) index.push(old);
 		}
 	}
 	const nameOf = (c, state) => labels.names[c.key] || c.name || state.title || state.aiTitle || state.name || '';
-	const secret = new Map(seen.filter((x) => x.state.privacy === 'worked').map((x) => [x.c.id, { name: fold(nameOf(x.c, x.state)), own: !x.state.derived }]));
-	const named = (said, id, name) => (name.length > 2 && ` ${said} `.includes(` ${name} `)) || said.includes(id.slice(0, 8).toLowerCase());
+	const calledOf = (x) => [...new Set([nameOf(x.c, x.state), ...(x.state.names || [])].map(fold))].filter((n) => n.length > 2);
+	// Those that others may have it from. What was derived in an earlier run
+	// passes on in the same way.
+	const secret = new Map(seen.filter((x) => x.state.privacy === 'worked' && x.state.spreads).map((x) => [x.c.id, { names: calledOf(x), own: !x.state.derived, said: x.state.spreads === 'said' && !x.state.derived }]));
+	for (const [id, s] of unread) secret.set(id, s);
+	for (const [id, g] of Object.entries(gone)) if (g.secret) secret.set(id, g);
+	const states = [...seen.map((x) => x.state), ...unreadStates];
+	const scripts = new Set([...states, ...Object.values(gone)].flatMap((s) => s.scripts || []));
+	// Reports of the chats that worked there. Where one was opened again, its
+	// content is not known: whoever opens it knows of the folder.
+	const reports = new Set([...states.filter((s) => s.privacy === 'worked' && !s.derived && s.spreads), ...Object.values(gone)].flatMap((s) => s.wrote || []));
+	const last = (n) => n.split('/').pop();
+	const reportNames = new Set([...reports].map(last).filter((n) => !COMMON.test(n)));
+	const opens = (n) => reports.has(n) || reportNames.has(last(n));
+	const PLAIN = /^(?:patch|fix|test|run|tmp|temp|script|check|main|index|build|ed|\w{1,3})[-_]?\w?\d*\./;
+	const short = new Set([...scripts].map((s) => s.split('/').pop()).filter((s) => !PLAIN.test(s)));
+	const own = (id) => secret.has(id) && secret.get(id).own;
 	for (let more = true; more;) {
 		more = false;
 		for (const x of seen) {
-			if (secret.has(x.c.id)) continue;
-			// By reading it, or by a message from a chat that worked there itself. A
-			// master chat that heard of it does not pass that on with each message.
-			const from = (x.state.refs || []).some((id) => secret.has(id))
-				|| [...secret].some(([id, s]) => (x.state.asks || []).some((said) => named(said, id, s.name)) || (s.own && s.name.length > 2 && (x.state.heard || []).includes(s.name)));
+			if (secret.has(x.c.id) || (x.state.privacy === 'worked' && !x.state.derived)) continue;
+			const { refs = [], took = [], asks = [], quoted = [], heard = [], ran = [], saw = [], sums = [] } = x.state;
+			// By reading it, by running a program that reads the folder, or by a message
+			// from a chat that worked there itself. One that only learned of it passes
+			// that on when its readable version is read, and not with each message or
+			// look at its transcript: aboutMoney() stands behind those.
+			const from = refs.some((id) => (id === '*' ? secret.size : own(id))) || took.some((id) => secret.has(id))
+				|| [...ran, ...saw].some((r) => (r.includes('/') ? scripts.has(r) : short.has(r)))
+				|| saw.some(opens)
+				|| [...secret].some(([, s]) => s.own && s.names.some((name) => asks.some((said) => said === name || said.startsWith(`${name} `)) || (s.said && heard.includes(name)) || sums.includes(name) || (s.said && name.includes(' ') && quoted.some((said) => said.includes(` ${name} `)))));
 			if (!from) continue;
-			Object.assign(x.state, { privacy: 'worked', derived: true, open: true });
-			write(x.stateFile, JSON.stringify(x.state));
-			secret.set(x.c.id, { name: fold(nameOf(x.c, x.state)), own: false });
+			if (x.state.privacy !== 'worked') {
+				Object.assign(x.state, { privacy: 'worked', derived: true, spreads: 'found', open: true });
+				write(x.stateFile, JSON.stringify(x.state));
+			}
+			secret.set(x.c.id, { names: calledOf(x), own: false, said: false });
 			more = true;
 		}
 	}
@@ -411,17 +572,19 @@ function build(claudeDir, { known = [], judge = false, now = Date.now(), log = (
 			const said = parts.some((p) => p.who === 'user' || p.who === 'peer');
 			if (said) {
 				chat.made = !chat.name; // from its first words
+				// Only a name that somebody gave says nothing of what is in it.
+				if (!chat.made && !labels.names[c.key] && !state.title && !(state.given && state.given === chat.name)) chat.auto = true;
 				chat.name = chat.name || firstLine(parts) || c.id.slice(0, 8);
 				const r = render(chat, state, parts);
 				const text = wrap(r.text);
 				write(path.join(texts, `${c.id}.md`), text);
 				if (r.older) write(path.join(texts, `${c.id}.older.md`), wrap(r.older)); else drop(path.join(texts, `${c.id}.older.md`));
-				const out = forOthers(chat, state, r, known);
+				const out = forOthers(chat, state, r, known, guard, parts);
 				index.push({ v: VERSION, ...chat, from: r.from, at: r.to, chars: text.length, lines: text.split('\n').length, sum: out.sum, stays: out.stays, judged });
 			}
 			if (state.open || (!chat.made && state.name !== chat.name)) {
 				delete state.open;
-				if (!chat.made) state.name = chat.name;
+				if (!chat.made) { state.name = chat.name; if (!chat.auto) state.given = chat.name; }
 				write(stateFile, JSON.stringify(state));
 			}
 		} catch (err) {
@@ -440,9 +603,10 @@ function build(claudeDir, { known = [], judge = false, now = Date.now(), log = (
 }
 
 // What another machine gets of a chat, or why it gets nothing.
-//   -> { stays: null|'private'|'key', sum, text, older }
-function forOthers(chat, state, r, known) {
+//   -> { stays: null|'private'|'money'|'key', sum, text, older }
+function forOthers(chat, state, r, known, guard, parts) {
 	if (state.privacy === 'worked') return { stays: 'private', sum: null };
+	if (guard.on && [...parts.map((p) => p.text), chat.name].some((t) => guard.aboutMoney(t))) return { stays: 'money', sum: null };
 	const both = [r.text, r.older || ''];
 	const hits = both.map((t) => check.find(t, known));
 	if (hits.flat().some((h) => h.sure) || (!chat.made && check.find(chat.name, known).length)) return { stays: 'key', sum: null };
@@ -451,11 +615,35 @@ function forOthers(chat, state, r, known) {
 	return { stays: null, sum: sumOf(`${text}\n\n${older}`), text, older: older || null };
 }
 // The same from the messages, judged again right before they leave.
-function textForOthers(claudeDir, chat, known) {
+function textForOthers(claudeDir, chat, known, guard = guardOf(claudeDir)) {
 	const work = path.join(rootIn(claudeDir), 'work');
 	const state = readJson(path.join(work, `${chat.id}.json`));
 	if (!state || state.open) return { stays: 'private', sum: null };
-	return forOthers(chat, state, render(chat, state, readLines(path.join(work, `${chat.id}.parts.jsonl`), state.partsSize)), known);
+	const parts = readLines(path.join(work, `${chat.id}.parts.jsonl`), state.partsSize);
+	return forOthers(chat, state, render(chat, state, parts), known, guard, parts);
+}
+const guardOf = (claudeDir) => { const { labels } = sources(claudeDir); return rules(privateNames(new Set(labels.folders)), labels.folders); };
+// Whether what a chat knows must not be written down where it leaves the machine.
+// file, kind, root: a transcript that may have gone on since the last run is
+// looked at again. What cannot be judged stays.
+function keepsToItself(claudeDir, id, { file = null, kind = 'claude', root = null } = {}) {
+	const known = ((readJson(path.join(rootIn(claudeDir), 'index.json')) || {}).chats || []).find((c) => c.id === id);
+	if (known && (known.stays === 'private' || known.stays === 'money')) return true;
+	if (!file) return false;
+	const state = readJson(path.join(rootIn(claudeDir), 'work', `${id}.json`));
+	try {
+		const st = fs.statSync(file);
+		if (known && state && !state.open && state.file && path.resolve(state.file) === path.resolve(file) && state.size === st.size && state.mtime === st.mtimeMs) return false;
+		const roots = [...new Set([...sources(claudeDir).labels.folders, root].filter(Boolean))];
+		const guard = rules(privateNames(roots), roots);
+		if (!guard.on) return false;
+		const parts = path.join(rootIn(claudeDir), 'work', `${id}.${process.pid}.tmp`);
+		const now = {};
+		try {
+			take(now, file, kind, parts, { guard });
+			return now.privacy === 'worked' || (now.partsSize ? readLines(parts, now.partsSize) : []).some((p) => guard.aboutMoney(p.text));
+		} finally { drop(parts); }
+	} catch (_) { return true; }
 }
 
 // ── One run at a time ─────────────────────────────────────────────────────
@@ -529,7 +717,7 @@ function search(chats, query, self = null) {
 	return hits.filter((h) => h.rank === best).sort((a, b) => Number(!!a.archived) - Number(!!b.archived) || b.at - a.at);
 }
 
-const STAYS = { private: 'it worked with files of a folder that never leaves the PC', key: 'its text holds something that looks like a key or a password' };
+const STAYS = { private: 'it worked with files of a folder that never leaves the PC', money: 'its text looks like bank data', key: 'its text holds something that looks like a key or a password' };
 function describe(c) {
 	const where = [c.kind === 'claude' ? null : c.kind, c.section && `section ${c.section}`, c.archived && 'archived', c.machine && `ran on ${c.machine === 'pc' ? 'the PC' : c.machine}`, `last message ${stamp(c.at)} UTC`].filter(Boolean).join(', ');
 	const out = [`"${c.name}" (${where})`];
@@ -552,7 +740,11 @@ function main(argv) {
 		return 2;
 	}
 	const free = lock(claudeDir, flag('build') ? 60000 : 20000);
-	try { if (free) build(claudeDir, { known: check.valuesOf(process.env), log: (s) => process.stderr.write(`${s}\n`), alive: free.alive }); } finally { if (free) free(); }
+	// What is there can be read, also when it could not be brought up to date.
+	try { if (free) build(claudeDir, { known: check.valuesOf(process.env), log: (s) => process.stderr.write(`${s}\n`), alive: free.alive }); } catch (err) {
+		if (flag('build')) throw err;
+		process.stderr.write(`The readable versions are not up to date: ${err.message}\n`);
+	} finally { if (free) free(); }
 	if (flag('build')) { process.stdout.write(`${JSON.stringify({ busy: !free })}\n`); return 0; }
 	const all = everyChat(claudeDir);
 	if (flag('list')) {
@@ -581,4 +773,4 @@ if (require.main === module) {
 	try { process.exitCode = main(process.argv.slice(2)); } catch (err) { process.stderr.write(`${err.message}\n`); process.exitCode = 1; }
 }
 
-module.exports = { VERSION, rootIn, claudeDirOf, build, lock, take, render, everyChat, search, describe, forOthers, textForOthers, write, readJson, sumOf, fold, wrap, main, sources, drop };
+module.exports = { VERSION, rootIn, claudeDirOf, build, lock, take, render, everyChat, search, describe, forOthers, textForOthers, guardOf, keepsToItself, eachLine, write, readJson, sumOf, fold, wrap, main, sources, drop };

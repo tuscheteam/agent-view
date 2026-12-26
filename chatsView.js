@@ -2106,8 +2106,12 @@ class TranscriptIndex {
 		this.counting = true;
 		let changed = false;
 		let from = Date.now();
-		const rest = async () => { await pause(Math.min(500, Date.now() - from)); from = Date.now(); };
-		const bytes = 4 * 1024 * 1024;
+		const rest = async () => {
+			if (Date.now() - from < 25) return;
+			await pause(Math.min(500, Date.now() - from));
+			from = Date.now();
+		};
+		const bytes = 512 * 1024;
 		try {
 			for (const { file } of [...this.byFile.values()].filter((e) => e.file).sort((a, b) => b.lastActivity - a.lastActivity)) {
 				const was = this.byFile.get(file);

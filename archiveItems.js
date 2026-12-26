@@ -162,6 +162,7 @@ function sleepSync(ms) {
 // ── The digest ──────────────────────────────────────────────────────────
 
 const { cap, oneLine, cleanUserText, parserFor, readParts, stamp, dayOf, renderParts } = require('./tools/chat-text.cjs');
+const { keepsToItself } = require('./tools/read-chats.cjs');
 
 // The first level is the whole text: a reply cut after 1500 characters lost
 // the open points most reports list at their end.
@@ -1612,7 +1613,8 @@ async function handleJob(job, { claudeDir, exe, model, spawnImpl, sshSpawnImpl, 
 		// A chat that ran on a host names a folder there, not one on this machine.
 		const ownDir = job.kind === 'remote' ? null : (read.cwd || job.cwd);
 		// Facts are collected only when the job names a memory folder that is there.
-		const memoryDir = job.memoryDir && fs.existsSync(job.memoryDir) ? path.resolve(job.memoryDir) : null;
+		// A note goes to other machines too: a chat about private files writes none.
+		const memoryDir = job.memoryDir && !keepsToItself(claudeDir, String(job.key || '').replace(/^[a-z]+:/, ''), { file, kind: job.kind, root: read.cwd || job.cwd }) && fs.existsSync(job.memoryDir) ? path.resolve(job.memoryDir) : null;
 		const readDirs = [...new Set([ownDir, ...(job.readDirs || []), memoryDir].filter(Boolean))];
 		const runFacts = async (list) => {
 			try {

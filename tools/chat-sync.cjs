@@ -13,8 +13,8 @@
 // reason; the same check runs once more on the text right before it goes.
 const fs = require('fs');
 const path = require('path');
-const { VERSION, rootIn, claudeDirOf, build, lock, everyChat, textForOthers, write, readJson, sumOf, sources, drop } = require('./read-chats.cjs');
-const { privateFolders, FILE } = require('./chat-private.cjs');
+const { VERSION, rootIn, claudeDirOf, build, lock, everyChat, textForOthers, write, readJson, sumOf, sources, drop, guardOf } = require('./read-chats.cjs');
+const { privateNames, FILE } = require('./chat-private.cjs');
 const check = require('./chat-check.cjs');
 
 const BIN = ['read-chats.cjs', 'chat-text.cjs', 'chat-check.cjs', 'chat-private.cjs', 'chat-sync.cjs'];
@@ -22,6 +22,9 @@ const BATCH = 2 * 1024 * 1024;
 const ID = /^[\w-]{8,80}$/;
 const PC = 'pc';
 
+// Rules can change without a new VERSION: the version of the extension counts
+// too. 2 and 0.16.42 make 2.000016042.
+const RANK = VERSION + (() => { try { const [a, b, c] = require('../package.json').version.split('.').map(Number); return (a * 1e6 + b * 1e3 + c) / 1e9 || 0; } catch (_) { return 0; } })();
 const binText = (dir = __dirname) => BIN.map((name) => ({ name, text: fs.readFileSync(path.join(dir, name), 'utf8') }));
 const binSum = (bin) => sumOf(JSON.stringify(bin));
 // The program beside the chats, where an agent finds it.
@@ -29,14 +32,14 @@ const binSum = (bin) => sumOf(JSON.stringify(bin));
 // update must not put the old one back.
 function install(claudeDir, bin = binText()) {
 	const dir = path.join(rootIn(claudeDir), 'bin');
-	if (Number(readJson(path.join(dir, 'version.json'))) > VERSION) return false;
+	if (Number(readJson(path.join(dir, 'version.json'))) > RANK) return false;
 	for (const f of bin) {
 		if (!BIN.includes(f.name)) throw new Error('not a part of this program');
 		let have = null;
 		try { have = fs.readFileSync(path.join(dir, f.name), 'utf8'); } catch (_) { /* new */ }
 		if (have !== f.text) write(path.join(dir, f.name), f.text);
 	}
-	if (Number(readJson(path.join(dir, 'version.json'))) !== VERSION) write(path.join(dir, 'version.json'), String(VERSION));
+	if (Number(readJson(path.join(dir, 'version.json'))) !== RANK) write(path.join(dir, 'version.json'), String(RANK));
 	return true;
 }
 
@@ -84,19 +87,21 @@ function clean(dir, keep) {
 const PUBLIC = ['id', 'kind', 'name', 'section', 'archived', 'from', 'at', 'chars', 'lines', 'sum', 'stays'];
 const publicIndex = (index, known) => index.map((c) => {
 	const out = Object.fromEntries(PUBLIC.map((k) => [k, c[k] === undefined ? null : c[k]]));
-	// A name made of the first words of a chat that stays is a part of it.
-	if (c.stays && c.made) out.name = `a chat without a name, ${new Date(c.from || c.at || 0).toISOString().slice(0, 10)}`;
+	// A name made of what a chat says is a part of it, and a chat that stays
+	// keeps it too.
+	if (c.stays && (c.made || c.auto)) out.name = `a chat without a name, ${new Date(c.from || c.at || 0).toISOString().slice(0, 10)}`;
 	for (const k of ['name', 'section']) if (out[k]) out[k] = check.redact(String(out[k]), known).text;
 	return out;
 });
 function textsFor(claudeDir, index, ids, known) {
 	const files = [];
 	const batch = { size: 0, rest: [] };
+	const guard = guardOf(claudeDir);
 	for (const id of ids) {
 		const c = index.find((x) => x.id === id);
 		if (!c || c.stays) continue;
 		if (batch.size > BATCH) { batch.rest.push(id); continue; }
-		const t = textForOthers(claudeDir, c, known);
+		const t = textForOthers(claudeDir, c, known, guard);
 		if (t.stays) { c.stays = t.stays; c.sum = null; continue; }
 		c.sum = t.sum;
 		files.push({ id, text: t.text, older: t.older });
@@ -175,7 +180,7 @@ async function run(claudeDir, { hosts = null, log = () => {}, connect } = {}) {
 		const took = Date.now() - at;
 		const { labels } = sources(claudeDir);
 		// Nothing leaves before a workspace has said which folders are private.
-		const names = privateFolders(new Set(labels.folders)) ? hosts || labels.hosts : [];
+		const names = privateNames(new Set(labels.folders)) ? hosts || labels.hosts : [];
 		if (!names.length && labels.hosts.length) log(`nothing sent: no ${FILE} with "privateFolders" in ${[...new Set(labels.folders)].join(', ')}`);
 		const failed = [];
 		for (const name of names) {
