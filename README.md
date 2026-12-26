@@ -423,8 +423,7 @@ sidebar, then this panel, then a Claude group, then a Codex group.
 
 VS Code remembers where each view was dragged, so a view added by an update can
 land in a different panel than the ones you moved. **Agent View: Reset Views**
-puts Chats, Usage and Leaderboard back into one panel; the extension runs it
-once by itself after the update that added the Leaderboard.
+puts Chats and Usage back into one panel.
 
 `openEditorsTools.codexOpenTarget` decides where a Codex row opens: `sidebar`
 loads the thread into the Codex sidebar panel, `editor` opens it as a tab in
@@ -456,55 +455,6 @@ another window or a terminal is never ended.
 Claude logo — new Claude chat as an editor tab. History icon beside it — reopen any past Claude
 session. Codex logo — new Codex agent, placed next to your chats. Second history icon — open any
 past Codex conversation in a tab. Refresh — re-read everything and refetch usage.
-
-## Leaderboard
-
-The Leaderboard panel shows AI Stupid Level's current OpenAI and Anthropic
-models in two compact columns: reasoning and coding. It asks the API
-sparingly: five local-time refresh slots per day (`08:00`, `11:00`,
-`14:00`, `17:00`, `20:00`), two calls per slot, with the calls spaced apart for
-the 1/minute limit. The API needs a key of a paid plan
-([prices](https://aistupidlevel.info/pricing)): the free keys no longer
-work and answer `402 plan_required`, and the panel then keeps the
-last board it got. Run **Agent View: Set AI Stupid Level API Key** once; the key
-is stored in VS Code SecretStorage, not in settings.
-If VS Code keeps the new view hidden after an update, run **Agent View: Show
-Leaderboard Panel**.
-
-The rank colour names the provider: white for OpenAI, orange for Anthropic,
-whose `claude-` prefix is dropped in the cell (hover a row for the full name),
-and DeepSeek's logo blue for DeepSeek, whose `deepseek-` prefix is dropped the same way. Only the DeepSeek model the model router
-serves is listed (`deepseek-v4-flash`), and only while the router is on;
-`openEditorsTools.leaderboard.showDeepSeek` set to `always` or `never`
-overrides that. Source, schedule, freshness and remaining quota sit behind the
-view's info button.
-
-VS Code gives every pane a 120 px minimum body, which leaves dead space under
-the five Usage bars. Collapse the Usage pane (or hide it from its context
-menu) and the bars move to the top of the Leaderboard pane, where they take
-exactly the height they need; expand Usage again and they move back.
-
-## Subagent recommendation
-
-After every leaderboard refresh — and once at startup when a coding column is
-already cached — the extension writes `~/.agent-view/subagent-recommendation.json`.
-It names the best-scoring coding model per provider, one for Claude and one for
-Codex, so an orchestrator picks its subagent model from the board instead of a
-line in your memory that goes stale the next time the ranking moves.
-
-`openEditorsTools.subagentExcludeModels` (default `["claude-fable-*",
-"claude-mythos-*", "gpt-*astra*"]`) lists names the file never recommends:
-flagship models priced for the orchestrator seat, not for fan-out. An entry
-with `*` is a pattern that covers every version; any other entry blocks that
-exact name. A change applies on the next
-refresh, no reload. `openEditorsTools.subagentRecommendation.enabled` set to
-`false` stops the file from being written. DeepSeek is never recommended.
-
-Point your orchestrator at the file. One line in `CLAUDE.md` or `AGENTS.md`:
-
-> For subagents, read `~/.agent-view/subagent-recommendation.json` and use
-> `claude.model` (Claude orchestrator) or `codex.model` (Codex orchestrator) as
-> the subagent model.
 
 ## Model router: OpenRouter models in Claude Code (optional, off by default)
 
@@ -591,9 +541,7 @@ router.
 
 Every feature beyond the chat list has a switch in Settings (search
 `openEditorsTools`). For a setup without DeepSeek: leave
-`modelRouter.enabled` off, and the leaderboard shows no DeepSeek row
-(`leaderboard.showDeepSeek` `auto`). Set `leaderboard.showDeepSeek` to
-`never` to hide it even while the router runs.
+`modelRouter.enabled` off.
 
 ## Accounts: several Claude subscriptions (optional, off by default)
 
@@ -645,7 +593,7 @@ right-click on an account opens **Use This Account**, **Rename Account...** and
   account in use; Agent View offers to go back to `/login`, and an uninstall
   removes a token the panel wrote.
 
-While an added account is in use, the Claude bar in Usage and Leaderboard shows
+While an added account is in use, the Claude bar in Usage shows
 that account. A token from `claude setup-token` may only run chats; Anthropic
 may refuse it the usage lookup. Its bar then comes from the rate-limit figures
 on its replies, which the model router records; without the router it fills in
@@ -872,9 +820,6 @@ Switch it off with `openEditorsTools.chats.continueAfterReload`.
 | `openEditorsTools.chats.continueAfterReload` | `true` | Start every Claude chat again that was at work when the window reloaded, on its model and effort. Switching off Claude Code's own `claudeCode.continueAfterReload` switches this off too |
 | `openEditorsTools.chats.showBackgroundTasks` | `true` | Spinner rows for background shells, agents, workflows and monitors a chat waits on. A shell row goes when the command ends: Claude Code appends its outcome to the task's output file, and the shell process itself is checked, so a killed wait loop stops showing as running |
 | `openEditorsTools.chats.showCrossProviderSubagents` | `true` | Codex runs started from a Claude chat (and the reverse) as subagent rows |
-| `openEditorsTools.leaderboard.showDeepSeek` | `auto` | DeepSeek row on the leaderboard: `auto` (while the router is on), `always`, `never` |
-| `openEditorsTools.subagentRecommendation.enabled` | `true` | Write `~/.agent-view/subagent-recommendation.json` |
-| `openEditorsTools.subagentExcludeModels` | `["claude-fable-*", "claude-mythos-*", "gpt-*astra*"]` | Models never recommended as subagents (`*` matches any version) |
 | `openEditorsTools.claudeCodeAutoRepair` | `true` | Re-apply the chat-rename fix to new Claude Code installs at startup |
 | `openEditorsTools.accounts.enabled` | `false` | Accounts panel: switch all Claude Code chats between several Claude subscriptions |
 | `openEditorsTools.modelRouter.enabled` | `false` | Run the model router (OpenRouter models in Claude Code) |
@@ -902,10 +847,6 @@ Everything runs locally. Concretely, the extension:
 - reads Claude session transcripts under `~/.claude/projects/` (local files);
 - opens Codex's local thread database `~/.codex/state_5.sqlite` read-only, and spawns
   `codex app-server` locally to read rate limits — Codex handles its own credentials;
-- sends your AI Stupid Level API key only to `https://aistupidlevel.info/api/v1/models`
-  for the reasoning and coding leaderboard calls — one fetch per time slot across all
-  your windows (windows share `~/.agent-view/leaderboard-cache.json`), so the free
-  tier's ten daily calls are never exceeded by having two windows open;
 - caches usage for 5 minutes; the Claude lookup is shared by all windows on the machine
   through `~/.agent-view/claude-usage.json` and backs off after a rate-limit answer;
 - with the model router on: passes Claude requests to `api.anthropic.com` unchanged, sends

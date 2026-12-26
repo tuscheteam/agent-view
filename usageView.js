@@ -23,9 +23,6 @@ class UsageViewProvider {
 		// from a panel that never got asked to draw, which is a bad place to
 		// debug from — every step now says what it did.
 		this.log = log || (() => {});
-		// Set by register(): the Leaderboard view takes the bars over while this
-		// one is not showing, so it needs to hear about every change.
-		this.onVisibilityChange = null;
 	}
 
 	resolveWebviewView(webviewView) {
@@ -37,11 +34,9 @@ class UsageViewProvider {
 		webviewView.onDidChangeVisibility(() => {
 			this.log(`usage view visibility: ${webviewView.visible}`);
 			if (webviewView.visible) this.render();
-			if (this.onVisibilityChange) this.onVisibilityChange();
 		});
 		webviewView.onDidDispose(() => {
 			this.view = null;
-			if (this.onVisibilityChange) this.onVisibilityChange();
 		});
 		this.render();
 	}
@@ -67,22 +62,6 @@ class UsageViewProvider {
 					+ `</body></html>`;
 			} catch (_) { /* the view went away mid-render */ }
 		}
-	}
-
-	// True only while the pane is expanded and on screen: a collapsed or hidden
-	// view reports visible = false, and a view hidden from the context menu is
-	// never resolved at all.
-	isVisible() { return !!(this.view && this.view.visible); }
-
-	// The bars as an embeddable piece — a stylesheet fragment and the markup —
-	// for the Leaderboard webview, which shows them while this view is
-	// collapsed or hidden. Every selector is scoped under .usage and the two
-	// class names both sheets used (.row, .name) are .urow/.uname here.
-	block() {
-		const page = this._html(this.usage.get('claude'), this.usage.get('codex'), this.usage.get('antigravity'));
-		const css = /<style[^>]*>([\s\S]*?)<\/style>/.exec(page)[1].replace(/\tbody \{[\s\S]*?\n\t\}\n/, '');
-		const html = /<body>\n([\s\S]*?)\n<\/body>/.exec(page)[1];
-		return { css, html };
 	}
 
 	_html(claude, codex, antigravity = null) {

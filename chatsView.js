@@ -21,8 +21,6 @@ const claudeFix = require('./claudeFix');
 const { UsageViewProvider } = require('./usageView');
 const { AccountsViewProvider, NAMES_HIDDEN_CONTEXT, claudeExecutable } = require('./accountsView');
 const accountsCore = require('./accounts');
-const { LeaderboardCache, DEFAULT_SUBAGENT_EXCLUDE, visibleRows } = require('./leaderboard');
-const { LeaderboardViewProvider, infoLines } = require('./leaderboardView');
 const { AntigravityIndex, AntigravityWorkspaceState, antigravityStateOf, antigravityDir, transcriptFileOf, readReplies } = require('./antigravity');
 const agentRequests = require('./agentRequests');
 const archiveItems = require('./archiveItems');
@@ -5928,16 +5926,24 @@ async function firstRun(context) {
 // manual dragging. vscode.moveViews puts them back together; a view already
 // home is left alone.
 const HOME_CONTAINER = 'workbench.view.extension.openEditorsToolsChats';
-const OWN_VIEWS = ['openEditorsTools.chats', 'openEditorsTools.usage', 'openEditorsTools.leaderboard'];
+const OWN_VIEWS = ['openEditorsTools.chats', 'openEditorsTools.usage'];
 async function gatherViews() {
 	await vscode.commands.executeCommand('vscode.moveViews', { viewIds: OWN_VIEWS, destinationId: HOME_CONTAINER });
 	await arrangeLeft();
 }
 
-// Once per install, on the release that introduced the third view: without it
-// the Leaderboard sat alone in a hidden container for anyone with moved views.
+// Once per install.
 const AGY_MODEL_LABELS_KEY = 'openEditorsTools.antigravityModelLabels';
 const GATHERED_KEY = 'openEditorsTools.viewsGathered.v1';
+// The Leaderboard panel went with 0.16.48, because its source became a paid one.
+// What it kept goes too, so that no agent takes an old suggestion for a new one.
+// The API key someone entered stays in the secret storage.
+function forgetLeaderboard(context) {
+	const kept = ['openEditorsTools.aslLeaderboardCache', 'openEditorsTools.aslPeriod'].filter((k) => context.globalState.get(k) !== undefined);
+	if (!kept.length) return;
+	for (const name of ['leaderboard-cache.json', 'subagent-recommendation.json']) { try { fs.unlinkSync(path.join(os.homedir(), '.agent-view', name)); } catch (_) { /* not there */ } }
+	for (const k of kept) Promise.resolve(context.globalState.update(k, undefined)).catch(() => {});
+}
 async function gatherOnce(context) {
 	if (context.globalState.get(GATHERED_KEY)) return;
 	await context.globalState.update(GATHERED_KEY, true);
@@ -6091,34 +6097,18 @@ function register(context, remote = null) {
 		context.subscriptions.push({ dispose: () => clearInterval(watch) });
 	}
 	// One cache feeds the bars; it repaints them itself whenever a lookup lands.
-	const usage = new UsageCache(() => { usageView.render(); if (!usageView.isVisible()) leaderboardView.render(); accountsView.render(); }, log);
+	const usage = new UsageCache(() => { usageView.render(); accountsView.render(); }, log);
 	// Accounts panel (opt-in). While an added account is in use, the Claude
-	// bars in Usage and Leaderboard show that account instead of /login.
+	// bar in Usage shows that account instead of /login.
 	const accountsView = new AccountsViewProvider(context, usage, log);
 	// The eye in the Accounts title shows the state it was left in.
 	vscode.commands.executeCommand('setContext', NAMES_HIDDEN_CONTEXT, accountsView.namesHidden());
 	const usageView = new UsageViewProvider({ get: (k) => (k === 'claude' && accountsView.claudeOverride()) || usage.get(k) }, log);
-	// Re-read the exclude list on every write so a settings change lands on the
-	// next refresh; leaderboard.js stays vscode-free, so the getter lives here.
-	const leaderboard = new LeaderboardCache(context, () => leaderboardView.render(), log, {
-		getExcluded: () => vscode.workspace.getConfiguration('openEditorsTools').get('subagentExcludeModels', DEFAULT_SUBAGENT_EXCLUDE),
-		isRecommendationEnabled: () => settingOn('subagentRecommendation.enabled'),
-	});
-	const leaderboardView = new LeaderboardViewProvider(leaderboard, log);
-	// DeepSeek rows show only for the models the router serves: by default
-	// while the router is on, or always / never per leaderboard.showDeepSeek.
-	leaderboardView.rowFilter = (rows) => {
-		const c = vscode.workspace.getConfiguration('openEditorsTools');
-		const mode = c.get('leaderboard.showDeepSeek', 'auto');
-		const showDeepSeek = mode === 'always' || (mode === 'auto' && c.get('modelRouter.enabled', false));
-		return visibleRows(rows, { showDeepSeek, routedModels: c.get('modelRouter.pickerModels', ['deepseek/deepseek-v4-flash-0731']) });
-	};
 	if (typeof vscode.workspace.onDidChangeConfiguration === 'function') {
 		context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
-			if (e.affectsConfiguration('openEditorsTools.leaderboard') || e.affectsConfiguration('openEditorsTools.modelRouter')) leaderboardView.render();
 			if (e.affectsConfiguration('openEditorsTools.accounts')) {
 				syncAccountWatchers();
-				accountsView.render(); usageView.render(); leaderboardView.render();
+				accountsView.render(); usageView.render();
 				// Switching the panel off does not switch Claude Code back.
 				const token = accountsCore.activeToken();
 				if (!accountsView.enabled() && token && accountsCore.wroteToken(token)) {
@@ -6137,11 +6127,7 @@ function register(context, remote = null) {
 			}
 		}));
 	}
-	// While the Usage pane is collapsed or hidden its bars ride on top of the
-	// Leaderboard pane — see LeaderboardViewProvider.usageBlock.
-	leaderboardView.usageBlock = () => (usageView.isVisible() ? null : usageView.block());
-	usageView.onVisibilityChange = () => leaderboardView.render();
-	leaderboard.start();
+	forgetLeaderboard(context);
 
 	// A real TreeView rather than registerTreeDataProvider, because the panel has
 	// to drive its own selection: the grey highlight is the tree's selection, and
@@ -6378,7 +6364,7 @@ function register(context, remote = null) {
 		if (st.root || st.inPlace) log(`chats view: ${st.root} root render(s), ${st.inPlace} in-place update(s) repainting ${st.repainted} row(s) in 10 min`);
 		provider.renderStats = { root: 0, inPlace: 0, repainted: 0 };
 	}, 600000);
-	const usageTick = setInterval(() => { usageView.render(); if (!usageView.isVisible()) leaderboardView.render(); accountsView.render(); }, 60000);
+	const usageTick = setInterval(() => { usageView.render(); accountsView.render(); }, 60000);
 
 	// Another window switching accounts rewrites Claude Code's settings; the
 	// router writes what it saw per account. Both repaint the bars here.
@@ -6389,7 +6375,6 @@ function register(context, remote = null) {
 			accountsDebounce = null;
 			accountsView.render();
 			usageView.render();
-			if (!usageView.isVisible()) leaderboardView.render();
 		}, 500);
 	};
 	// Watched only while the Accounts panel is on: with it off, nothing here
@@ -7965,9 +7950,6 @@ function register(context, remote = null) {
 			// container is revealed.
 			webviewOptions: { retainContextWhenHidden: true },
 		}),
-		vscode.window.registerWebviewViewProvider('openEditorsTools.leaderboard', leaderboardView, {
-			webviewOptions: { retainContextWhenHidden: true },
-		}),
 		vscode.window.registerWebviewViewProvider('openEditorsTools.accounts', accountsView, {
 			webviewOptions: { retainContextWhenHidden: true },
 		}),
@@ -7980,9 +7962,9 @@ function register(context, remote = null) {
 		vscode.commands.registerCommand('openEditorsTools.useClaudeAccount', (ctx) => accountsView.fromMenu('use', ctx)),
 		vscode.commands.registerCommand('openEditorsTools.renameClaudeAccount', (ctx) => accountsView.fromMenu('rename', ctx)),
 		vscode.commands.registerCommand('openEditorsTools.removeClaudeAccount', (ctx) => accountsView.fromMenu('remove', ctx)),
-		// The Usage and Leaderboard bars name an added account too.
-		vscode.commands.registerCommand('openEditorsTools.hideAccountNames', async () => { await accountsView.setNamesHidden(true); usageView.render(); leaderboardView.render(); }),
-		vscode.commands.registerCommand('openEditorsTools.showAccountNames', async () => { await accountsView.setNamesHidden(false); usageView.render(); leaderboardView.render(); }),
+		// The Usage bar names an added account too.
+		vscode.commands.registerCommand('openEditorsTools.hideAccountNames', async () => { await accountsView.setNamesHidden(true); usageView.render(); }),
+		vscode.commands.registerCommand('openEditorsTools.showAccountNames', async () => { await accountsView.setNamesHidden(false); usageView.render(); }),
 		vscode.commands.registerCommand('openEditorsTools.showAccounts', async () => {
 			if (!accountsView.enabled()) {
 				const on = await vscode.window.showInformationMessage('The Accounts panel is off. It is meant for people with more than one Claude subscription.', 'Turn On');
@@ -8686,36 +8668,6 @@ function register(context, remote = null) {
 		}),
 		vscode.commands.registerCommand('openEditorsTools.showChats', () =>
 			vscode.commands.executeCommand('workbench.view.extension.openEditorsToolsChats')),
-		vscode.commands.registerCommand('openEditorsTools.showLeaderboard', async () => {
-			await vscode.commands.executeCommand('workbench.view.extension.openEditorsToolsChats');
-			await vscode.commands.executeCommand('openEditorsTools.leaderboard.focus');
-		}),
-		vscode.commands.registerCommand('openEditorsTools.setAslApiKey', async () => {
-			const key = await vscode.window.showInputBox({
-				title: 'AI Stupid Level API key',
-				prompt: 'Stored in VS Code SecretStorage. It is never written to settings or git.',
-				password: true,
-				ignoreFocusOut: true,
-			});
-			if (!key) return;
-			await leaderboard.setApiKey(key);
-			vscode.window.showInformationMessage('AI Stupid Level API key saved. Leaderboard refresh queued.');
-		}),
-		vscode.commands.registerCommand('openEditorsTools.clearAslApiKey', async () => {
-			await leaderboard.clearApiKey();
-			vscode.window.showInformationMessage('AI Stupid Level API key removed.');
-		}),
-		vscode.commands.registerCommand('openEditorsTools.leaderboardInfo', async () => {
-			const snapshot = leaderboard.getSnapshot();
-			snapshot.hasKey = await leaderboard.hasKey();
-			const lines = infoLines(snapshot);
-			if (!snapshot.hasKey) lines.push('No API key set. Run "Agent View: Set AI Stupid Level API Key".');
-			vscode.window.showInformationMessage('Leaderboard', { modal: true, detail: lines.join('\n') });
-		}),
-		vscode.commands.registerCommand('openEditorsTools.refreshLeaderboard', async () => {
-			await leaderboard.refreshNow({ reason: 'manual' });
-			leaderboardView.render();
-		}),
 		// The layout this panel is built for: file tree, then chats, then the
 		// chat itself. The panel is the one location VS Code lets us stand up as
 		// a column, so the container defaults there and this moves the panel to
@@ -8774,8 +8726,6 @@ function register(context, remote = null) {
 		vscode.commands.registerCommand('openEditorsTools.refreshChats', () => {
 			usage.refreshAll();
 			usageView.render();
-			leaderboard.maybeRefresh('refresh-command');
-			leaderboardView.render();
 			provider.refresh();
 		}),
 		vscode.commands.registerCommand('openEditorsTools.focusChat', activateTab),
@@ -8799,7 +8749,7 @@ function register(context, remote = null) {
 			if (!e || !e.focused || !openItemsWatcher) return;
 			try { notifyToolItems(); } catch (err) { log(`archive: notification failed: ${err && err.message ? err.message : err}`); }
 		}),
-		{ dispose: () => { pendingSections.clear(); if (pending) clearTimeout(pending); clearInterval(sweep); clearInterval(agySweep); clearInterval(usageTick); clearInterval(renderLog); clearInterval(archiveTick); if (openItemsTimer) clearTimeout(openItemsTimer); if (provider._parkTimer) clearTimeout(provider._parkTimer); leaderboard.dispose(); provider._endHover(); watchers.forEach((w) => w.close()); accountWatchers.forEach((w) => w.close()); if (accountsDebounce) clearTimeout(accountsDebounce); } }
+		{ dispose: () => { pendingSections.clear(); if (pending) clearTimeout(pending); clearInterval(sweep); clearInterval(agySweep); clearInterval(usageTick); clearInterval(renderLog); clearInterval(archiveTick); if (openItemsTimer) clearTimeout(openItemsTimer); if (provider._parkTimer) clearTimeout(provider._parkTimer); provider._endHover(); watchers.forEach((w) => w.close()); accountWatchers.forEach((w) => w.close()); if (accountsDebounce) clearTimeout(accountsDebounce); } }
 	);
 	return { log, beforeWindowGoes: () => (resume ? resume.flush() : undefined) };
 }
@@ -8807,6 +8757,7 @@ function register(context, remote = null) {
 // Exported so the transcript maths can be checked against real .jsonl files
 // outside VS Code by a local test harness.
 module.exports = {
+	forgetLeaderboard,
 	register,
 	isRevealing: () => revealing > 0,
 	_internal: {

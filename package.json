@@ -3,7 +3,7 @@
   "displayName": "Agent View",
   "description": "One panel for every Claude Code, Codex and Antigravity chat: live status, model, running subagents and account usage.",
   "publisher": "tuscheteam",
-  "version": "0.16.47",
+  "version": "0.16.48",
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -57,33 +57,6 @@
           ],
           "description": "Where clicking a Codex row, or New Codex Agent, opens the thread. Right-click a row for the other surface at any time."
         },
-        "openEditorsTools.subagentExcludeModels": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "default": [
-            "claude-fable-*",
-            "claude-mythos-*",
-            "gpt-*astra*"
-          ],
-          "description": "Leaderboard names never recommended as subagent models (flagships priced for orchestration, not fan-out). An entry with * is a pattern: claude-fable-* blocks every Fable version."
-        },
-        "openEditorsTools.leaderboard.showDeepSeek": {
-          "type": "string",
-          "enum": [
-            "auto",
-            "always",
-            "never"
-          ],
-          "enumDescriptions": [
-            "Show the DeepSeek model the router serves while the model router is on",
-            "Always show the DeepSeek model the router serves",
-            "Never show DeepSeek models"
-          ],
-          "default": "auto",
-          "markdownDescription": "DeepSeek rows on the leaderboard. Only the model in `#openEditorsTools.modelRouter.pickerModels#` is shown (e.g. `deepseek-v4-flash`), with its rank in DeepSeek blue."
-        },
         "openEditorsTools.chats.showBackgroundTasks": {
           "type": "boolean",
           "default": true,
@@ -98,11 +71,6 @@
           "type": "boolean",
           "default": true,
           "markdownDescription": "After a window reload, start every Claude chat again that was in the middle of its work, on the model and effort it ran on. Each of these chats is told that the reload stopped its running commands, background agents and shells, and that it must check its last step before it repeats it. Agent View shows the tabs of these chats for a moment to start them. Chats that were idle, waited for you or were stopped by you stay as they are. Claude Code's own `claudeCode.continueAfterReload` switched off switches this off too."
-        },
-        "openEditorsTools.subagentRecommendation.enabled": {
-          "type": "boolean",
-          "default": true,
-          "markdownDescription": "Write `~/.agent-view/subagent-recommendation.json` after each leaderboard refresh. Off: the file is no longer updated."
         },
         "openEditorsTools.claudeCodeAutoRepair": {
           "type": "boolean",
@@ -309,11 +277,6 @@
         "category": "Agent View"
       },
       {
-        "command": "openEditorsTools.showLeaderboard",
-        "title": "Show Leaderboard Panel",
-        "category": "Agent View"
-      },
-      {
         "command": "openEditorsTools.showLog",
         "title": "Show Log",
         "category": "Agent View"
@@ -350,7 +313,7 @@
       },
       {
         "command": "openEditorsTools.gatherViews",
-        "title": "Reset Views: Chats, Usage and Leaderboard in One Panel",
+        "title": "Reset Views: Chats and Usage in One Panel",
         "category": "Agent View"
       },
       {
@@ -408,29 +371,6 @@
         "title": "Rebuild Chats View",
         "category": "Agent View",
         "icon": "$(debug-restart)"
-      },
-      {
-        "command": "openEditorsTools.leaderboardInfo",
-        "title": "Leaderboard Info: Source, Schedule and Quota",
-        "category": "Agent View",
-        "icon": "$(info)"
-      },
-      {
-        "command": "openEditorsTools.refreshLeaderboard",
-        "title": "Refresh AI Stupid Level Leaderboard",
-        "category": "Agent View",
-        "icon": "$(refresh)"
-      },
-      {
-        "command": "openEditorsTools.setAslApiKey",
-        "title": "Set AI Stupid Level API Key",
-        "category": "Agent View",
-        "icon": "$(key)"
-      },
-      {
-        "command": "openEditorsTools.clearAslApiKey",
-        "title": "Clear AI Stupid Level API Key",
-        "category": "Agent View"
       },
       {
         "command": "openEditorsTools.focusChat",
@@ -775,13 +715,6 @@
           "initialSize": 1
         },
         {
-          "id": "openEditorsTools.leaderboard",
-          "name": "Leaderboard",
-          "type": "webview",
-          "initialSize": 2,
-          "visibility": "visible"
-        },
-        {
           "id": "openEditorsTools.accounts",
           "name": "Accounts",
           "type": "webview",
@@ -827,21 +760,6 @@
         {
           "command": "openEditorsTools.openCodexInEditor",
           "when": "false"
-        },
-        {
-          "command": "openEditorsTools.leaderboardInfo"
-        },
-        {
-          "command": "openEditorsTools.refreshLeaderboard"
-        },
-        {
-          "command": "openEditorsTools.setAslApiKey"
-        },
-        {
-          "command": "openEditorsTools.clearAslApiKey"
-        },
-        {
-          "command": "openEditorsTools.showLeaderboard"
         },
         {
           "command": "openEditorsTools.repairClaude"
@@ -1170,21 +1088,6 @@
           "command": "openEditorsTools.refreshChats",
           "when": "view == openEditorsTools.chats",
           "group": "navigation@6"
-        },
-        {
-          "command": "openEditorsTools.leaderboardInfo",
-          "when": "view == openEditorsTools.leaderboard",
-          "group": "navigation@0"
-        },
-        {
-          "command": "openEditorsTools.refreshLeaderboard",
-          "when": "view == openEditorsTools.leaderboard",
-          "group": "navigation@1"
-        },
-        {
-          "command": "openEditorsTools.setAslApiKey",
-          "when": "view == openEditorsTools.leaderboard",
-          "group": "navigation@2"
         },
         {
           "command": "openEditorsTools.newClaudeChat",
