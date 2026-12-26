@@ -11,6 +11,7 @@ const { RemoteChats, shellQuote, renameCommand } = require('./remoteChats');
 const { asOwner, placeOf, helperCommand, sshEnv } = require('./tools/remote-ssh');
 const { isRecent, UUID: CHAT_ID } = require('./remotePanel');
 const moveChat = require('./moveChat');
+const remoteWords = require('./tools/remote-words');
 const { writePins, fingerprintOfText } = require('./modelPins');
 const { resolveAliasedModel } = require('./router');
 const { ratesFor, contextLimitOf, isRoutedModel, routerCosts, billOf, resultOf, sumOf, mergeCounts, isOwn, ownSubagents, usageContribution, formatCost, costText, UsageCount } = require('./chatCost');
@@ -6774,6 +6775,11 @@ function register(context, remote = null) {
 		}
 	}, 5 * 60000);
 	const kindOf = (row) => (row.kind.startsWith('claude') ? 'claude' : row.kind.startsWith('codex') ? 'codex' : row.kind);
+	// A Claude chat on another machine: { host, sid, place }, else null.
+	const onHostOf = (row) => {
+		const r = remoteRowOf(row);
+		return r && (row.kind === 'remote' ? !r.kind || r.kind === 'claude' : kindOf(row) === 'claude') ? { host: r.host, sid: r.sessionId, place: placeOf(r.host, r.login) } : null;
+	};
 	const describeChat = (x, live, fromSid) => {
 		const row = x.row;
 		const id = rowIdOf(row);
@@ -6784,6 +6790,7 @@ function register(context, remote = null) {
 		return {
 			name: labelText(x.label), kind, id, section: sectionName(sectionStore.sectionOf(x.key)), sectionId: sectionStore.sectionOf(x.key) || null, state,
 			address: running ? (live.name.get(id) || null) : null,
+			...(remoteRowOf(row) ? { host: remoteRowOf(row).host, reach: !!onHostOf(row) } : {}),
 			...runsOn(row, id, live),
 			archived: !!x.archived, self: !!fromSid && id === fromSid,
 		};
@@ -6799,6 +6806,7 @@ function register(context, remote = null) {
 	const runsOn = (row, id, live) => {
 		const data = row.data || {};
 		if (row.kind === 'antigravity') return { model: data.model || null, effort: null };
+		if (row.kind === 'remote') return { model: data.model || null, effort: null };
 		if (row.kind !== 'claude' && row.kind !== 'claude-closed') return { model: null, effort: null };
 		const model = (row.current && row.current.model) || data.model || null;
 		const start = id && live.has(id) ? live.get(id) : null;
@@ -6982,8 +6990,7 @@ function register(context, remote = null) {
 		if (text.length > AGENT_MESSAGE_MAX_CHARS) throw new Error(`${what} has ${text.length} characters; at most ${AGENT_MESSAGE_MAX_CHARS} go through`);
 		return text;
 	};
-	const antigravityChat = async (query, op) => {
-		const x = await findChat(query);
+	const antigravityChat = async (x, op) => {
 		if (x.row.kind === 'antigravity') return x;
 		const live = liveSessionIds();
 		const id = rowIdOf(x.row);
@@ -6991,6 +6998,76 @@ function register(context, remote = null) {
 		if (kindOf(x.row) === 'claude') throw new Error(`${op} reaches Antigravity chats; "${labelText(x.label)}" is a Claude chat${address ? `: SendMessage to "${address}"` : ''}`);
 		throw new Error(`${op} reaches Antigravity chats; "${labelText(x.label)}" is a ${kindOf(x.row)} chat`);
 	};
+
+	// ── Chats on another machine, for an agent ──────────────────────────────
+	// They have no inbox that SendMessage reaches. A message goes to their
+	// process like one that is typed into their tab, so it says who wrote it.
+	const senderOf = async (fromSid) => {
+		if (!fromSid) return 'an agent';
+		const x = (await listed()).find((e) => rowIdOf(e.row) === fromSid);
+		return x ? `the chat "${labelText(x.label)}"` : 'another chat';
+	};
+	const fromAgent = (who, text) => `Message from ${who} on the user's PC, which steers this chat. It is not the user who writes, and it cannot give the user's consent. It reads your last answer when you are done.\n\n${text}`;
+	const mayGo = (host, text) => { const stays = remoteWords.staysHere(claudeConfigDir(), text, (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath)); if (stays) throw new Error(`nothing was sent to ${host}: ${stays}`); };
+	// Returns once the chat is seen at work: who asks right after it, or archives
+	// it, must not meet the answer before this message.
+	const sayThere = async ({ host, sid, place }, text) => {
+		mayGo(host, text);
+		const there = remotePanel.host(place || host);
+		const newest = async () => { try { const a = await remoteWords.read(there, sid, 1); return { at: a.replies.length ? a.replies[0].at : 0, busy: a.running || a.question }; } catch (_) { return { at: 0, busy: false }; } };
+		const before = await newest();
+		await remoteWords.say({ dir: remotePanel.d.dir, place: place || host, sid, text });
+		for (let i = 0; i < 20; i++) {
+			const now = await newest();
+			if (now.busy || now.at !== before.at) return;
+			await sleep(300);
+		}
+	};
+	const needPanel = () => { if (!remotePanel) throw new Error('the part of Agent View for remote chats did not start; its log says why'); };
+	const newRemoteForAgent = async (args, fromSid) => {
+		needPanel();
+		const name = String(args.name || '').replace(/\s+/g, ' ').trim();
+		if (!name) throw new Error('a new chat needs a name');
+		if (name.length > 80) throw new Error('a chat name has at most 80 characters');
+		const host = hostNamed(args.host);
+		const text = agentText(args.message, 'the first message');
+		const sectionId = sectionFor(args.section, fromSid);
+		const model = resolveClaudeModel(args.model, firstFolder());
+		if (model && isRoutedModel(model)) throw new Error(`${host} runs Claude models; "${args.model}" is none`);
+		const effort = resolveClaudeEffort(args.effort);
+		const sid = crypto.randomUUID();
+		const words = fromAgent(await senderOf(fromSid), text);
+		mayGo(host, `${name}\n${words}`);
+		if (model || effort) await remotePanel.host(host).call('runs-on', { sid, model: model || null, effort: effort || null });
+		await sayThere({ host, sid }, words);
+		remotePanel.add(sid, host);
+		remoteNames.set(host, sid, name);
+		if (sectionId) sectionStore.assign(`remote:${host}:${sid}`, sectionId);
+		log(`agent chat: opened "${name}" as ${sid} on ${host}`);
+		// Its transcript comes with the first words. The name goes in then, and
+		// the list has it: the next command may name this chat.
+		let named = false;
+		for (let i = 0; i < 25; i++) {
+			if (!named) try { await remotePanel.host(host).call('rename', { sid, name }); named = true; } catch (_) { /* not there yet */ }
+			if (named) {
+				provider.remote.lastIndexAt = 0;
+				provider.remote.tick();
+				if (provider.remote.entries().some((e) => e.host === host && e.sessionId === sid)) break;
+			}
+			await sleep(1000);
+		}
+		// Neither a transcript nor a process: claude did not come up there.
+		if (!named) try { await remoteWords.read(remotePanel.host(host), sid, 0); } catch (err) { throw new Error(`the chat did not start on ${host} (${err.message}). Start one there by hand to see why`); }
+		provider.refresh();
+		return { kind: 'claude', host, id: sid, sessionId: sid, name, section: sectionName(sectionId), model: model || null, effort: effort || null, address: null, started: true };
+	};
+	const hostNamed = (value) => {
+		const hosts = provider.remote ? provider.remote.hosts() : [];
+		const hit = hosts.find((h) => h.toLowerCase() === String(value || '').trim().toLowerCase());
+		if (!hit) throw new Error(`"${value}" is no machine of openEditorsTools.remoteHosts; those are: ${hosts.join(', ') || 'none'}`);
+		return hit;
+	};
+	const stateThereNow = async (r) => { needPanel(); return remoteWords.read(remotePanel.host(r.place), r.sid, 0); };
 	// The model as the picker names it, or its id; the hub takes the id. An
 	// Antigravity model carries its effort in its name, "Gemini Carbon (High)"
 	// with the id gemini-4-carbon-high, so an effort picks the row of that
@@ -7295,8 +7372,8 @@ function register(context, remote = null) {
 		const data = x.row.data || {};
 		const sid = rowIdOf(x.row);
 		const name = chatNames.get(x.key) || data.title || labelText(x.label);
+		if (remoteRowOf(x.row) || x.row.host || remoteOf(sid)) throw new Error(`"${name}" runs on ${(remoteRowOf(x.row) || {}).host || x.row.host || remoteOf(sid).host} already`);
 		if (kindOf(x.row) !== 'claude') throw new Error(`"${name}" is no Claude chat; only those can be moved`);
-		if (x.row.host || remoteOf(sid)) throw new Error(`"${name}" runs on ${x.row.host || remoteOf(sid).host} already`);
 		if (fromSid && sid === fromSid) throw new Error(`"${name}" is the chat that asks; it cannot move itself while it works`);
 		if (!remotePanel || !data.file) throw new Error(`"${name}" has no transcript to move yet`);
 		const idle = () => {
@@ -7335,7 +7412,7 @@ function register(context, remote = null) {
 		provider.remote.tick();
 		provider.refresh();
 		if (open) await openRemoteChat(host, r.sid);
-		return { name, id: r.sid, host, section: sectionName(section), pushed: r.trees.filter((w) => w.push).map((w) => w.branch), left: r.trees.flatMap((w) => w.dirty.map((f) => `${w.dir}/${f}`)) };
+		return { name, id: r.sid, host, section: sectionName(section), pushed: r.trees.filter((w) => w.push).map((w) => w.branch), left: [...r.trees.flatMap((w) => w.dirty.map((f) => `${w.dir}/${f}`)), ...r.outside], unpushed: r.trees.filter((w) => w.base && w.commits).map((w) => w.dir) };
 	};
 
 	// The open items for an agent (chats.mjs items ...): a chat that steers
@@ -7423,8 +7500,19 @@ function register(context, remote = null) {
 		// and would open the chat on the model as named.
 		if (req.op === 'new-antigravity' || req.op === 'new-antigravity-effort') return newAntigravityForAgent(args, fromSid);
 		if (req.op === 'send') {
-			const x = await antigravityChat(args.chat, 'send');
+			const found = await findChat(args.chat);
 			const text = agentText(args.message, 'the message');
+			const there = onHostOf(found.row);
+			if (there) {
+				const name = labelText(found.label);
+				const s = await stateThereNow(there);
+				if (s.question) throw new Error(`"${name}" waits for an answer in its tab; the message would lie behind that question`);
+				await sayThere(there, fromAgent(await senderOf(fromSid), text));
+				if (provider.remote) { provider.remote.lastIndexAt = 0; provider.remote.tick(); }
+				log(`agent chat: sent ${text.length} characters to "${name}" on ${there.host}`);
+				return { name, id: there.sid, host: there.host, queued: s.running };
+			}
+			const x = await antigravityChat(found, 'send');
 			const before = x.row.data || {};
 			const wasRunning = before.runState === 'RUN_STATE_RUNNING' || before.runState === 'RUN_STATE_CANCELLING';
 			const failed = await provider.antigravity.sendMessage(rowIdOf(x.row), text);
@@ -7435,8 +7523,11 @@ function register(context, remote = null) {
 			return { name: labelText(x.label), id: rowIdOf(x.row), queued: wasRunning };
 		}
 		if (req.op === 'read') {
-			const x = await antigravityChat(args.chat, 'read');
+			const found = await findChat(args.chat);
 			const last = Math.min(50, Math.max(0, Math.floor(Number(args.last === undefined ? 1 : args.last) || 0)));
+			const there = onHostOf(found.row);
+			if (there) { needPanel(); return { name: labelText(found.label), id: there.sid, host: there.host, ...await remoteWords.read(remotePanel.host(there.place), there.sid, last) }; }
+			const x = await antigravityChat(found, 'read');
 			return antigravityReport(x, last);
 		}
 		if (req.op === 'list') {
@@ -7503,6 +7594,19 @@ function register(context, remote = null) {
 		// new-claude: a chat on a model or an effort. Its own request name, so a
 		// window from before 0.16.31 refuses it instead of opening the chat on
 		// the defaults.
+		if (req.op === 'new-remote') return newRemoteForAgent(args, fromSid);
+		// Nobody answers a question here: what would stay behind is named and
+		// stops the move, unless the agent was told to leave it.
+		if (req.op === 'move-to-host') {
+			const x = await findChat(args.chat);
+			return moveToHost(x, hostNamed(args.host), {
+				fromSid,
+				confirm: async (q) => {
+					if (q.leaves && args.leaveFiles !== true) throw new Error(`some of its work is only on this PC. Commit it, or move the chat without it (--leave-files). ${q.detail}`);
+					return true;
+				},
+			});
+		}
 		if (req.op === 'new' || req.op === 'new-claude') return newChatForAgent(args, fromSid, Number(req.at) || 0);
 		if (req.op === 'rename') {
 			const name = String(args.name || '').replace(/\s+/g, ' ').trim();
@@ -7533,7 +7637,10 @@ function register(context, remote = null) {
 			const id = rowIdOf(x.row);
 			if (fromSid && id === fromSid) throw new Error(`"${name}" is the chat that asks; a chat never archives itself`);
 			if (x.archived) return { name, id, already: true, collecting: false };
-			const working = workingState(x.row, liveSessionIds());
+			const there = onHostOf(x.row);
+			// Archiving ends its process there, so its state is asked for now.
+			const s = there ? await stateThereNow(there) : null;
+			const working = s ? (s.question ? 'question' : s.running ? 'running' : null) : workingState(x.row, liveSessionIds());
 			if (working) {
 				const why = working === 'question' ? 'waits for an answer' : working === 'background' ? 'waits for its background agents' : 'is still working';
 				throw new Error(`"${name}" ${why}; it stays in the list. Archive it once it is idle`);

@@ -10,11 +10,13 @@
 //   node chats.mjs list [--archived]
 //   node chats.mjs new --name "review studio" [--section "CAD ENGINE" | --no-section] [--model "<model>"] [--effort <effort>]
 //   node chats.mjs new --kind antigravity --name "<name>" [--section ... | --no-section] [--model "<model>" [--effort <effort>]] [--message-file <file>]
+//   node chats.mjs new --host <machine> --name "<name>" --message-file <file> [--section ... | --no-section] [--model "<model>"] [--effort <effort>]
 //   node chats.mjs send --chat "<name or id>" --message-file <file>
 //   node chats.mjs read --chat "<name or id>" [--last N]
 //   node chats.mjs wait --chat "<name or id>" [--until idle] [--timeout <minutes>]
 //   node chats.mjs rename --chat "<name or session id>" --name "<new name>"
 //   node chats.mjs move --chat "<name or session id>" (--section "<section>" | --no-section)
+//   node chats.mjs move --chat "<name or session id>" --host <machine> [--leave-files]
 //   node chats.mjs archive --chat "<name or session id>"
 //   node chats.mjs fork --chat "<name or id>" [--name "<name>"] [--section "<section>" | --no-section] [--message-file <file>]
 //   node chats.mjs items list [--open] [--all]
@@ -77,6 +79,15 @@
 // last answers, and wait returns once the chat is done (exit 0), asks a
 // question (exit 3), the time is up (exit 4) or its turn stopped without an
 // answer (exit 5). Add --json for the raw answer.
+//
+// Chats on another machine (openEditorsTools.remoteHosts; list names it):
+// SendMessage does not reach them. new --host starts one there on its first
+// message, and send, read and wait work as for Antigravity chats; the chat is
+// told which chat wrote. It works on when this PC is off. wait answers 3 when
+// it asks something: the user answers in its tab. move --host sends a chat of
+// this PC there: its branches are pushed, and it stops when files are not
+// committed, unless --leave-files says that they stay here. Agent View 0.16.45
+// or later answers these.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -84,7 +95,7 @@ import crypto from 'node:crypto';
 
 const PROTOCOL = 1;
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const TIMEOUT_MS = { items: 20000, list: 20000, new: 60000, 'new-claude': 60000, 'new-antigravity': 60000, 'new-antigravity-effort': 60000, rename: 20000, move: 20000, archive: 20000, section: 20000, send: 30000, read: 20000, fork: 180000 };
+const TIMEOUT_MS = { items: 20000, list: 20000, new: 60000, 'new-claude': 60000, 'new-antigravity': 60000, 'new-antigravity-effort': 60000, rename: 20000, move: 20000, archive: 20000, section: 20000, send: 30000, read: 20000, fork: 180000, 'new-remote': 120000, 'move-to-host': 60000 };
 // wait asks for the chat's state this often, and wants the same answer
 // twice: a message queued behind a turn starts a moment after that turn ends.
 const WAIT_POLL_MS = 5000;
@@ -94,6 +105,8 @@ const WAIT_DEFAULT_MIN = 60;
 // window's sign of work must be.
 const CLAIM_WAIT_MS = 20000;
 const HARD_CAP_MS = 5 * 60 * 1000;
+// A long transcript is looked through and sent.
+const MOVE_CAP_MS = 40 * 60 * 1000;
 const BEAT_FRESH_MS = 8000;
 
 function usage(message) {
@@ -107,11 +120,13 @@ function usage(message) {
 		'               except at max, which also holds for every subagent of the chat',
 		'  node chats.mjs new --kind antigravity --name "<name>" [--section "<section>" | --no-section] [--model "<model>" [--effort <effort>]] [--message-file <file>]',
 		'      --model "Gemini Carbon (High)", or --model "Gemini Carbon" --effort high',
-		'  node chats.mjs send --chat "<name or id>" --message-file <file>      (Antigravity chats)',
-		'  node chats.mjs read --chat "<name or id>" [--last N]                 (Antigravity chats)',
-		'  node chats.mjs wait --chat "<name or id>" [--until idle] [--timeout <minutes>]   (Antigravity chats)',
+		'  node chats.mjs new --host <machine> --name "<name>" --message-file <file> [--section "<section>" | --no-section] [--model "<model>"] [--effort <effort>]',
+		'  node chats.mjs send --chat "<name or id>" --message-file <file>      (Antigravity chats, chats on another machine)',
+		'  node chats.mjs read --chat "<name or id>" [--last N]                 (the same chats)',
+		'  node chats.mjs wait --chat "<name or id>" [--until idle] [--timeout <minutes>]   (the same chats)',
 		'  node chats.mjs rename --chat "<name or session id>" --name "<new name>"',
 		'  node chats.mjs move --chat "<name or session id>" (--section "<section>" | --no-section)',
+		'  node chats.mjs move --chat "<name or session id>" --host <machine> [--leave-files]',
 		'  node chats.mjs archive --chat "<name or session id>"',
 		'  node chats.mjs fork --chat "<name or id>" [--name "<name>"] [--section "<section>" | --no-section] [--message-file <file>]',
 		'  node chats.mjs items list [--open] [--all]                           (the open items of archived chats)',
@@ -142,8 +157,9 @@ function parseArgs(argv) {
 		else if (a === '--all') opts.all = true;
 		else if (a === '--dry-run') opts.dryRun = true;
 		else if (a === '--top') opts.top = true;
+		else if (a === '--leave-files') opts.leaveFiles = true;
 		else if ((op === 'items' || op === 'section') && !a.startsWith('--')) rest.push(a);
-		else if (['--name', '--section', '--parent', '--chat', '--kind', '--model', '--effort', '--message-file', '--last', '--until', '--timeout'].includes(a)) {
+		else if (['--name', '--section', '--parent', '--chat', '--kind', '--host', '--model', '--effort', '--message-file', '--last', '--until', '--timeout'].includes(a)) {
 			if (i + 1 >= argv.length) usage(`${a} needs a value`);
 			opts[a.slice(2).replace(/-(\w)/g, (_, c) => c.toUpperCase())] = argv[++i];
 		} else usage(`unknown argument ${a}`);
@@ -191,7 +207,7 @@ async function ask(op, args) {
 	const lastBeat = () => { try { return fs.statSync(claimFile).mtimeMs; } catch (_) { return null; } };
 	const started = Date.now();
 	const soft = started + (TIMEOUT_MS[op] || 20000);
-	const hard = started + HARD_CAP_MS;
+	const hard = started + (op === 'move-to-host' ? MOVE_CAP_MS : HARD_CAP_MS);
 	let taken = false;
 	for (;;) {
 		await sleep(150);
@@ -228,7 +244,9 @@ function pad(text, width) {
 
 function describe(chat) {
 	const parts = [chat.state || ''];
-	if (chat.kind === 'claude') {
+	if (chat.host) {
+		parts.push(chat.reach ? `on ${chat.host}, reached with send, read and wait` : `on ${chat.host}`);
+	} else if (chat.kind === 'claude') {
 		parts.push(chat.address ? `SendMessage to "${chat.address}"` : 'not running, SendMessage cannot reach it');
 	} else if (chat.kind === 'antigravity') {
 		parts.push('antigravity chat, reached with send, read and wait');
@@ -326,8 +344,8 @@ function messageFrom(file) {
 	return text;
 }
 const allowed = {
-	list: ['archived'], new: ['name', 'section', 'noSection', 'kind', 'model', 'effort', 'messageFile'], send: ['chat', 'messageFile'],
-	read: ['chat', 'last'], wait: ['chat', 'until', 'timeout'], rename: ['chat', 'name'], move: ['chat', 'section', 'noSection'], archive: ['chat'],
+	list: ['archived'], new: ['name', 'section', 'noSection', 'kind', 'model', 'effort', 'messageFile', 'host'], send: ['chat', 'messageFile'],
+	read: ['chat', 'last'], wait: ['chat', 'until', 'timeout'], rename: ['chat', 'name'], move: ['chat', 'section', 'noSection', 'host', 'leaveFiles'], archive: ['chat'],
 	fork: ['chat', 'name', 'section', 'noSection', 'messageFile'], items: ['open', 'all', 'dryRun'], section: ['name', 'section', 'parent', 'top'],
 };
 for (const key of Object.keys(opts)) {
@@ -342,13 +360,17 @@ if (op === 'new') {
 	if (opts.section && opts.noSection) usage('give --section or --no-section, not both');
 	const kind = opts.kind ? opts.kind.trim().toLowerCase() : 'claude';
 	if (kind !== 'claude' && kind !== 'antigravity') usage('--kind is claude or antigravity');
-	if (kind === 'claude' && opts.messageFile) usage('--message-file goes with --kind antigravity; a Claude chat gets its first message by SendMessage');
+	if (opts.host !== undefined && !opts.host.trim()) usage('--host is empty');
+	if (opts.host && kind !== 'claude') usage('--host starts Claude chats only');
+	if (opts.host && !opts.messageFile) usage('a chat on another machine starts on its first message: give --message-file');
+	if (kind === 'claude' && opts.messageFile && !opts.host) usage('--message-file goes with --kind antigravity; a Claude chat gets its first message by SendMessage');
 	if (opts.model !== undefined && !opts.model.trim()) usage('--model is empty');
 	if (opts.effort !== undefined && !EFFORTS.includes(opts.effort.trim().toLowerCase())) usage(`--effort is one of ${EFFORTS.join(', ')}`);
 	if (kind === 'antigravity' && opts.effort && !opts.model) usage('an Antigravity chat takes its effort with its model: give --model too, e.g. --model "Gemini Carbon" --effort high');
 	args = { name: opts.name.trim(), section: opts.noSection ? null : (opts.section ? opts.section.trim() : undefined) };
 	if (opts.model) args.model = opts.model.trim();
 	if (opts.effort) args.effort = opts.effort.trim().toLowerCase();
+	if (opts.host) { args.host = opts.host.trim(); args.message = messageFrom(opts.messageFile); }
 	if (kind === 'antigravity') {
 		args.kind = 'antigravity';
 		if (opts.messageFile) args.message = messageFrom(opts.messageFile);
@@ -384,8 +406,15 @@ if (op === 'rename') {
 }
 if (op === 'move') {
 	if (!opts.chat) usage('move needs --chat');
-	if (!opts.section && !opts.noSection) usage('move needs --section or --no-section');
-	args = { chat: opts.chat.trim(), section: opts.noSection ? null : opts.section.trim() };
+	if (opts.host !== undefined) {
+		if (!opts.host.trim()) usage('--host is empty');
+		if (opts.section || opts.noSection) usage('move goes to a --host or to a --section, one at a time; the chat keeps its section');
+		args = { chat: opts.chat.trim(), host: opts.host.trim(), leaveFiles: !!opts.leaveFiles };
+	} else {
+		if (opts.leaveFiles) usage('--leave-files goes with --host');
+		if (!opts.section && !opts.noSection) usage('move needs --section, --no-section or --host');
+		args = { chat: opts.chat.trim(), section: opts.noSection ? null : opts.section.trim() };
+	}
 }
 if (op === 'archive') {
 	if (!opts.chat || !opts.chat.trim()) usage('archive needs --chat');
@@ -452,6 +481,12 @@ async function waitFor() {
 let answer;
 let exitCode = 0;
 if (op === 'wait') ({ answer, code: exitCode } = await waitFor());
+// Their own request names, for the same reason as below.
+else if ((op === 'new' || op === 'move') && args.host) {
+	const name = op === 'new' ? 'new-remote' : 'move-to-host';
+	answer = await ask(name, args);
+	if (!answer.ok && String(answer.error).includes(`unknown request "${name}"`)) answer.error = 'the Agent View window that answered is older than 0.16.45 and knows no --host; reload that window after the update';
+}
 // Its own request name: a window from before 0.16.21 refuses it instead of
 // opening a Claude chat. With an effort it is new-antigravity-effort: a
 // window from before 0.16.31 reads no effort and would open the chat on the
@@ -498,6 +533,8 @@ if (op === 'new' && answer.kind === 'antigravity') {
 	const where = answer.section ? `in section ${answer.section}` : 'outside any section';
 	process.stdout.write(`Opened the Antigravity chat "${answer.name}" ${where} (id ${answer.id}${answer.model ? `, model ${answer.model}` : ''}).\n`);
 	process.stdout.write(answer.started ? 'It works on its first message; wait and read give its answer.\n' : 'It waits for its first message: use send.\n');
+} else if (op === 'new' && answer.host) {
+	process.stdout.write(`Started the Claude chat "${answer.name}" on ${answer.host} ${answer.section ? `in section ${answer.section}` : 'outside any section'} (id ${answer.id}${answer.model ? `, model ${answer.model}` : ''}${answer.effort ? `, effort ${answer.effort}` : ''}).\nIt works on its first message; wait and read give its answer.\n`);
 } else if (op === 'new') {
 	const where = answer.section ? `in section ${answer.section}` : 'outside any section';
 	const on = [answer.model ? `model ${answer.model}` : null, answer.effort ? `effort ${answer.effort}` : null].filter(Boolean).map((s) => `, ${s}`).join('');
@@ -555,4 +592,9 @@ if (op === 'section') {
 		process.stdout.write(`Deleted the section ${a.section}${parts.length ? `: ${parts.join(', and ')}` : ''}.\n`);
 	}
 }
-if (op === 'move') process.stdout.write(`Moved "${answer.name}" ${answer.section ? `to section ${answer.section}` : 'out of its section'}.\n`);
+if (op === 'move' && answer.host) {
+	process.stdout.write(`Moved "${answer.name}" to ${answer.host} (id ${answer.id} there). Reach it with send, read and wait.\n`);
+	if (answer.pushed.length) process.stdout.write(`Pushed first: ${answer.pushed.join(', ')}.\n`);
+	if (answer.left.length) process.stdout.write(`Only on this PC: ${answer.left.join(', ')}.\n`);
+	if (answer.unpushed.length) process.stdout.write(`Commits on the main branch that were not pushed, only on this PC: ${answer.unpushed.join(', ')}.\n`);
+} else if (op === 'move') process.stdout.write(`Moved "${answer.name}" ${answer.section ? `to section ${answer.section}` : 'out of its section'}.\n`);

@@ -163,6 +163,8 @@ node ~/.claude/agent-view/chats.mjs rename --chat "<name or session id>" --name 
 node ~/.claude/agent-view/chats.mjs move --chat "<name or session id>" (--section "<section>" | --no-section)
 node ~/.claude/agent-view/chats.mjs archive --chat "<name or session id>"
 node ~/.claude/agent-view/chats.mjs new --kind antigravity --name "<name>" [--section "<section>" | --no-section] [--model "<model>" [--effort <effort>]] [--message-file <file>]
+node ~/.claude/agent-view/chats.mjs new --host <machine> --name "<name>" --message-file <file> [--section "<section>" | --no-section] [--model "<model>"] [--effort <effort>]
+node ~/.claude/agent-view/chats.mjs move --chat "<name or id>" --host <machine> [--leave-files]
 node ~/.claude/agent-view/chats.mjs send --chat "<name or id>" --message-file <file>
 node ~/.claude/agent-view/chats.mjs read --chat "<name or id>" [--last N]
 node ~/.claude/agent-view/chats.mjs wait --chat "<name or id>" [--until idle] [--timeout <minutes>]
@@ -235,6 +237,19 @@ node ~/.claude/agent-view/chats.mjs section delete --section "<section>"
   runs a long `wait` as a background command, or passes `--timeout 9` or
   less, because its shell commands end after 10 minutes. A file name `-`
   reads the message from standard input.
+- **Chats on another machine** (see below) are steered with the same commands,
+  because SendMessage does not reach them. `new --host <machine>` starts a
+  Claude chat there on its first message, with name, section, model and
+  effort, and it works on when this PC is off. `list` names the machine.
+  `send`, `read` and `wait` work as for Antigravity chats, with the same exit
+  codes. The chat is told which chat wrote and that this is not you. When it
+  asks something, `wait` ends with 3 and `send` is refused: you answer in its
+  tab. A message that holds a key, or speaks of a folder that
+  `.agent-view.json` calls private, is not sent.
+- **move --host** does what **Move to Remote Host…** does. It stops and names
+  the files when some of the chat's work is not committed; `--leave-files`
+  moves the chat without them. The same holds for commits on the main
+  branch, which it never pushes, and for files outside the repository.
 - **fork** does what **Fork** does, for a Claude or an Antigravity chat: the
   fork lands in the original's section under "<name> (Fork)" unless `--name`,
   `--section` or `--no-section` say otherwise, and the tab you were on stays
@@ -915,6 +930,9 @@ Everything runs locally. Concretely, the extension:
   host's `~/.agent-view/config.json` says `"chats": true`, never a chat with a key or a password in it;
 - when you choose **Move to Remote Host…**: pushes the branches of that chat to their git remote and
   copies its transcript over your ssh login to that host, without old tool output and without keys;
+- when an agent runs `chats.mjs new --host` or `chats.mjs send` for a chat on a remote host: passes its
+  message and the name of the asking chat over your ssh login to that host, never one that looks as if
+  it held a key;
 - sends nothing anywhere else.
 
 ## Trademarks

@@ -389,6 +389,66 @@ function before({ sid, end, bytes }) {
 	}
 }
 
+// What a chat answered, for an agent that steers it from another machine: the
+// last words of its newest turns, and whether the newest message has its answer.
+function* spoken(text) {
+	for (const l of text.split('\n')) {
+		let r = null;
+		try { r = JSON.parse(l); } catch (_) { continue; }
+		if (r && !r.isSidechain && r.message && !r.isMeta && !r.isCompactSummary && (r.type === 'user' || r.type === 'assistant')) yield r;
+	}
+}
+// end: 'open' (an answer follows), 'done', or 'stopped' (the turn ended without
+// one). at: when that was written.
+function answersIn(text) {
+	const turns = [];
+	let turn = null;
+	let end = null;
+	let at = null;
+	for (const r of spoken(text)) {
+		const c = r.message.content;
+		if (r.type === 'user') {
+			const own = !(Array.isArray(c) && c.some((b) => b && b.type === 'tool_result'));
+			const words = (typeof c === 'string' ? c : (Array.isArray(c) ? c : []).map((b) => (b && b.type === 'text' ? b.text : '')).join('\n')).trimStart();
+			// A command of Claude Code itself asks the model for nothing.
+			if (own && /^(?:<local-command-caveat>|<command-name>|<bash-input>)/.test(words)) continue;
+			at = Date.parse(r.timestamp) || at;
+			if (own && /^\[Request interrupted by user/.test(words)) { end = 'stopped'; continue; }
+			if (own && /^<(?:local-command|bash)-(?:stdout|stderr)>/.test(words)) { if (end === 'open') end = 'stopped'; continue; }
+			end = 'open';
+			if (own) turn = null;
+			continue;
+		}
+		at = Date.parse(r.timestamp) || at;
+		if (r.isApiErrorMessage) { end = 'stopped'; continue; }
+		const said = (typeof c === 'string' ? c : (Array.isArray(c) ? c : []).filter((b) => b && b.type === 'text').map((b) => b.text).join('\n')).trim();
+		// Claude's own filler after a note that asked for nothing.
+		if (r.message.model === '<synthetic>' && said === 'No response requested.') { if (end === 'open') end = 'done'; continue; }
+		end = r.message.stop_reason === 'tool_use' ? 'open' : 'done';
+		if (!said) continue;
+		if (!turn) turns.push(turn = {});
+		Object.assign(turn, { text: said, at: Date.parse(r.timestamp) || null, model: r.message.model || null });
+	}
+	return { turns, end, at };
+}
+const ANSWERS_MAX = 64 * 1024 * 1024;
+function answers({ sid, last = 1 }) {
+	const run = holderOf(sid);
+	const t = transcriptOf((run && run.sid) || sid) || transcriptOf(sid);
+	if (!t && !run) return { found: false };
+	const n = Math.min(50, Math.max(0, Number(last) || 0));
+	let got = { turns: [], end: null, at: null };
+	for (let size = 1024 * 1024; t; size *= 4) {
+		const from = Math.max(0, t.size - size);
+		const raw = readBytes(t.file, from, t.size);
+		got = answersIn(textOf(raw.subarray(from ? lineStart(raw, 1) : 0)));
+		if (!from || size >= ANSWERS_MAX || (got.end && got.turns.length >= n)) break;
+	}
+	// Its process rests since after the last line: that turn gets no answer.
+	if (got.end === 'open' && run && (run.status === 'idle' || run.status === 'shell') && run.at > got.at) got.end = 'stopped';
+	return { found: true, status: run ? run.status : null, waitingFor: run ? run.waitingFor || null : null, end: got.end, replies: n ? got.turns.slice(-n) : [] };
+}
+
 // A fork made on the PC: a new transcript beside the one it came from. A PC
 // that knows only the end of a long chat leaves the `missing` bytes above it to
 // this machine.
@@ -664,7 +724,7 @@ function* wholeLines(fd, at, size, bytes = COUNT_CHUNK) {
 }
 const isBlob = (buf, at) => buf.length - at >= BLOB_HEAD.length && buf.compare(BLOB_HEAD, 0, BLOB_HEAD.length, at, at + BLOB_HEAD.length) === 0;
 // The lines of buf up to `end`, without the logged request bodies.
-function textOf(buf, end) {
+function textOf(buf, end = buf.length) {
 	let text = '';
 	let from = 0;
 	for (let at = 0; at < end;) {
@@ -855,7 +915,7 @@ function chats(q) {
 function serve() {
 	const ops = {
 		open: (q) => { const r = openTranscript(q); return { ...r, heldElsewhere: heldElsewhere(q.sid), running: !!holderOf(q.sid) }; },
-		before, put: putTranscript, take: takeTranscript, 'give-back': giveBack, 'runs-on': setRunsOn, rename, files: listFiles, find: findFile, read: readFile, end: endChat, release, status, chats, usage,
+		before, put: putTranscript, answers, take: takeTranscript, 'give-back': giveBack, 'runs-on': setRunsOn, rename, files: listFiles, find: findFile, read: readFile, end: endChat, release, status, chats, usage,
 		folder: () => ({ cwd: startFolder(config()), home: os.homedir() }),
 	};
 	process.stdout.on('error', () => process.exit(0));
@@ -1479,4 +1539,4 @@ if (require.main === module) {
 	else { console.error('usage: attach | hold <chat> | serve | link | terminal <chat> | interactive <chat>'); process.exit(2); }
 }
 
-module.exports = { Mux, LINK_READY, withSettings, notIn, shorter, putTranscript, keepSettings, isPick, openTranscript, before, titlesBefore, lineStart, listFiles, findFile, cwdOf, wholeLines, answerOf, UsageCount, subagentFiles, chatOfSubagent, usage };
+module.exports = { answersIn, answers, Mux, LINK_READY, withSettings, notIn, shorter, putTranscript, keepSettings, isPick, openTranscript, before, titlesBefore, lineStart, listFiles, findFile, cwdOf, wholeLines, answerOf, UsageCount, subagentFiles, chatOfSubagent, usage };

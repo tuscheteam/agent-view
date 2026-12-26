@@ -46,7 +46,7 @@ function question(name, host, trees, outside = []) {
 	if (base.length) lines.push(`Not pushed, because it is the main branch: ${base.map((w) => w.dir).join(', ')} has commits that only this PC has.`);
 	if (dirty.length) lines.push(`These files are not committed. They stay on this PC and the chat will not have them there:\n${dirty.slice(0, SHOWN).join('\n')}${dirty.length > SHOWN ? `\nand ${dirty.length - SHOWN} more` : ''}`);
 	if (outside.length) lines.push(`It wrote these files outside the repository. They stay on this PC too:\n${outside.slice(0, SHOWN).join('\n')}${outside.length > SHOWN ? `\nand ${outside.length - SHOWN} more` : ''}`);
-	return { title: `Move "${name}" to ${host}?`, detail: lines.join('\n\n'), button: dirty.length || outside.length ? 'Move Without These Files' : 'Move', dirty };
+	return { title: `Move "${name}" to ${host}?`, detail: lines.join('\n\n'), button: dirty.length || outside.length ? 'Move Without These Files' : 'Move', dirty, leaves: !!(dirty.length || outside.length || base.length) };
 }
 
 // chat: { sid, file, cwd, name, model, effort }
@@ -71,7 +71,7 @@ async function move({ claudeDir, chat, host, steps, tool = runTool }) {
 	}
 	stays(r);
 	if (r.dirty) throw new Error(`more files are not committed by now: ${r.dirty.slice(0, SHOWN).join(', ')}. Try again`);
-	return r;
+	return { ...r, outside: p.outside || [] };
 }
 
 module.exports = { move, question, runTool };
