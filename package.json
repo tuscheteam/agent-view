@@ -3,7 +3,7 @@
   "displayName": "Agent View",
   "description": "One panel for every Claude Code, Codex and Antigravity chat: live status, model, running subagents and account usage.",
   "publisher": "tuscheteam",
-  "version": "0.16.39",
+  "version": "0.16.40",
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -216,6 +216,12 @@
           "type": "boolean",
           "default": true,
           "markdownDescription": "With **collectOpenItems** on: also keep what an archived chat found out or decided that is written down nowhere else (a cause found, a setting that works, a decision you stated). Each fact must quote the chat word for word, and a second run checks it against the memory notes and the project before it is added to Claude Code's memory notes of the project. Every saved fact is listed in `~/.claude/agent-view/archive/facts.jsonl`.",
+          "scope": "application"
+        },
+        "openEditorsTools.readableChats.enabled": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Keep a readable version of every chat in `~/.claude/agent-view/chats`: what you and the agent wrote, without tool output. Any chat can then look up what another one learned: `node ~/.claude/agent-view/chats/bin/read-chats.cjs \"<name>\"`. A host in **remoteHosts** gets them only when its `~/.agent-view/config.json` says `\"chats\": true`; a chat with a key or a password in its text is never sent.",
           "scope": "application"
         },
         "openEditorsTools.archive.openItemsModel": {

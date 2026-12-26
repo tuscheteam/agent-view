@@ -34,6 +34,9 @@
 //   idleMinutes  how long an idle chat without a window stays up (15)
 //   list      the folders in ~/.claude/projects whose chats the list shows, as
 //             one pattern ("-srv-work*"), for a user that also runs a service
+//   chats     true: this host gets the readable versions of the chats on the PC
+//             (tools/chat-sync.cjs), so that a chat here can take up what was
+//             learned there
 // ~/.agent-view/user (optional): one line, the Linux user these chats run as.
 // The chats of the ssh login itself stay in the list and stay the login's.
 //
@@ -549,11 +552,37 @@ function endChat({ sid }) {
 	});
 }
 
+// ── What other chats learned ──────────────────────────────────────────────
+// The programs for it come from the PC and lie beside the texts, where the
+// chats of this host find them (tools/chat-sync.cjs).
+const CHATS_BIN = () => path.join(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude'), 'agent-view', 'chats', 'bin');
+function chats(q) {
+	if (config().chats !== true) return { wanted: false };
+	const dir = CHATS_BIN();
+	if (q.step === 'bin') {
+		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+		for (const f of q.files) {
+			if (!/^[a-z-]+\.cjs$/.test(f.name)) throw new Error('not a program name');
+			fs.writeFileSync(path.join(dir, `${f.name}.tmp`), f.text, { mode: 0o600 });
+			fs.renameSync(path.join(dir, `${f.name}.tmp`), path.join(dir, f.name));
+			delete require.cache[path.join(dir, f.name)];
+		}
+		fs.writeFileSync(path.join(dir, 'sum'), String(q.sum), { mode: 0o600 });
+		return { wanted: true };
+	}
+	if (q.step === 'state') {
+		let sum = null;
+		try { sum = fs.readFileSync(path.join(dir, 'sum'), 'utf8'); } catch (_) { /* first time */ }
+		if (sum !== q.bin) return { wanted: true, binMissing: true };
+	}
+	return { wanted: true, ...require(path.join(dir, 'chat-sync.cjs')).serve(q) };
+}
+
 // ── serve ─────────────────────────────────────────────────────────────────
 function serve() {
 	const ops = {
 		open: (q) => { const r = openTranscript(q); return { ...r, heldElsewhere: heldElsewhere(q.sid), running: !!holderOf(q.sid) }; },
-		before, put: putTranscript, rename, files: listFiles, find: findFile, read: readFile, end: endChat, release, status,
+		before, put: putTranscript, rename, files: listFiles, find: findFile, read: readFile, end: endChat, release, status, chats,
 		folder: () => ({ cwd: startFolder(config()), home: os.homedir() }),
 	};
 	process.stdout.on('error', () => process.exit(0));

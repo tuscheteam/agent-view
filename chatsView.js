@@ -23,6 +23,7 @@ const { AntigravityIndex, AntigravityWorkspaceState, antigravityStateOf, antigra
 const agentRequests = require('./agentRequests');
 const archiveItems = require('./archiveItems');
 const chatFork = require('./chatFork');
+const { ReadableChats } = require('./readableChats');
 const reloadResume = require('./reloadResume');
 
 // A CHATS tree of our own, because the built-in OPEN EDITORS rows cannot carry
@@ -6595,6 +6596,8 @@ function register(context, remote = null) {
 				if (column !== null) await focusGroup(column);
 				// Only now: a chat that opens before this one is not meant.
 				remotePanel.expectNew(host, sessionId);
+				// It may be asked at once what a chat here just learned.
+				readable.look(true);
 				try {
 					await vscode.commands.executeCommand('claude-vscode.editor.open');
 				} catch (err) {
@@ -7606,6 +7609,32 @@ function register(context, remote = null) {
 		} catch (_) { /* no settings, or not plain JSON: no hook of ours */ }
 		requests.start();
 	}
+
+	// ── What other chats can read of a chat (readableChats.js) ──────────────
+	const readableLabels = () => {
+		const folders = (vscode.workspace.workspaceFolders || []).map((f) => f && f.uri && f.uri.fsPath).filter(Boolean);
+		const remote = Object.fromEntries((provider.remote ? provider.remote.entries() : []).map((e) => [`remote:${e.host}:${e.sessionId}`, remoteNames.get(e.host, e.sessionId)]).filter(([, name]) => name));
+		const more = [];
+		for (const x of provider.listing || []) {
+			if (!x.key || !x.row || !/^(codex|antigravity)/.test(x.row.kind)) continue;
+			const id = rowIdOf(x.row);
+			const file = x.row.kind === 'antigravity' ? transcriptFileOf(id, provider.antigravity.dataDir()) : (x.row.data && x.row.data.rolloutPath);
+			if (id && file && fs.existsSync(file)) more.push({ id, kind: kindOf(x.row), key: x.key, name: labelText(x.label), file });
+		}
+		return {
+			folders, dirs: folders.map(projectDirFor).filter(Boolean), hosts: provider.remote ? provider.remote.hosts() : [],
+			names: { ...remote, ...chatNames.state },
+			sections: Object.fromEntries(Object.keys(sectionStore.state.assign).map((key) => [key, sectionName(sectionStore.sectionOf(key))]).filter(([, name]) => name)),
+			archived: Object.fromEntries(archivedChats.state.map((key) => [key, true])),
+			more: more.sort((a, b) => (a.id < b.id ? -1 : 1)),
+		};
+	};
+	const readable = new ReadableChats({
+		claudeDir: claudeConfigDir(), scope: () => archiveScope() || 'none', log, labels: readableLabels,
+		on: () => answerAgents && !!firstFolder() && settingOn('readableChats.enabled'),
+	});
+	readable.start();
+	context.subscriptions.push(readable);
 
 	// ── Chats a window reload interrupts (reloadResume.js) ──────────────────
 	// The file stands in this window's own storage, so no other window takes

@@ -337,6 +337,37 @@ and one working Claude login of its own. The login of this PC is never sent
 there. For root Agent View sets `IS_SANDBOX=1` (Claude Code refuses
 bypass-permissions as root otherwise).
 
+## Chats that read other chats
+
+Agent View keeps a readable version of every chat of this workspace, open or
+archived: what you and the agent wrote, the newest summary the chat made of
+itself, its branches, pull requests and files. Tool output is left out. They are
+in `~/.claude/agent-view/chats`, and any chat can look one up by a part of its
+name:
+
+```
+node ~/.claude/agent-view/chats/bin/read-chats.cjs "review studio" "slopes 3d"
+node ~/.claude/agent-view/chats/bin/read-chats.cjs --list
+```
+
+Give your agents a short skill or rule that names this command, and "read chats
+X and Y" works in every new chat. A new message is in the readable version
+within about a minute.
+
+A host in `openEditorsTools.remoteHosts` gets them too when its
+`~/.agent-view/config.json` says `"chats": true`, and the chats that ran there
+become readable here. Before a chat leaves this machine its finished text is
+searched for keys and passwords. A chat with one stays here. So does a chat that
+worked with files of a private folder, or that read such a chat. The workspace
+names these folders in `.agent-view.json` at its root, and nothing is sent
+before that file is there: `{ "privateFolders": ["finance"] }`, or `[]` for none.
+A chat on the host that asks for one that stayed is told why it is missing. A string that only
+might be a key is taken out of the copy. The files there can be read only by the
+user the chats run as. When you delete a transcript, its readable versions go too;
+when Claude Code cleans it up after 30 days, they stay.
+
+`openEditorsTools.readableChats.enabled` turns this off.
+
 ## Layout
 
 On first run the extension moves the panel to the left of the editor and opens
@@ -791,6 +822,7 @@ Switch it off with `openEditorsTools.chats.continueAfterReload`.
 | `openEditorsTools.remoteHosts` | `[]` | ssh hosts whose Claude Code chats join this list. Read once a minute in the background; a click opens the chat in the Claude panel |
 | `openEditorsTools.remoteChatsInPanel` | `true` | Open remote chats in the Claude panel. Off: in a terminal, and Claude Code's files stay unchanged |
 | `openEditorsTools.archive.collectOpenItems` | `false` | Read each archived chat once in the background, keep a digest of it and list its unanswered questions and follow-ups under its section. A few headless Claude runs per archived chat (a long chat in parts, then a check of what it found) |
+| `openEditorsTools.readableChats.enabled` | `true` | Keep a readable version of every chat, so that other chats can look up what it learned |
 | `openEditorsTools.archive.saveFacts` | `true` | With collectOpenItems on: also keep facts that exist only in the archived chat (quoted from it and checked) in Claude Code's memory notes of the project |
 | `openEditorsTools.archive.openItemsModel` | `opus` | Model for that run, as `claude --model` takes it |
 | `openEditorsTools.closedChatHours` | `720` | How long closed Claude chats stay listed. 720 hours (30 days) matches how long Claude Code keeps a transcript. `0` hides them |
@@ -857,6 +889,9 @@ Everything runs locally. Concretely, the extension:
   transcripts on this machine, sends the passages that speak of an open item to Claude in the same
   kind of run, and asks GitHub through your `gh` login for the pull requests, releases and branches
   an item names;
+- with readable chats on: keeps what you and the agent wrote in every chat in
+  `~/.claude/agent-view/chats`, and copies it over your ssh login to a remote host only when that
+  host's `~/.agent-view/config.json` says `"chats": true`, never a chat with a key or a password in it;
 - sends nothing anywhere else.
 
 ## Trademarks
