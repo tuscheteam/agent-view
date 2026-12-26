@@ -338,6 +338,15 @@ and one working Claude login of its own. The login of this PC is never sent
 there. For root Agent View sets `IS_SANDBOX=1` (Claude Code refuses
 bypass-permissions as root otherwise).
 
+**Move to Remote Host…** in the menu of a local Claude chat sends the chat to a
+host, where it goes on under the same name, in the same section, with the same
+model and effort. Before it starts, a question lists the branches it pushes and
+the files that are not committed: those stay on this PC. The chat ends here
+first; its old row is archived as "… (moved to …)". What travels is a copy of the
+transcript: old tool output is left out, and so is anything that looks like a key
+or a password. A chat that keeps to this PC (see below) cannot be moved, and the
+message says why. A chat that works has to finish first.
+
 ## Chats that read other chats
 
 Agent View keeps a readable version of every chat of this workspace, open or
@@ -366,6 +375,13 @@ Single files with private content elsewhere go into `"privateFiles": ["my-bank-n
 The rules look at the tool calls of a chat and of its subagents, at programs that read
 such a folder, at reports made from it, and at the messages themselves: a text that
 looks like bank data stays too. Where it is not clear, a chat stays on the machine.
+Where the rules are not sure (a chat only listed the folder, or heard from a chat that
+worked there), a Claude run on this machine (Opus, no tools) reads the messages once the
+chat was quiet for ten minutes. Only when it finds no private money at all may the chat
+go, and only with exactly these messages: new ones are read again first. A chat that
+opened a file of the folder, or that holds a key, is never released.
+`node <extension folder>/tools/chat-release.cjs --list` shows every chat that stays with
+the reason; with a chat's name instead of `--list` the reader looks at that one now.
 A chat on the host that asks for one that stayed is told why it is missing. A string that only
 might be a key is taken out of the copy. The files there can be read only by the
 user the chats run as. When you delete a transcript, its readable versions go too;
@@ -897,6 +913,8 @@ Everything runs locally. Concretely, the extension:
 - with readable chats on: keeps what you and the agent wrote in every chat in
   `~/.claude/agent-view/chats`, and copies it over your ssh login to a remote host only when that
   host's `~/.agent-view/config.json` says `"chats": true`, never a chat with a key or a password in it;
+- when you choose **Move to Remote Host…**: pushes the branches of that chat to their git remote and
+  copies its transcript over your ssh login to that host, without old tool output and without keys;
 - sends nothing anywhere else.
 
 ## Trademarks

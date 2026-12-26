@@ -1824,7 +1824,7 @@ if (require.main === module && process.argv[2] === '--worker') {
 module.exports = {
 	pathsIn, fileNameOf, enqueue, forgetChat, queued, handledKeys, workerAlive, startWorker, runWorker,
 	readItems, mergeChatItems, setItemStatus, itemId,
-	readParts, fitDigest, renderParts, buildPrompt, parseAnswer, extract, extractChat, chunkParts, saveFacts,
+	readParts, fitDigest, renderParts, buildPrompt, parseAnswer, askClaude, extract, extractChat, chunkParts, saveFacts,
 	recheckItems, requestRecheck, pendingRecheck, lastRecheck, holdUntil: check.holdUntil,
 	writeTextAtomic,
 	_internal: { quoteKey, plainOf, contextOf, evidenceHolds, writeFact, indexFor, condenseNote, isArchiveNote, NOTE_MAX_CHARS, INDEX_ROOM_LINES, ARCHIVE_INDEX, buildItemsCheckPrompt, parseItemVerdicts, lineHolds, checkItems, buildFactsPrompt, parseFactVerdicts, MAX_FACTS_PER_CHAT, MAX_PROMPT_CHARS, FULL, endOf, parserFor, judgeItems, checkContext, lastReportIn, reportSpanIn, reportOfParts, forkEvidence, lastAgentIn, EXTRACT_VERSION, takeLock, releaseLock, lockState, handleJob, pruneDigests, dropDigestIfUnused, cleanUserText, LEVELS, MAX_ITEMS_PER_CHAT, LOCK_STALE_MS, LOCK_MAX_AGE_MS, RETRY_AFTER_MS, LIMIT_WAIT_MS, MAX_TRIES, MAX_PARTS, isIndexName, descriptionOf, yamlString, SECRET, chatMark, addPointer, factsRowOf, QUOTE_MIN_CHARS },

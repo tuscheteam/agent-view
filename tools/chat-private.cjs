@@ -10,7 +10,9 @@
 //             search printed lines of a file in it
 //   'named'   the output of a tool names a file in it: the raw transcript stays,
 //             the readable version may go
-// Where it is not clear, the answer is 'worked'.
+// Where it is not clear, the answer is 'worked'. opened() tells the clear ones
+// from the rest: 'folder' when a file there was opened, 'note' for a private
+// file elsewhere, null when it was only spoken of.
 // aboutMoney() is the second net: it looks at what was said and not at how the
 // chat came to know it.
 const fs = require('fs');
@@ -91,7 +93,7 @@ function isIban(v) {
 function rules(names, roots = []) {
 	const folders = (names && names.folders) || [];
 	const files = (names && names.files) || [];
-	if (!folders.length && !files.length) return { on: false, names: () => false, needles: [], opened: () => false, of: () => null, line: () => null, inside: () => false, program: () => null, programsOf: () => [], made: () => ({ programs: [], reports: [] }), amounts: () => 0, aboutMoney: () => false };
+	if (!folders.length && !files.length) return { on: false, names: () => false, needles: [], opened: () => false, of: () => null, line: () => null, inside: () => false, closed: () => false, program: () => null, programsOf: () => [], made: () => ({ programs: [], reports: [] }), amounts: () => 0, figures: () => false, strong: () => false, reason: () => null, aboutMoney: () => false };
 	const safe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 	const any = folders.map(safe).join('|') || '(?!)';
 	const these = files.map(safe).join('|') || '(?!)';
@@ -102,6 +104,7 @@ function rules(names, roots = []) {
 	const HEADING = re(`^==>(?:[^\\n]*[\\\\/])? *(?:${any})[\\\\/][^\\n]* <==$|^(?:[^\\s:]*[\\\\/])?(?:${any})[\\\\/][^\\n:]*\\.\\w{2,5}\\r?\\n\\d+[:-]`, 'im');
 	const IN = re(`(?:^|[\\\\/])(?:${any})(?:[\\\\/]|$)`);
 	const NOTE = re(`(?<![\\w-])(?:${these})(?![\\w-])`);
+	const NOTES = re(`(?<![\\w-])(?:${these})(?![\\w-])`, 'gi');
 	const NOTE_LINE = re(`(?<![\\w-])(?:${these})(?:"[^"\\n]{0,3})?[:-]\\d+[:-]`);
 	// The export of a bank with its name in front, wherever it lies.
 	const DATA = re(`(?<![\\w-])(?:${any})[-_ .]?[\\w .()-]*\\.(?:csv|tsv|xlsx?|ods|pdf|ofx|qif|sta|mt940|sqlite|db|parquet)\\b`);
@@ -115,6 +118,18 @@ function rules(names, roots = []) {
 	const MENTION = re(`@\\[?["']?(?:[^\\s"']*[\\\\/])?(?:${any})(?![\\w-])`);
 	const SELECTED = re(`<ide_selection>[^\\n]*?[\\\\/](?:${any})[\\\\/]`);
 	const PLACE = re(`^(?:file:/+)?(?:[\\w.:~$%{} ()-]*[\\\\/]+)*(?:${any})(?:[\\\\/]\\S*|[\\\\/][^\\n]*\\.\\w{2,5})?$`);
+
+	// Which rule said so last, for whoever asks later why a chat stays: a name
+	// of a rule, never a piece of the text.
+	let reason = null;
+	// "\n26 files" in the text of a program is a line break and a number, and in a
+	// path it is a folder.
+	const breaks = folders.some((f) => /^[nrt]/i.test(f)) ? re(`\\\\(${folders.filter((f) => /^[nrt]/i.test(f)).map(safe).join('|')})(?=[ .):]+\\p{L})`, 'gu') : null;
+	const plain = (text) => (breaks ? text.replace(breaks, (all, name, at) => {
+		const front = /[^\s"'`]*$/.exec(text.slice(Math.max(0, at - 300), at))[0];
+		return !front || /[\\/:$~%]|^\.{1,2}$/.test(front) ? all : `\n${name.slice(1)}`;
+	}) : text);
+	const hit = (rule, yes = true) => { if (yes) reason = rule; return !!yes; };
 
 	const listings = new Map();
 	// A name counts when the folder really has a file that begins so (a name may
@@ -135,8 +150,8 @@ function rules(names, roots = []) {
 
 	function command(cmd, cwd, deep = 0) {
 		if (!LOOSE.test(cmd)) return false;
-		if (CD.test(cmd) || file(cmd, cwd) || DATA.test(cmd) || HOME.test(cmd)) return true;
-		if (NOTE.test(cmd) && !/^\s*(?:git|gh)\s/.test(cmd)) return true;
+		if (hit('command: goes into the folder', CD.test(cmd)) || hit('command: names a file in the folder', file(cmd, cwd)) || hit('command: names an export of the bank', DATA.test(cmd)) || hit('command: names the chats of the folder', HOME.test(cmd))) return true;
+		if (NOTE.test(cmd) && !/^\s*(?:git|gh)\s/.test(cmd)) return hit('command: names a private file');
 		const again = (text) => deep < 4 && text.length < cmd.length && command(text, cwd, deep + 1);
 		// What runs inside the command.
 		for (const m of cmd.matchAll(/[$<]\(([^()]*)\)|\(\s*((?:[a-z]+-[a-z]+|cat|gc|gci|type|ls|dir|head|tail)\b[^()]*)\)|`([^`\n]*)`/gi)) if (again(m[1] || m[2] || m[3] || '')) return true;
@@ -149,32 +164,32 @@ function rules(names, roots = []) {
 				loose.push(own);
 				return ' "" ';
 			});
-		if (/\b(?:python3?|py|node|deno|bun|ruby|perl|php)\b/i.test(rest) && loose.some((t) => CODE.test(t) && READER.test(t))) return true;
+		if (/\b(?:python3?|py|node|deno|bun|ruby|perl|php)\b/i.test(rest) && loose.some((t) => CODE.test(t) && READER.test(t))) return hit('command: a program in it reads the folder');
 		if (SHELL.test(rest) && loose.some(again)) return true;
-		if (AGENT.test(rest) && loose.some((t) => order(t, cwd))) return true;
+		if (AGENT.test(rest) && loose.some((t) => order(t, cwd))) return hit('command: an order to another agent');
 		for (const one of rest.match(/(?:"[^"]*"|'[^']*'|[^;|&\n"']|["'])+/g) || []) {
 			if (!LOOSE.test(one)) continue;
 			const all = (one.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || []).map((w) => w.replace(/["'`]/g, '').replace(/^\d?<+/, ''));
 			// The folder in a variable: what is done with it stands elsewhere.
-			if (all.some((w) => { const v = /^[({]*(?:\$(?:\w+:)?)?\w+=(.+)$/.exec(w); return v && IN.test(v[1]); })) return true;
+			if (all.some((w) => { const v = /^[({]*(?:\$(?:\w+:)?)?\w+=(.+)$/.exec(w); return v && IN.test(v[1]); })) return hit('command: the folder in a variable');
 			const words = all.filter((w) => w && !/^(?:sudo|\w+=.*|[({]+)$/.test(w));
 			const first = (words.shift() || '').replace(/^[({]+/, '');
-			if (IN.test(first) && /[\\/][^\\/]*\.\w+$/.test(first)) return true;
+			if (IN.test(first) && /[\\/][^\\/]*\.\w+$/.test(first)) return hit('command: runs a program in the folder');
 			// Names in a list that a loop goes through.
-			if (/,/.test(first) && WILD.test(first)) return true;
+			if (/,/.test(first) && WILD.test(first)) return hit('command: the folder in a list');
 			let prog = path.basename(first.replace(/\\/g, '/'));
-			if (/^git$/i.test(prog)) { while (words[0] && words[0].startsWith('-')) words.shift(); prog = words.shift() || ''; if (/^(?:commit|check-ignore|status|add|rm|branch|log|stash|fetch|push)$/.test(prog)) continue; }
+			if (/^git$/i.test(prog)) { while (words[0] && words[0].startsWith('-')) words.shift(); prog = words.shift() || ''; if (/^(?:commit|check-ignore|status|add|rm|branch|log|stash|fetch|push)$/.test(prog) && !words.some((w) => /^(?:-p|-u|-v|-c|--cc|--patch|--word-diff.*)$/.test(w))) continue; }
 			if (SAYS.test(prog) && !/\|\s*(?:xargs|parallel)\b/.test(cmd)) continue;
 			let pattern = SEARCH.test(prog) && !words.some((w) => /^(?:-Pattern|--files|-e|--regexp|-f)$/i.test(w));
 			for (let i = 0; i < words.length; i++) {
 				let w = words[i];
 				if (FILTER.test(w)) { i++; continue; }
 				if (/^--?(?:exclude|ignore)/i.test(w) || /^(?:--glob=)?(?:!|:!|:\(exclude\))/.test(w)) continue;
-				if (SEARCH.test(prog) && /^(?:-g|--i?glob)$/.test(w)) { i++; if (!/^!/.test(words[i] || '') && WILD.test(words[i] || '')) return true; continue; }
+				if (SEARCH.test(prog) && /^(?:-g|--i?glob)$/.test(w)) { i++; if (!/^!/.test(words[i] || '') && WILD.test(words[i] || '')) return hit('command: searches in the folder'); continue; }
 				if (SEARCH.test(prog) && /^(?:-e|-Pattern|--regexp|-[ABCmtT]|--type)$/i.test(w)) { i++; continue; }
 				if (/^-(?:i?path|i?name|wholename)$/.test(w) && (/^(?:-not|!)$/.test(words[i - 1] || '') || words[i + 2] === '-prune')) { i++; continue; }
 				if (/^-(?:Path|LiteralPath|FilePath)$/i.test(w) && words[i + 1]) { i++; w = words[i]; } else if (/^-/.test(w)) { const v = /^-[^=]*=(.*)$/.exec(w); if (!v) continue; w = v[1]; } else if (pattern) { pattern = false; continue; }
-				if (IN.test(w.replace(/[),]+$/, '')) || WILD.test(w.replace(/[),]+$/, ''))) return true;
+				if (IN.test(w.replace(/[),]+$/, '')) || WILD.test(w.replace(/[),]+$/, ''))) return hit('command: the folder is an argument');
 			}
 		}
 		return false;
@@ -187,10 +202,10 @@ function rules(names, roots = []) {
 		return !BEFORE.test(part) && !BEHIND.test(s.slice(m.index + m[0].replace(/[\\/]$/, '').length));
 	}));
 	const output = (text, cwd) => {
-		if (NOTE_LINE.test(text) || HEADING.test(text)) return 'worked';
+		if (hit('output: lines of a private file', NOTE_LINE.test(text)) || hit('output: a file of the folder under its name', HEADING.test(text))) return 'worked';
 		let found = null;
 		for (const m of text.matchAll(NAMED)) {
-			if (m[4] && (m[4].length > 1 || there(cwd, m[1], m[2]))) return 'worked';
+			if (m[4] && (m[4].length > 1 || there(cwd, m[1], m[2]))) { hit('output: lines of a file in the folder'); return 'worked'; }
 			if (there(cwd, m[1], m[2])) found = 'named';
 		}
 		return found;
@@ -214,6 +229,10 @@ function rules(names, roots = []) {
 	};
 	const programOf = (b) => (b && b.input && WRITES.test(b.name || '') ? program(b.input.file_path || b.input.notebook_path, [b.input.content, b.input.new_string, b.input.new_source, ...(Array.isArray(b.input.edits) ? b.input.edits.map((e) => e && e.new_string) : [])].filter(Boolean).join('\n')) : null);
 	const targets = (cmd) => [TARGET, LAST_WORD].flatMap((find) => [...cmd.matchAll(find)].map((m) => m[1]));
+	// A program that names a file that is really there, or the folder in this
+	// workspace: who runs it has opened it.
+	const here = roots.flatMap((r) => folders.map((f) => `${r}/${f}`.replace(/\\/g, '/').toLowerCase()));
+	const strong = (text) => LOOSE.test(text) && (file(text) || here.some((h) => text.replace(/\\+/g, '/').toLowerCase().includes(h)));
 	// The files a command or a patch puts the way to the folder into: programs
 	// and their settings.
 	const programsOf = (cmd) => {
@@ -226,7 +245,6 @@ function rules(names, roots = []) {
 	// folder, and reports with money in them or made by a command that read it.
 	// soon: the chat opened a file there just before, so numbers are enough.
 	// -> { programs, reports }
-	const amounts = (text) => (text.match(AMOUNT) || []).length + (text.match(BARE) || []).length;
 	const REPORT = /\.(?:html?|csv|tsv|jsonl?|md|txt|xlsx?|ods|pdf|png|jpe?g|svg|db|sqlite|parquet)$/i;
 	const made = (b, cwd, soon = false) => {
 		const out = { programs: [], reports: [] };
@@ -250,30 +268,30 @@ function rules(names, roots = []) {
 	// What the user typed or sent along.
 	const typed = (text, cwd) => {
 		if (!LOOSE.test(text)) return null;
-		if (MENTION.test(text) || SELECTED.test(text)) return 'worked';
+		if (hit('user: the folder with an @', MENTION.test(text)) || hit('user: selected text of the folder', SELECTED.test(text))) return 'worked';
 		for (const m of text.matchAll(/<bash-input>([\s\S]*?)<\/bash-input>/g)) if (command(m[1], cwd)) return 'worked';
 		for (const m of text.matchAll(/<bash-std(?:out|err)>([\s\S]*?)<\/bash-std/g)) if (output(m[1], cwd) === 'worked') return 'worked';
 		return null;
 	};
 
 	function call(b, cwd) {
-		if (typeof b.input.command === 'string' && programsOf(b.input.command).length) return true;
-		if (PATHS.some((k) => pointed(b.input[k]))) return true;
-		if (typeof b.input.glob === 'string' && !b.input.glob.startsWith('!') && pointed(b.input.glob)) return true;
-		if (b.name === 'Glob' && pointed(b.input.pattern)) return true;
+		if (typeof b.input.command === 'string' && programsOf(b.input.command).length) return hit('command: writes a program that reads the folder');
+		if (hit(`${b.name}: a path in the folder`, PATHS.some((k) => pointed(b.input[k])))) return true;
+		if (typeof b.input.glob === 'string' && !b.input.glob.startsWith('!') && pointed(b.input.glob)) return hit(`${b.name}: a pattern in the folder`);
+		if (b.name === 'Glob' && pointed(b.input.pattern)) return hit('Glob: a pattern in the folder');
 		if (typeof b.input.command === 'string') return command(b.input.command, cwd);
-		if (WRITES.test(b.name)) return !!programOf(b);
+		if (WRITES.test(b.name)) return hit(`${b.name}: writes a program that reads the folder`, !!programOf(b));
 		if (b.name === 'Grep') return false; // its pattern is a text
-		return some(b.input, (v, k) => place(v, k) || (TELLS.test(b.name) && order(v, cwd)) || (/^(?:code|script|sql|query|expression|function)$/i.test(k) && CODE.test(v) && READER.test(v)));
+		return some(b.input, (v, k) => hit(`${b.name}: a path in the folder`, place(v, k)) || hit(`${b.name}: sends another agent into the folder`, TELLS.test(b.name) && order(v, cwd)) || hit(`${b.name}: a program that reads the folder`, /^(?:code|script|sql|query|expression|function)$/i.test(k) && CODE.test(v) && READER.test(v)));
 	}
 	// One record of a Claude transcript.
 	function of(row, startCwd) {
 		const cwd = row.cwd || startCwd;
-		if (IN.test(row.cwd || '')) return 'worked';
+		if (hit('the chat stood in the folder', IN.test(row.cwd || ''))) return 'worked';
 		const a = row.attachment;
 		if (a && typeof a === 'object') {
-			if (PATHS.some((k) => pointed(a[k]))) return /opened/.test(a.type || '') ? 'named' : 'worked';
-			if (Array.isArray(a.memories) && a.memories.some((m) => m && PATHS.some((k) => pointed(m[k])))) return 'worked';
+			if (hit(`attachment ${String(a.type || '').slice(0, 40)}: a file of the folder`, PATHS.some((k) => pointed(a[k])))) return /opened/.test(a.type || '') ? 'named' : 'worked';
+			if (Array.isArray(a.memories) && a.memories.some((m) => m && PATHS.some((k) => pointed(m[k])))) { hit('attachment: a private note'); return 'worked'; }
 			for (const t of textsOf(a.prompt)) if (typed(t, cwd)) return 'worked';
 		}
 		let found = null;
@@ -307,50 +325,75 @@ function rules(names, roots = []) {
 	// Bank data in what was said: a word of the bank beside an amount, a list of
 	// dated amounts, or the number of an account.
 	function aboutMoney(text) {
-		for (const m of text.matchAll(IBAN)) if (isIban(m[1])) return true;
+		for (const m of text.matchAll(IBAN)) if (isIban(m[1])) return hit('text: the number of an account');
 		const NEAR = 150;
-		for (const m of text.matchAll(BARE)) if (BANK_BARE.test(text.slice(Math.max(0, m.index - 60), m.index + m[0].length + 30))) return true;
+		for (const m of text.matchAll(BARE)) if (BANK_BARE.test(text.slice(Math.max(0, m.index - 60), m.index + m[0].length + 30))) return hit('text: a word of the account beside a number');
 		const rows = text.split('\n');
 		// A table that names the currency in its head only.
-		for (let i = 0; i < rows.length; i++) if (/\|/.test(rows[i]) && /€|\bEUR\b/.test(rows[i]) && BANK.test(rows.slice(i, i + 40).filter((l) => l.includes('|')).join('\n')) && rows.slice(i + 1, i + 40).some((l) => /\|\s*[-+]?\d[\d.,]*\s*\|/.test(l))) return true;
+		for (let i = 0; i < rows.length; i++) if (/\|/.test(rows[i]) && /€|\bEUR\b/.test(rows[i]) && BANK.test(rows.slice(i, i + 40).filter((l) => l.includes('|')).join('\n')) && rows.slice(i + 1, i + 40).some((l) => /\|\s*[-+]?\d[\d.,]*\s*\|/.test(l))) return hit('text: a table of private costs');
 		// A list of days with an amount each.
 		let dated = 0;
-		for (const l of rows) if (l.length < 400 && DAY.test(l) && (l.search(AMOUNT) !== -1 || (/[|;\t]|","/.test(l) && l.search(BARE) !== -1)) && ++dated >= 5) return true;
-		const amounts = [...text.matchAll(AMOUNT)];
-		if (!amounts.length) return false;
+		for (const l of rows) if (l.length < 400 && DAY.test(l) && (l.search(AMOUNT) !== -1 || (/[|;\t]|","/.test(l) && l.search(BARE) !== -1)) && ++dated >= 5) return hit('text: a list of days with amounts');
+		// Income and spending in one breath, also without a currency.
+		for (const m of text.matchAll(FLOWS)) {
+			const around = text.slice(Math.max(0, m.index - 20), m.index + 200);
+			if (/(?<![\w.,])\d{1,3}(?:[.,]\d{3})+(?:[.,]\d\d)?(?![\w]|[.,]\d)|(?<![\w.,])\d{4,}[.,]\d\d?(?!\d)/.test(around) && new Set([...around.matchAll(FLOWS)].map((f) => f[1].toLowerCase())).size > 1) return hit('text: income and spending beside a number');
+		}
+		const sums = [...text.matchAll(AMOUNT)];
+		if (!sums.length) return false;
 		let end = -1;
-		for (const m of amounts) {
+		for (const m of sums) {
 			const from = Math.max(0, m.index - NEAR, end);
 			end = m.index + m[0].length + NEAR;
 			const around = text.slice(from, end);
 			const flows = new Set([...around.matchAll(FLOWS)].map((f) => f[1].toLowerCase()));
-			if (flows.size > 1 || (flows.size && /(?<!\p{L})(?:you|your|du|dein\p{L}*|ihr|euer|eure\p{L}*)(?!\p{L})|(?<!\p{L})(?:an|to|from|von)\s+\p{Lu}\p{Ll}+\s+\p{Lu}\p{Ll}+/u.test(around))) return true;
-			if (BANK.test(around) || re(`(?<![\\w-])(?:${any})(?![\\w-])`).test(around)) return true;
+			if (flows.size > 1 || (flows.size && /(?<!\p{L})(?:you|your|du|dein\p{L}*|ihr|euer|eure\p{L}*)(?!\p{L})|(?<!\p{L})(?:an|to|from|von)\s+\p{Lu}\p{Ll}+\s+\p{Lu}\p{Ll}+/u.test(around))) return hit('text: income or spending beside an amount');
+			if (hit('text: a private cost or the bank beside an amount', BANK.test(around))) return true;
+			if (hit('text: the name of the folder beside an amount', re(`(?<![\\w-])(?:${any})(?![\\w-])`).test(around))) return true;
 		}
 		return false;
 	}
 	// Whether a record shows that a file there was really opened or listed: only
 	// such a chat makes those private that learned from it.
-	const LISTS = /^\s*(?:if\s+)?(?:ls|dir|gci|Get-ChildItem|du|stat|test|\[|echo|git\s+(?:check-ignore|ls-files|status))(?![\w-])/i;
-	const listsOnly = (cmd) => !/\|\s*(?:xargs|gc|cat|Get-Content|Import|%|ForEach|while)/i.test(cmd) && cmd.split(/[;&\n]+/).every((s) => !LOOSE.test(s) || LISTS.test(s));
+	const LISTS = /^\s*(?:if\s+)?(?:ls|dir|gci|Get-ChildItem|du|stat|test|\[|echo|Test-Path|find(?![^;|]*\s-(?:exec|ok|fprint|delete))|git\s+(?:-C\s+\S+\s+)?(?:check-ignore|ls-files|status|log\s+--oneline))(?![\w-])/i;
+	const HARMLESS = /^\s*(?:xargs\s+(?:-n\s*1\s+)?basename|head|tail|wc|sort|uniq|grep|select(?:-object)?\s+-(?:first|last|skip)\s+\d+\s*$|select(?:-object)?\s+(?:-expand(?:property)?\s+)?(?:name|fullname|length|lastwritetime)\s*$|measure(?:-object)?\s*$|(?:ft|fl|format-table|format-list)\b[\s\w,-]*$|awk|cut|sed|tr|column)(?![\w-])/i;
+	const SEARCHES = /^\s*(?:sudo\s+)?(?:e?grep|fgrep|rg|sls|select-string|findstr|git)(?![\w-])/i;
+	// A loop that only asks whether each file is there.
+	const ASKS = /\bfor\s+\w+\s+in\s[^;\n]*[;\n]\s*do\s+(?:(?:(?:if|then|else|elif)\s+)*(?:\[|test\b|echo\b|ls\s+-l?d\b|fi\b)(?:(?!\$\()[^;|<>`&\n])*[;\n]\s*)+done\b/g;
+	const COUNTS = /^\s*\(\s*((?:gci|dir|ls|Get-ChildItem)\s[^()|;]*)\)\.(?:Count|Length|Name|FullName)\s*$/i;
+	const listsOnly = (all, cwd) => listsAll(all.replace(COUNTS, '$1').replace(ASKS, (loop, at) => { const v = /\bfor\s+(\w+)/.exec(loop)[1]; return new RegExp(`\\$\\{?${v}\\b`).test(all.slice(at + loop.length).split(new RegExp(`\\bfor\\s+${v}\\b`))[0]) ? loop : 'echo'; }), cwd);
+	const POWERSHELL = /\b(?:gci|dir|Get-ChildItem)\b/i;
+	const listsAll = (cmd, cwd) => !/\$\(|`|</.test(cmd) && !/(?<!\\)\(/.test(cmd.replace(/"[^"]*"|'[^']*'/g, '')) && !/>(?!\s*(?:\/dev\/null|\$null)|&)/.test(cmd) && !/\bgit\b[^;\n]*\s(?:-p|-u|--patch|--stat\S*|-L\S*)(?=\s|$)/.test(cmd)
+		&& cmd.replace(/"[^"]*"|'[^']*'/g, (q) => q.replace(/[|;&\n{]/g, ' ')).split(/\|\||&&|[;&\n]+/).every((s) => s.split('|').slice(1).every((p) => HARMLESS.test(p) && !p.includes('{') && !LOOSE.test(p) && !(POWERSHELL.test(s) && /^\s*(?:grep|sort|cat)\b/i.test(p)))) && cmd.split(/[;&\n]+/).every((s) => !LOOSE.test(s) || LISTS.test(s) || (SEARCHES.test(s) && !command(s, cwd)));
 	const opened = (row, startCwd) => {
+		if (contact(row, startCwd, false)) return 'folder';
+		return contact(row, startCwd, true) ? 'note' : null;
+	};
+	// notes: a private file elsewhere counts too.
+	const contact = (row, startCwd, notes) => {
 		const cwd = row.cwd || startCwd;
 		if (IN.test(row.cwd || '')) return true;
-		const real = (v) => typeof v === 'string' && (NOTE.test(v) || file(v, cwd) || (DATA.test(v) && !/\n/.test(v)));
+		const real = (v) => typeof v === 'string' && ((notes && NOTE.test(v)) || file(v, cwd) || (DATA.test(v) && !/\n/.test(v)));
 		if (row.attachment) return PATHS.some((k) => real(row.attachment[k])) || textsOf(row.attachment.prompt).some((t) => typed(t, cwd) === 'worked');
 		const content = row.message ? row.message.content : null;
 		if (typeof content === 'string') return row.type === 'user' && typed(content, cwd) === 'worked';
 		return (Array.isArray(content) ? content : []).some((b) => {
 			if (!b) return false;
 			if (b.type === 'text') return row.type === 'user' && !!b.text && typed(b.text, cwd) === 'worked';
-			if (b.type === 'tool_result') return textsOf(b.content).some((v) => LOOSE.test(v) && !NOTE_LINE.test(v) && output(v, cwd) === 'worked');
-			if (b.type !== 'tool_use' || !b.input || WRITES.test(b.name || '') || TELLS.test(b.name || '')) return false;
-			return PATHS.some((k) => typeof b.input[k] === 'string' && (IN.test(b.input[k]) || real(b.input[k]))) || (typeof b.input.command === 'string' ? command(b.input.command, cwd) && !listsOnly(b.input.command) : some(b.input, place));
+			if (b.type === 'tool_result') return textsOf(b.content).map((v) => (notes ? v : v.split('\n').filter((l) => !NOTE_LINE.test(l)).join('\n'))).some((v) => LOOSE.test(v) && output(v, cwd) === 'worked');
+			if (b.type !== 'tool_use' || !b.input || b.name === 'Glob' || WRITES.test(b.name || '') || TELLS.test(b.name || '')) return false;
+			if (PATHS.some((k) => typeof b.input[k] === 'string' && (IN.test(b.input[k]) || real(b.input[k])))) return true;
+			if (typeof b.input.command !== 'string') return some(b.input, (v, k) => place(notes ? v : v.replace(NOTES, 'a.note'), k) || (/^(?:code|script|sql|query|expression|function)$/i.test(k) && CODE.test(v) && READER.test(v)));
+			// A copy that leaves the folder out does not open it.
+			const cmd = plain(b.input.command).replace(/\s\/XD(?:\s+(?!\/)[^\s;|&]+)+/gi, ' ');
+			if (!command(cmd, cwd) || listsOnly(cmd, cwd)) return false;
+			// Without the names of the notes, is the folder still in it?
+			return notes || command(cmd.replace(NOTES, 'a.note'), cwd);
 		});
 	};
 	// For a quick look through a file: a piece without any of these says nothing.
 	const needles = [...new Set([...folders, ...files].flatMap((n) => [n, n.toLowerCase(), n.toUpperCase()]))].map((n) => Buffer.from(n));
-	return { on: true, names: (s) => LOOSE.test(s), needles, opened, of, line, inside: (p) => IN.test(String(p)), program: programOf, programsOf, made, amounts, aboutMoney };
+	return { on: true, names: (s) => LOOSE.test(s), needles, opened, of, line, inside: (p) => IN.test(String(p)), closed: (p) => IN.test(String(p)) || NOTE.test(String(p)) || DATA.test(String(p)), reason: () => reason, program: programOf, programsOf, made, targets, strong, aboutMoney };
 }
 
 module.exports = { privateNames, rules, FILE, isIban };

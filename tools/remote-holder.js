@@ -48,7 +48,8 @@ const fs = require('fs');
 const os = require('os');
 const net = require('net');
 const path = require('path');
-const { randomUUID } = require('crypto');
+const zlib = require('zlib');
+const { randomUUID, createHash } = require('crypto');
 const { Duplex } = require('stream');
 const { spawn, execFile } = require('child_process');
 
@@ -397,6 +398,67 @@ function putTranscript({ sid, from, data, missing = 0 }) {
 	const above = missing ? Buffer.from(readBytes(src.file, 0, Math.min(missing, src.size)).toString('latin1').split(`"sessionId":"${from}"`).join(`"sessionId":"${sid}"`), 'latin1') : Buffer.alloc(0);
 	fs.writeFileSync(path.join(path.dirname(src.file), `${sid}.jsonl`), Buffer.concat([above, Buffer.from(data, 'utf8')]), { flag: 'wx', mode: 0o600 });
 	return { start: above.length };
+}
+
+// A chat that moves here from a PC (tools/move-chat.cjs), in pieces, packed.
+// It belongs to the folder where the chats of this host start.
+function takeTranscript({ sid, part, parts, sum, data }) {
+	if (!UUID.test(sid) || !Number.isInteger(part) || !(part >= 0 && part < parts)) throw new Error('not a chat');
+	if (transcriptOf(sid)) throw new Error('a chat with this id is here already');
+	fs.mkdirSync(RUN, { recursive: true, mode: 0o700 });
+	const tmp = path.join(RUN, `${sid}.part`);
+	fs.writeFileSync(tmp, Buffer.from(data, 'base64'), { flag: part ? 'a' : 'w', mode: 0o600 });
+	if (part + 1 < parts) return { more: true };
+	try {
+		const text = zlib.gunzipSync(fs.readFileSync(tmp));
+		const got = createHash('sha256').update(text).digest('hex');
+		if (got !== sum) throw new Error('the chat did not arrive whole');
+		const dir = path.join(PROJECTS(), slugOf(fs.realpathSync(startFolder(config()))));
+		fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+		const file = path.join(dir, `${sid}.jsonl`);
+		fs.writeFileSync(`${file}.tmp`, text, { mode: 0o600 });
+		fs.renameSync(`${file}.tmp`, file);
+		return { size: text.length, sum: got };
+	} finally { try { fs.unlinkSync(tmp); } catch (_) { /* gone */ } }
+}
+// The PC could not finish the move: its copy goes again, unless somebody used it.
+function giveBack({ sid, sum }) {
+	if (!UUID.test(sid)) throw new Error('not a chat id');
+	const gone = (f) => { try { fs.unlinkSync(f); } catch (_) { /* none */ } };
+	gone(path.join(RUN, `${sid}.part`));
+	const t = transcriptOf(sid);
+	if (t && (fs.existsSync(path.join(RUN, `${sid}.json`)) || createHash('sha256').update(fs.readFileSync(t.file)).digest('hex') !== sum)) return { used: true };
+	if (t) fs.unlinkSync(t.file);
+	gone(RUNS_ON(sid));
+	return {};
+}
+// What a chat runs on when it is not what config.json gives every chat. What is
+// picked in the chat later takes its place.
+const RUNS_ON = (sid) => path.join(DIR, 'chats', `${sid}.json`);
+function setRunsOn({ sid, model, effort }) {
+	if (!UUID.test(sid)) throw new Error('not a chat id');
+	if (model && !/^[\w.:/[\]-]{1,100}$/.test(model)) throw new Error('not a model');
+	if (effort && !/^(?:low|medium|high|xhigh|max)$/.test(effort)) throw new Error('not an effort');
+	fs.mkdirSync(path.dirname(RUNS_ON(sid)), { recursive: true, mode: 0o700 });
+	fs.writeFileSync(RUNS_ON(sid), JSON.stringify({ ...(model ? { model } : {}), ...(effort ? { effort } : {}) }), { mode: 0o600 });
+	return {};
+}
+
+function forgetPick(sid, m) {
+	const own = readJson(RUNS_ON(sid));
+	if (!own) return;
+	const c = m.message.content;
+	const text = typeof c === 'string' ? c : c.filter((b) => b && b.type === 'text').map((b) => b.text).join('\n');
+	if (/(^|\n)\s*\/model\b/.test(text)) delete own.model;
+	if (/(^|\n)\s*\/effort\b/.test(text)) delete own.effort;
+	try { setRunsOn({ sid, ...own }); } catch (_) { /* stays as it was */ }
+}
+function keepPick(sid, q) {
+	const own = readJson(RUNS_ON(sid));
+	if (!own) return;
+	const to = q.subtype === 'set_model' ? { model: q.model } : q.subtype === 'apply_flag_settings' && q.settings ? { model: q.settings.model, effort: q.settings.effortLevel } : {};
+	for (const k of ['model', 'effort']) if (to[k] && to[k] !== 'default') own[k] = to[k];
+	try { setRunsOn({ sid, ...own }); } catch (_) { /* a word this file does not know */ }
 }
 
 function rename({ sid, name }) {
@@ -793,7 +855,7 @@ function chats(q) {
 function serve() {
 	const ops = {
 		open: (q) => { const r = openTranscript(q); return { ...r, heldElsewhere: heldElsewhere(q.sid), running: !!holderOf(q.sid) }; },
-		before, put: putTranscript, rename, files: listFiles, find: findFile, read: readFile, end: endChat, release, status, chats, usage,
+		before, put: putTranscript, take: takeTranscript, 'give-back': giveBack, 'runs-on': setRunsOn, rename, files: listFiles, find: findFile, read: readFile, end: endChat, release, status, chats, usage,
 		folder: () => ({ cwd: startFolder(config()), home: os.homedir() }),
 	};
 	process.stdout.on('error', () => process.exit(0));
@@ -960,8 +1022,10 @@ async function interactive(sid) {
 	const env = withoutKey({ ...process.env, ...(cfg.env || {}) }, cfg, cfg.terminal);
 	if (process.getuid && process.getuid() === 0) env.IS_SANDBOX = '1';
 	await skipFirstRun(cwd, env);
-	const args = withSettings([], cfg.settings || {});
-	if (!old && cfg.model) args.push(`--model=${cfg.model}`);
+	const runs = readJson(RUNS_ON(sid)) || {};
+	const args = withSettings([], { ...(cfg.settings || {}), ...(runs.effort && runs.effort !== 'max' ? { effortLevel: runs.effort } : {}) });
+	if (runs.model || (!old && cfg.model)) args.push(`--model=${runs.model || cfg.model}`);
+	if (runs.effort) args.push(`--effort=${runs.effort}`);
 	args.push(old ? `--resume=${sid}` : `--session-id=${sid}`);
 	const [bin, ...first] = [].concat(cfg.claude || 'claude');
 	return inThisTerminal(expand(bin), [...first, ...args], { cwd, env });
@@ -1092,8 +1156,10 @@ function hold(sid) {
 	const env = withoutKey({ ...process.env, ...h.env, ...(cfg.env || {}) }, cfg, cfg.start);
 	// Claude Code refuses some permission modes to root without this.
 	if (process.getuid && process.getuid() === 0) env.IS_SANDBOX = '1';
-	const args = withSettings(h.args || [], cfg.settings || {});
-	const model = old ? null : cfg.model;
+	const own = readJson(RUNS_ON(sid)) || {};
+	const args = withSettings(h.args || [], { ...(cfg.settings || {}), ...(own.model ? { model: own.model } : {}), ...(own.effort && own.effort !== 'max' ? { effortLevel: own.effort } : {}) });
+	if (own.effort) args.push(`--effort=${own.effort}`);
+	const model = own.model || (old ? null : cfg.model);
 	if (model && !args.some((a) => a.startsWith('--model'))) args.push(`--model=${model}`);
 	args.push(old ? `--resume=${sid}` : `--session-id=${sid}`);
 	const [bin, ...before1] = [].concat(cfg.claude || 'claude');
@@ -1361,6 +1427,9 @@ function hold(sid) {
 			if (q && q.subtype === 'end_session') { answer({}); return; }
 			// Picks in the panel hold for this chat. The settings files of this
 			// host stay as they are.
+			// Typed (/model, /effort): the transcript knows what was picked.
+			if (m && m.type === 'user' && isPick(m)) forgetPick(sid, m);
+			if (q) keepPick(sid, q);
 			if (q && q.subtype === 'update_settings') { answer({}); return; }
 			if (m && m.type === 'control_response' && m.response) { pending.delete(m.response.request_id); setTimeout(watchState, 50); }
 			if (m && m.type === 'user') {

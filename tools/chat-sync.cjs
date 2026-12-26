@@ -188,7 +188,7 @@ async function run(claudeDir, { hosts = null, log = () => {}, connect } = {}) {
 			try { await syncHost(claudeDir, name, host, index, known, log, free.alive); } catch (err) { failed.push(name); log(`${name}: ${err.message}`); } finally { host.close(); }
 		}
 		write(path.join(root, 'last-run.json'), JSON.stringify({ at, took, all: Date.now() - at, chats: index.length, failed }));
-		return { chats: index.length, failed };
+		return { chats: index.length, failed, index };
 	} finally { free(); }
 }
 
@@ -207,7 +207,14 @@ if (require.main === module && process.argv[2] === '--run') {
 	const { Host } = require('../remotePanel.js');
 	const { helperName } = require('./remote-link.js');
 	const connect = (name) => new Host(name, { helper: helperName(), log, dir: path.join(claudeDir, 'agent-view', 'remote'), mode: 'bulk' });
-	run(claudeDir, { connect, log }).catch((err) => log(err.stack)).finally(() => process.exit(0));
+	const { lookAtNext } = require('./chat-release.cjs');
+	run(claudeDir, { connect, log }).then(async (r) => {
+		// Where the rules are not sure, a reader on this PC looks. What it releases
+		// goes with one more run.
+		const seen = r.index ? await lookAtNext(claudeDir, r.index) : null;
+		if (seen) log(`reader: ${seen.id} ${seen.state}${seen.error ? ` (${seen.error})` : ''}`);
+		if (seen && seen.state === 'released') await run(claudeDir, { connect, log });
+	}).catch((err) => log(err.stack)).finally(() => process.exit(0));
 }
 
 module.exports = { run, serve, syncHost, install, put, holds, publicIndex, BIN, binText, binSum, everyChat };

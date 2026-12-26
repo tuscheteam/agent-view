@@ -10,6 +10,7 @@ const { UsageCache, watchCredentials } = require('./usage');
 const { RemoteChats, shellQuote, renameCommand } = require('./remoteChats');
 const { asOwner, placeOf, helperCommand, sshEnv } = require('./tools/remote-ssh');
 const { isRecent, UUID: CHAT_ID } = require('./remotePanel');
+const moveChat = require('./moveChat');
 const { writePins, fingerprintOfText } = require('./modelPins');
 const { resolveAliasedModel } = require('./router');
 const { ratesFor, contextLimitOf, isRoutedModel, routerCosts, billOf, resultOf, sumOf, mergeCounts, isOwn, ownSubagents, usageContribution, formatCost, costText, UsageCount } = require('./chatCost');
@@ -7288,6 +7289,55 @@ function register(context, remote = null) {
 		throw new Error(`"${from}" is a ${kind} chat; Claude and Antigravity chats can be forked`);
 	};
 
+	// A chat of this PC goes on on a host (moveChat.js). x: a row of the list.
+	// confirm(question) says whether to go on.
+	const moveToHost = async (x, host, { confirm, fromSid = null, open = false }) => {
+		const data = x.row.data || {};
+		const sid = rowIdOf(x.row);
+		const name = chatNames.get(x.key) || data.title || labelText(x.label);
+		if (kindOf(x.row) !== 'claude') throw new Error(`"${name}" is no Claude chat; only those can be moved`);
+		if (x.row.host || remoteOf(sid)) throw new Error(`"${name}" runs on ${x.row.host || remoteOf(sid).host} already`);
+		if (fromSid && sid === fromSid) throw new Error(`"${name}" is the chat that asks; it cannot move itself while it works`);
+		if (!remotePanel || !data.file) throw new Error(`"${name}" has no transcript to move yet`);
+		const idle = () => {
+			const working = workingState(x.row, liveSessionIds());
+			if (working) throw new Error(`"${name}" ${working === 'question' ? 'waits for an answer' : working === 'background' ? 'waits for its background agents' : 'is working'}; move it once it is idle`);
+		};
+		idle();
+		const { owner } = await claudeProcessOwner(sid);
+		if (owner === 'foreign' || owner === 'unknown') throw new Error(`"${name}" is open in another window or a terminal; close it there first`);
+		const on = runsOn(x.row, sid, liveSessionIds());
+		const section = sectionStore.sectionOf(x.key) || null;
+		const r = await moveChat.move({
+			claudeDir: claudeConfigDir(), host,
+			chat: { sid, file: data.file, cwd: firstFolder() || data.cwd, name, model: on.model, effort: on.effort },
+			steps: {
+				confirm,
+				stop: async () => {
+					const now = (await provider.currentListing()).find((e) => e.key === x.key);
+					if (now) x = now;
+					idle();
+					if (x.row.tab && vscode.window.tabGroups.close) await Promise.resolve(vscode.window.tabGroups.close(x.row.tab)).catch(() => {});
+					const how = await endClaudeProcess(sid);
+					if (how === 'refused' || how === 'unknown') throw new Error('its process here could not be ended');
+				},
+			},
+		});
+		if (!r) return null;
+		remotePanel.add(r.sid, host);
+		const key = `remote:${host}:${r.sid}`;
+		if (section) sectionStore.assign(key, section);
+		remoteNames.set(host, r.sid, name);
+		applyRename({ key: x.key, remote: null, data }, `${name} (moved to ${host})`);
+		archivedChats.add(x.key);
+		log(`move: "${name}" ${sid} -> ${host} ${r.sid}, ${r.size} bytes, ${r.stats.messages} messages, ${r.stats.outputs} outputs left out, ${r.stats.keys} possible keys taken out`);
+		provider.remote.lastIndexAt = 0;
+		provider.remote.tick();
+		provider.refresh();
+		if (open) await openRemoteChat(host, r.sid);
+		return { name, id: r.sid, host, section: sectionName(section), pushed: r.trees.filter((w) => w.push).map((w) => w.branch), left: r.trees.flatMap((w) => w.dirty.map((f) => `${w.dir}/${f}`)) };
+	};
+
 	// The open items for an agent (chats.mjs items ...): a chat that steers
 	// others reads the list, ticks an item off and asks for a recheck, without
 	// editing the file. The list is this workspace's, as in the Chats view.
@@ -8109,6 +8159,40 @@ function register(context, remote = null) {
 				vscode.window.showErrorMessage(`Could not fork "${from}": ${err && err.message ? err.message : err}`);
 			} finally {
 				if (busy && typeof busy.dispose === 'function') busy.dispose();
+			}
+		}),
+
+		vscode.commands.registerCommand('openEditorsTools.moveToHost', async (item) => {
+			const key = item && item.rowKey;
+			if (!key) return;
+			const x = (await provider.currentListing()).find((e) => e.key === key);
+			if (!x) return;
+			const from = chatNames.get(key) || (x.row.data && x.row.data.title) || labelText(x.label);
+			const hosts = provider.remote ? provider.remote.hosts() : [];
+			if (!hosts.length) { vscode.window.showErrorMessage(`Could not move "${from}": openEditorsTools.remoteHosts names no machine.`); return; }
+			const host = hosts.length === 1 ? hosts[0] : await vscode.window.showQuickPick(hosts, { placeHolder: `Move "${from}" to` });
+			if (!host) return;
+			try {
+				let ask = null;
+				const shown = (title, work) => vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title }, () => work);
+				// The notice stands while something runs, and not beside the question.
+				let done = null;
+				const busy = (title) => { if (done) done(); if (title) shown(title, new Promise((r) => { done = r; })); else done = null; };
+				busy(`Looking through "${from}"…`);
+				try {
+					await moveToHost(x, host, {
+						open: true,
+						confirm: async (q) => {
+							busy(null);
+							ask = await vscode.window.showWarningMessage(q.title, { modal: true, detail: q.detail }, q.button);
+							if (ask === q.button) busy(`Moving "${from}" to ${host}…`);
+							return ask === q.button;
+						},
+					});
+				} finally { busy(null); }
+			} catch (err) {
+				log(`move: "${from}": ${err && err.message ? err.message : err}`);
+				vscode.window.showErrorMessage(`"${from}" was not moved to ${host}: ${err && err.message ? err.message : err}`);
 			}
 		}),
 
