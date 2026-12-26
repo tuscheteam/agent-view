@@ -11,8 +11,16 @@
 // On the host tools/remote-holder.js calls serve(). A chat that worked in a
 // private folder, or whose text holds a key, is only named there with the
 // reason; the same check runs once more on the text right before it goes.
+//
+// A run ends itself after half an hour and the next one goes on where it
+// stopped. A chat that takes too long is held and the others go on
+// (read-chats.cjs). A run that gives no sign at all is ended by a thread of its
+// own, and one of an older version, or a forgotten one, by the next run. What of
+// this happened stands in sync.log and in notices.json, from which each window
+// takes it into its log (readableChats.js).
 const fs = require('fs');
 const path = require('path');
+const { execFileSync } = require('child_process');
 const { VERSION, rootIn, claudeDirOf, build, lock, everyChat, textForOthers, write, readJson, sumOf, sources, drop, guardOf } = require('./read-chats.cjs');
 const { privateNames, FILE } = require('./chat-private.cjs');
 const check = require('./chat-check.cjs');
@@ -21,6 +29,10 @@ const BIN = ['read-chats.cjs', 'chat-text.cjs', 'chat-check.cjs', 'chat-private.
 const BATCH = 2 * 1024 * 1024;
 const ID = /^[\w-]{8,80}$/;
 const PC = 'pc';
+const RUN_MS = 30 * 60000;
+// Longer than one chat may take.
+const SILENT_MS = 10 * 60000;
+const ALL_MS = 90 * 60000;
 
 // Rules can change without a new VERSION: the version of the extension counts
 // too. 2 and 0.16.42 make 2.000016042.
@@ -163,10 +175,50 @@ async function syncHost(claudeDir, name, host, index, known, log, alive = () => 
 	return true;
 }
 
-async function run(claudeDir, { hosts = null, log = () => {}, connect } = {}) {
+// The command line of a process, or '' when it is gone or cannot be seen.
+function commandOf(pid) {
+	try {
+		if (process.platform === 'win32') return execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`], { encoding: 'utf8', windowsHide: true, timeout: 20000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+		return execFileSync('ps', ['-o', 'args=', '-p', String(pid)], { encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+	} catch (_) { return ''; }
+}
+// Ends the run that holds the lock when it is one of an older version (its rules
+// are out of date, and it may hang in what this version repaired) or one that
+// goes on for longer than a run may. Only a process that is such a run for this
+// folder is ended; a number can belong to another program by now.
+function evict(claudeDir, log = () => {}, { now = Date.now(), rank = RANK, commandLine = commandOf } = {}) {
+	const file = path.join(rootIn(claudeDir), 'lock');
+	let text = '';
+	try { text = fs.readFileSync(file, 'utf8'); } catch (_) { return false; }
+	const [pid, , theirs, since] = text.split(' ').map(Number);
+	if (!pid || pid === process.pid) return false;
+	const older = !(theirs >= rank);
+	if (!older && !(since && now - since > RUN_MS + SILENT_MS)) return false;
+	const cmd = commandLine(pid);
+	const flat = (s) => s.replace(/[\\/]+/g, '/').toLowerCase();
+	if (!/chat-sync\.cjs["']?\s+--run\s/.test(cmd) || !flat(cmd).includes(flat(claudeDir))) return false;
+	try { process.kill(pid, 'SIGKILL'); } catch (err) { if (err.code !== 'ESRCH') { log(`the run ${pid} ${older ? 'of an older version' : 'goes on for too long and'} could not be ended: ${err.message}`, true); return false; } }
+	for (let i = 0; i < 50; i++) {
+		try { process.kill(pid, 0); } catch (err) { if (err.code === 'ESRCH') break; }
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+	}
+	try { if (fs.readFileSync(file, 'utf8') === text) drop(file); } catch (_) { /* gone */ }
+	log(`ended the run ${pid}${older ? ' of an older version' : ', which went on for too long'}; this one goes on in its place`, true);
+	return true;
+}
+
+async function run(claudeDir, { hosts = null, log = () => {}, connect, runMs = RUN_MS, beat = () => {}, chatMs } = {}) {
 	const root = rootIn(claudeDir);
-	const free = lock(claudeDir, 0);
+	const mark = `${RANK} ${Date.now()}`;
+	let free = lock(claudeDir, 0, 'lock', mark);
+	if (!free && evict(claudeDir, log)) free = lock(claudeDir, 0, 'lock', mark);
 	if (!free) return { busy: true };
+	const until = Date.now() + runMs;
+	const alive = () => {
+		beat();
+		free.alive();
+		if (Date.now() > until) throw Object.assign(new Error(`the run ended itself after ${Math.round(runMs / 60000)} minutes; the next one goes on where it stopped`), { ended: true });
+	};
 	try {
 		if (!install(claudeDir)) return { older: true };
 		// A key of this PC counts wherever it stands: those of the environment, and
@@ -176,7 +228,7 @@ async function run(claudeDir, { hosts = null, log = () => {}, connect } = {}) {
 		const servers = [own, ...Object.values(own.projects || {})].flatMap((x) => Object.values((x && x.mcpServers) || {}));
 		const known = check.valuesOf(process.env, settings.env).concat(check.valuesOfServers(servers));
 		const at = Date.now();
-		const index = build(claudeDir, { known, judge: true, log, alive: free.alive });
+		const index = build(claudeDir, { known, judge: true, log, alive, ...(chatMs ? { chatMs } : {}) });
 		const took = Date.now() - at;
 		const { labels } = sources(claudeDir);
 		// Nothing leaves before a workspace has said which folders are private.
@@ -185,36 +237,76 @@ async function run(claudeDir, { hosts = null, log = () => {}, connect } = {}) {
 		const failed = [];
 		for (const name of names) {
 			const host = connect(name);
-			try { await syncHost(claudeDir, name, host, index, known, log, free.alive); } catch (err) { failed.push(name); log(`${name}: ${err.message}`); } finally { host.close(); }
+			try { await syncHost(claudeDir, name, host, index, known, log, alive); } catch (err) { if (err.ended) throw err; failed.push(name); log(`${name}: ${err.message}`); } finally { host.close(); }
 		}
 		write(path.join(root, 'last-run.json'), JSON.stringify({ at, took, all: Date.now() - at, chats: index.length, failed }));
 		return { chats: index.length, failed, index };
 	} finally { free(); }
 }
 
+// What a window should say in its log: the last twenty, { at, text }.
+const NOTICES = 'notices.json';
+function tell(root, text) {
+	const file = path.join(root, NOTICES);
+	const had = readJson(file);
+	write(file, JSON.stringify([...(Array.isArray(had) ? had : []), { at: Date.now(), text }].slice(-20)));
+}
+// A thread that ends this process when it gives no sign any more: code that
+// never comes back cannot end itself. It counts its own rounds, so that a PC that
+// slept is no silence.
+function watch(claudeDir, logFile, { silentMs = SILENT_MS, everyMs = 10000 } = {}) {
+	const { Worker } = require('worker_threads');
+	const shared = new Int32Array(new SharedArrayBuffer(4));
+	const file = path.join(rootIn(claudeDir), NOTICES);
+	const w = new Worker(`
+		const { workerData: d } = require('worker_threads');
+		const fs = require('fs');
+		let last = -1;
+		let quiet = 0;
+		setInterval(() => {
+			const now = Atomics.load(d.shared, 0);
+			quiet = now === last ? quiet + d.everyMs : 0;
+			last = now;
+			if (quiet < d.silentMs) return;
+			const text = 'the run ' + process.pid + ' gave no sign for ' + Math.round(d.silentMs / 60000) + ' minutes and was ended; the next one starts by itself';
+			try { fs.appendFileSync(d.logFile, new Date().toISOString() + ' ' + text + '\\n'); } catch (_) { /* a line of a log */ }
+			try { let had = []; try { had = JSON.parse(fs.readFileSync(d.file, 'utf8')); } catch (_) { /* none */ } fs.writeFileSync(d.file, JSON.stringify([...had, { at: Date.now(), text }].slice(-20)), { mode: 0o600 }); } catch (_) { /* the log has it */ }
+			process.kill(process.pid, 'SIGKILL');
+		}, d.everyMs);
+	`, { eval: true, workerData: { shared, silentMs, everyMs, logFile, file } });
+	w.on('error', () => { /* the next run ends one that hangs */ });
+	w.unref();
+	return { beat: () => { Atomics.add(shared, 0, 1); }, stop: () => { w.terminate(); } };
+}
+
 if (require.main === module && process.argv[2] === '--run') {
 	const claudeDir = process.argv[3] || claudeDirOf();
 	const file = path.join(rootIn(claudeDir), 'sync.log');
-	const log = (s) => {
+	const root = rootIn(claudeDir);
+	const log = (s, notice = false) => {
 		try {
 			fs.mkdirSync(path.dirname(file), { recursive: true });
 			try { if (fs.statSync(file).size > 256 * 1024) fs.renameSync(file, `${file}.1`); } catch (_) { /* none yet */ }
 			fs.appendFileSync(file, `${new Date().toISOString()} ${s}\n`);
+			if (notice) tell(root, s);
 		} catch (_) { /* a line of a log */ }
 	};
+	const { beat, stop } = watch(claudeDir, file);
+	const beats = setInterval(beat, 5000);
+	setTimeout(() => { log('the run went on for too long and ended itself', true); process.exit(1); }, ALL_MS).unref();
 	// Whatever else runs on this PC goes first.
 	try { require('os').setPriority(10); } catch (_) { /* as it is */ }
 	const { Host } = require('../remotePanel.js');
 	const { helperName } = require('./remote-link.js');
 	const connect = (name) => new Host(name, { helper: helperName(), log, dir: path.join(claudeDir, 'agent-view', 'remote'), mode: 'bulk' });
 	const { lookAtNext } = require('./chat-release.cjs');
-	run(claudeDir, { connect, log }).then(async (r) => {
+	run(claudeDir, { connect, log, beat }).then(async (r) => {
 		// Where the rules are not sure, a reader on this PC looks. What it releases
 		// goes with one more run.
 		const seen = r.index ? await lookAtNext(claudeDir, r.index) : null;
 		if (seen) log(`reader: ${seen.id} ${seen.state}${seen.error ? ` (${seen.error})` : ''}`);
-		if (seen && seen.state === 'released') await run(claudeDir, { connect, log });
-	}).catch((err) => log(err.stack)).finally(() => process.exit(0));
+		if (seen && seen.state === 'released') await run(claudeDir, { connect, log, beat });
+	}).catch((err) => log(err.ended ? err.message : err.stack, true)).finally(() => { clearInterval(beats); stop(); process.exit(0); });
 }
 
-module.exports = { run, serve, syncHost, install, put, holds, publicIndex, BIN, binText, binSum, everyChat };
+module.exports = { evict, watch, tell, NOTICES, RANK, run, serve, syncHost, install, put, holds, publicIndex, BIN, binText, binSum, everyChat };

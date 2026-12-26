@@ -16,6 +16,8 @@ const LOOK_MS = 30000;
 const ANYWAY_MS = 10 * 60000;
 // A host that did not answer is asked again after this.
 const AGAIN_MS = 2 * 60000;
+// A run that goes on for longer is said once.
+const LONG_MS = 15 * 60000;
 const WORKER = path.join(__dirname, 'tools', 'chat-sync.cjs');
 
 class ReadableChats {
@@ -27,6 +29,8 @@ class ReadableChats {
 		this.wrote = null;
 		this.startedAt = 0;
 		this.timer = null;
+		this.told = Date.now();
+		this.long = null;
 	}
 	start(firstMs = 20000) {
 		this.first = setTimeout(() => this.look(), firstMs);
@@ -60,10 +64,23 @@ class ReadableChats {
 		for (const f of files) { try { at = Math.max(at, fs.statSync(f).mtimeMs); } catch (_) { /* gone */ } }
 		return { at, count: files.length };
 	}
+	// The run is a program of its own: what went wrong in it, and that it is still
+	// at work after a long time, stands in the log of the window too.
+	_say() {
+		const list = readJson(path.join(this.root, 'notices.json'));
+		for (const n of Array.isArray(list) ? list : []) if (n && n.at > this.told) { this.told = n.at; this.d.log(`readable chats: ${n.text}`); }
+		let lock = '';
+		try { lock = fs.readFileSync(path.join(this.root, 'lock'), 'utf8'); } catch (_) { return; }
+		const [pid, , , since] = lock.split(' ').map(Number);
+		if (!since || lock === this.long || Date.now() - since < LONG_MS) return;
+		this.long = lock;
+		this.d.log(`readable chats: the run ${pid} goes on for ${Math.round((Date.now() - since) / 60000)} minutes now; details in ${path.join(this.root, 'sync.log')}`);
+	}
 	// -> whether a run was started
 	look(force = false) {
 		try {
 			if (!this.d.on()) return false;
+			this._say();
 			const { labels, changed } = this._labels();
 			const last = readJson(path.join(this.root, 'last-run.json')) || { at: 0 };
 			const now = Date.now();

@@ -10,12 +10,39 @@ const oneLine = (text) => String(text === undefined || text === null ? '' : text
 
 // What the harness adds to a user's message: not something the user wrote.
 function cleanUserText(text) {
-	return String(text || '')
-		.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '')
-		.replace(/<ide_[a-z_]+>[\s\S]*?<\/ide_[a-z_]+>/g, '')
-		.replace(/<browser_instruction>[\s\S]*?(<\/browser_instruction>|$)/g, '')
-		.replace(/<command-message>[\s\S]*?<\/command-message>/g, '')
-		.trim();
+	let s = String(text || '');
+	s = without(s, /<system-reminder>/g, /<\/system-reminder>/g);
+	s = without(s, /<ide_[a-z_]{1,40}>/g, /<\/ide_[a-z_]{1,40}>/g);
+	s = s.replace(/<browser_instruction>[\s\S]*?(<\/browser_instruction>|$)/g, '');
+	return without(s, /<command-message>/g, /<\/command-message>/g).trim();
+}
+// The text without what stands from an open tag to the next close tag. A text
+// with a thousand open tags and no close one is still read once.
+function without(text, open, close) {
+	let out = '';
+	let at = 0;
+	for (;;) {
+		open.lastIndex = at;
+		const a = open.exec(text);
+		if (!a) break;
+		close.lastIndex = open.lastIndex;
+		if (!close.exec(text)) break;
+		out += text.slice(at, a.index);
+		at = close.lastIndex;
+	}
+	return at ? out + text.slice(at) : text;
+}
+// What stands between them, each time.
+function between(text, open, end) {
+	const out = [];
+	open.lastIndex = 0;
+	for (let m; (m = open.exec(text));) {
+		const to = text.indexOf(end, open.lastIndex);
+		if (to === -1) break;
+		out.push(text.slice(open.lastIndex, to));
+		open.lastIndex = to + end.length;
+	}
+	return out;
 }
 
 const HARNESS_TURN = /^(<task-notification|\[SYSTEM NOTIFICATION|<local-command|<command-name>|<bash-(input|stdout|stderr)>|Caveat: The messages below)/;
@@ -214,4 +241,4 @@ function renderParts(parts, level) {
 	return out.join('\n');
 }
 
-module.exports = { cap, oneLine, cleanUserText, HARNESS_TURN, toolHint, parserFor, readParts, stamp, dayOf, renderParts };
+module.exports = { between, cap, oneLine, cleanUserText, HARNESS_TURN, toolHint, parserFor, readParts, stamp, dayOf, renderParts };

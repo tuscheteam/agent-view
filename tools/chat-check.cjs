@@ -10,7 +10,7 @@
 
 const PREFIX = /\b(?:sk-(?:ant|or|proj|svcacct)-[\w-]{8,}|sk-[A-Za-z0-9]{20,}|gh[opsur]_[A-Za-z0-9]{16,}|github_pat_\w{16,}|xox[abeprs]-[\w-]{8,}|AKIA[A-Z0-9]{12,}|AIza[\w-]{20,}|hf_[A-Za-z0-9]{16,}|ph[xs]_[A-Za-z0-9]{16,}|EAA[A-Za-z0-9]{30,}|eyJ[\w-]{10,}\.[\w-]{10,}(?:\.[\w-]+)?|glpat-[\w-]{10,}|CAP-[A-Z0-9]{16,}|ATTA[a-f0-9]{30,})/g;
 // With a line of the key behind it: a text can also just name the marker.
-const PEM = /-----BEGIN [A-Z ]*PRIVATE KEY-----\s*(?:\\n|\s)*[A-Za-z0-9+/=]{16}[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g;
+const PEM = /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----(?:\\n|\s)*[A-Za-z0-9+/=]{16}[\s\S]*?(?:-----END [A-Z ]{0,40}PRIVATE KEY-----|$)/g;
 const USERINFO = /\b[a-z][a-z0-9+.-]{0,20}:\/\/[^\s/:@`<{]+:([^\s/@`<{]+)@/gi;
 const PASS_WORD = '(?:pass(?:wor[dt]|wd|phrase|code)|kennwort|(?<![a-z$])pwd|(?<![a-z])pw|_PASS)';
 const PIN = /(?<![\w-])pin\b(?:[^\w\n]{0,3}[:=]| is| ist| lautet)[^\w\n]{0,3}(\d{4,8})\b/gi;
@@ -18,14 +18,14 @@ const PASSWORD = new RegExp(`${PASS_WORD}\\b([^\\w\\n/(]{1,6}(?:(?:is|ist|lautet
 const QUOTED = new RegExp(`${PASS_WORD}\\b[^\\n\`"]{0,30}[\`"]([^\\s\`"]{4,})[\`"]`, 'gi');
 const LOGIN = /\b(?:login|zugang(?:sdaten)?|credentials?|account|user)\b[^\n]{0,30}?\s\/\s[`"]?([^\s`"),;]{6,})/gi;
 // NAME_API_KEY=value, as in an .env file or the output of env.
-const ASSIGNED = /\b[A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASS|PWD|CREDENTIALS?)(?:_[A-Z0-9_]+)?["']?\s*[=:]\s*["']?([^\s"'`,;]{8,})/g;
+const ASSIGNED = /\b[A-Z][A-Z0-9_]{0,120}(?:KEY|TOKEN|SECRET|PASSWORD|PASS|PWD|CREDENTIALS?)(?:_[A-Z0-9_]{1,120})?["']?\s*[=:]\s*["']?([^\s"'`,;]{8,})/g;
 const BEARER = /\b(?:Bearer|Basic)\s+([A-Za-z0-9+/._=-]{16,})/g;
 const KEYWORD = /(?:\b|_)(?:token|secret|api[-_ ]?key|key|login|zugang(?:sdaten)?|credentials?|pw|pass|PrivateKey|PresharedKey)\b/gi;
 const NEAR = 60; // a value counts as beside a key word within this many characters of the same line
 const VALUE = /(?<![\w./\\-])[\w!#$%&*+?@^~=-]{8,}(?![\w./\\(-])/g;
 // A password on the line below its word.
 const BELOW = new RegExp(`${PASS_WORD}[*_\`]{0,3}\\s*:[*_\`]{0,3}[ \\t]*\\n[ \\t>*-]*\`?([^\\s\`"']{6,})`, 'gi');
-const IBAN = /\bIBAN\b\s*:?\s*`?([A-Z]{2}\d{2}[ \dA-Z]{6,30})|\b([A-Z]{2}\d{2}(?: ?\d{4}){3,}(?: ?\d{1,4})?)/g;
+const IBAN = /\bIBAN\b\s*(?::\s*)?`?([A-Z]{2}\d{2}[ \dA-Z]{6,30})|\b([A-Z]{2}\d{2}(?: ?\d{4}){3,}(?: ?\d{1,4})?)/g;
 const RUN =/(?<![\w-])[A-Za-z0-9_-]{20,}(?![\w-])/g;
 
 const ENV_NAME = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+(?:=.*)?$/;
@@ -48,7 +48,7 @@ function switches(text) {
 	return n;
 }
 function looksRandom(raw) {
-	const v = raw.replace(/^[*_`]+|[*_`]+$/g, '');
+	const v = raw.replace(/^[*_`]+/, '').replace(/(?<![*_`])[*_`]+$/, '');
 	if (UUID.test(v) || ENV_NAME.test(v) || !/\d/.test(v)) return false;
 	if (HEX.test(v)) return v.length >= 16;
 	return v.length >= 8 && switches(v) >= 4;
@@ -56,7 +56,7 @@ function looksRandom(raw) {
 const MAIL = /^[\w.+-]+@[\w-]+(?:\.[\w-]+)+$/;
 const noValue = (v) => MAIL.test(v) || ENV_NAME.test(v) || FILE_NAME.test(v) || PLACEHOLDER.test(v);
 // Letters with a digit or a sign among them, and no code: `has_pw`, `a.b(`.
-const mixed = (v) => v.length >= 6 && /[a-z]/i.test(v) && (/\d/.test(v) || SIGN.test(v)) && !/[()[\]\\/]/.test(v) && !/^[a-z]+(?:[-_.][a-z0-9.]+)+$/.test(v);
+const mixed = (v) => v.length >= 6 && /[a-z]/i.test(v) && (/\d/.test(v) || SIGN.test(v)) && !/[()[\]\\/]/.test(v) && !/^[a-z]+[-_.][a-z0-9.]+(?:[-_][a-z0-9.]+)*$/.test(v);
 const word = (v) => /^[A-Za-z][A-Za-z0-9-]{5,}$/.test(v);
 function passwordValue(gap, v) {
 	if (noValue(v) || HEX.test(v) || /[{}]/.test(v)) return false;

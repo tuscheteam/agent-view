@@ -402,6 +402,12 @@ might be a key is taken out of the copy. The files there can be read only by the
 user the chats run as. When you delete a transcript, its readable versions go too;
 when Claude Code cleans it up after 30 days, they stay.
 
+A chat that takes longer than a minute to look through (more for a very large file)
+stays here with that reason, and the others go on. It is tried again after an hour,
+then at longer intervals. A run that goes on for half an hour ends itself and the next
+one goes on from there. The log of Agent View names both, and
+`~/.claude/agent-view/chats/sync.log` has the details.
+
 `openEditorsTools.readableChats.enabled` turns this off.
 
 ## Layout

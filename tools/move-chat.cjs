@@ -44,6 +44,7 @@ const WHY = {
 	private: 'it worked with a private folder, or heard from a chat that did',
 	money: 'its messages speak of private money',
 	key: 'its messages hold a key or a password',
+	slow: 'it takes too long to look through; it is tried again by itself later',
 };
 const WENT_ON = 'the chat went on while it was looked through; try again once it is quiet';
 const stampOf = (file) => { const st = fs.statSync(file); return `${st.size}/${st.mtimeMs}`; };

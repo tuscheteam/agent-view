@@ -77,17 +77,23 @@ function asksFor({ folders = [], files = [] }, text) {
 // Why a message must not leave this PC, else null. No key and nothing of a
 // private folder goes to another machine, also not in the brief of an agent.
 // roots: the folders of the window; those of the other windows count too.
-function staysHere(claudeDir, text, roots = []) {
-	const { sources } = require('./read-chats.cjs');
+function staysHere(claudeDir, text, roots = [], ms = 10000) {
+	const { sources, inTime, isLate } = require('./read-chats.cjs');
 	const { privateNames, rules } = require('./chat-private.cjs');
 	const { known } = require('./chat-release.cjs');
 	const { find } = require('./chat-check.cjs');
-	// Also what is only likely: writing it another way costs an agent nothing.
-	const key = find(text, known(claudeDir))[0];
-	if (key) return `it holds what looks like a key or a password (${key.why}). Name the place where the other machine finds it, or write it another way`;
 	const all = [...new Set([...roots, ...sources(claudeDir).labels.folders])];
 	const names = privateNames(all);
-	const guard = rules(names, all);
+	const keys = known(claudeDir);
+	try { return inTime(ms, () => judged(text, { find, keys, names, guard: rules(names, all) })); } catch (err) {
+		if (isLate(err)) return 'it takes too long to look through. Shorten it';
+		throw err;
+	}
+}
+function judged(text, { find, keys, names, guard }) {
+	// Also what is only likely: writing it another way costs an agent nothing.
+	const key = find(text, keys)[0];
+	if (key) return `it holds what looks like a key or a password (${key.why}). Name the place where the other machine finds it, or write it another way`;
 	// Judged like the brief of a subagent: "never open that folder" may go.
 	const brief = { type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', name: 'Agent', input: { prompt: text } }] } };
 	if (guard.on && (guard.of(brief, undefined) || guard.aboutMoney(text) || asksFor(names, text))) return 'it speaks of a private folder or of private money, which stay on this PC';

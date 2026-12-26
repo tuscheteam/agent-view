@@ -18,12 +18,14 @@
 //   labels-*.json        names, sections and archive marks as Agent View has them
 //   work/                how far each transcript has been read
 //   released/            what somebody read and found free of private data
+//   slow.json            chats that took too long, and when each is tried again
 //   bin/                 this program with its parts
 //
 // A transcript is read once: the next run goes on where the last one stopped.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const vm = require('vm');
 const crypto = require('crypto');
 const { parserFor, renderParts, stamp, oneLine } = require('./chat-text.cjs');
 const check = require('./chat-check.cjs');
@@ -38,6 +40,12 @@ const MAX_FILES_NAMED = 40;
 // Above this a chat is read by a subagent, in pieces of this size.
 const READ_ALONE = 60000;
 const SHARE = 300000;
+// One chat may take this long: a minute, and one more for each 1.2 GB. A text
+// that a rule cannot cope with holds up its own chat, and the others go on.
+const CHAT_MS = 60000;
+const BYTES_PER_MS = 20000;
+const CHAT_MAX_MS = 8 * 60000;
+const HOUR = 3600000;
 
 const claudeDirOf = (env = process.env) => env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
 const rootIn = (claudeDir) => path.join(claudeDir, 'agent-view', 'chats');
@@ -59,6 +67,26 @@ function write(file, text) {
 }
 const drop = (file) => { try { fs.unlinkSync(file); } catch (_) { /* gone */ } };
 
+// ── No text stops the others ──────────────────────────────────────────────
+// Runs fn and gives up after ms, also in the middle of a search that would never
+// end: vm is the one place where Node ends code that does not come back. The
+// `finally` blocks of fn do not run then, so its open files are closed here.
+const openFiles = new Set();
+const JOB = new vm.Script('globalThis.__agentViewJob()');
+const isLate = (err) => !!err && err.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT';
+function inTime(ms, fn) {
+	const outer = globalThis.__agentViewJob;
+	const before = new Set(openFiles);
+	let out;
+	globalThis.__agentViewJob = () => { out = fn(); };
+	try { JOB.runInThisContext({ timeout: Math.max(1, Math.ceil(ms)) }); return out; } catch (err) {
+		if (isLate(err)) for (const fd of openFiles) if (!before.has(fd)) { openFiles.delete(fd); try { fs.closeSync(fd); } catch (_) { /* closed */ } }
+		throw err;
+	} finally { globalThis.__agentViewJob = outer; }
+}
+const slowFile = (claudeDir) => path.join(rootIn(claudeDir), 'slow.json');
+const timeFor = (bytes, base = CHAT_MS) => Math.min(CHAT_MAX_MS, base + bytes / BYTES_PER_MS);
+
 // ── Reading a transcript ──────────────────────────────────────────────────
 // Calls fn for each whole line from byte `from` on; returns where it stopped.
 // look: only a piece of the file that holds it is taken apart, and of that only
@@ -66,6 +94,7 @@ const drop = (file) => { try { fs.unlinkSync(file); } catch (_) { /* gone */ } }
 function eachLine(file, from, fn, look = null) {
 	const has = (b) => look.some((x) => b.includes(x));
 	const fd = fs.openSync(file, 'r');
+	openFiles.add(fd);
 	const buf = Buffer.allocUnsafe(PIECE);
 	let at = from;
 	let done = from;
@@ -99,12 +128,37 @@ function eachLine(file, from, fn, look = null) {
 			if (start < n) rest.push(Buffer.from(buf.subarray(start, n)));
 			at += n;
 		}
-	} finally { fs.closeSync(fd); }
+	} finally { openFiles.delete(fd); fs.closeSync(fd); }
 }
+// A long line without its pictures: a run of 400 letters, digits, "/" and "+" is
+// no text. 16 characters of it stay, so that an escape in front stays whole.
+const RUN = 400;
+const HEAD = 16;
+const LONG = 65536;
+const CODED = new Uint8Array(256);
+for (const c of 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_-') CODED[c.charCodeAt(0)] = 1;
+function lean(raw) {
+	const n = raw.length;
+	if (n < LONG) return raw;
+	const out = [];
+	let kept = 0;
+	for (let i = 0; i + RUN <= n;) {
+		let j = i + RUN - 1;
+		while (j >= i && CODED[raw[j]]) j--;
+		if (j >= i) { i = j + 1; continue; }
+		let end = i + RUN;
+		while (end < n && CODED[raw[end]]) end++;
+		out.push(raw.subarray(kept, i + HEAD), DOTS);
+		kept = end;
+		i = end;
+	}
+	return kept ? Buffer.concat([...out, raw.subarray(kept)]) : raw;
+}
+const DOTS = Buffer.from('...');
 
 const BRANCH = [
 	[/agent-worktree\.mjs["']?\s+add\s+([\w.-]+)/g, (m) => `wt/${m[1]}`],
-	[/\bgit\b[^\n;&|]*?\b(?:checkout\s+-[bB]|switch\s+-c|worktree\s+add\b[^\n;&|]*?\s-[bB])\s+["']?([\w./-]+)/g, (m) => m[1]],
+	[/\bgit\b[^\n;&|]{0,300}?\b(?:checkout\s+-[bB]|switch\s+-c|worktree\s+add\b[^\n;&|]{0,300}?\s-[bB])\s+["']?([\w./-]+)/g, (m) => m[1]],
 ];
 // Which chats this one may know from: it named them to a tool, or a search
 // printed lines of their files. whose(text) finds chats by the start of an id.
@@ -113,24 +167,26 @@ const ID_LINE = /(?<![0-9a-z])([0-9a-f]{8})(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\.
 const add = (list, v) => { if (v && !list.includes(v)) list.push(v); };
 const refer = (facts, text, find, whose) => { for (const m of text.matchAll(find)) add(facts.refs, whose(m[1])); };
 const ask = (facts, text, list = 'asks') => { const s = fold(text); if (s && !facts[list].includes(s)) facts[list] = [...facts[list], s].slice(-500); };
-const TOOL_PATH = /[^\s"']*chats\.mjs/g;
-const asked = (facts, text) => { if (/chats\.mjs/.test(text)) for (const m of text.replace(TOOL_PATH, ' ').matchAll(/(?:--chat[= ]|\b(?:read|wait)\s+(?!--))\s*["'\\]*([^"'\\\n|;&]{3,80})/g)) ask(facts, m[1]); };
+const TOOL_PATH = /(?<![^\s"'])[^\s"']*chats\.mjs/g;
+const asked = (facts, text) => { if (/chats\.mjs/.test(text)) for (const m of text.replace(TOOL_PATH, ' ').matchAll(/(?:--chat[= ]\s*|\b(?:read|wait)\s+(?!\s|--))["'\\]*([^"'\\\n|;&]{3,80})/g)) ask(facts, m[1]); };
 // An id says something when it stands for a file or for chats.mjs; the scratch
 // folder of a chat carries its id too.
 const LOOKS_AT = /\.jsonl|\.md\b|\.txt|chats\.mjs|agent-view|[\\/]projects[\\/]/;
 // The readable version of a chat, opened to take over what it knows.
-const TAKEN = /chats[^\s"']*?([0-9a-f]{8})-[0-9a-f]{4}-[0-9a-f-]{22}(?:\.older)?\.md/gi;
+const TAKEN = /chats[^\s"']{0,300}?([0-9a-f]{8})-[0-9a-f]{4}-[0-9a-f-]{22}(?:\.older)?\.md/gi;
 const pointsAt = (facts, input, whose) => { if (LOOKS_AT.test(input)) refer(facts, input.replace(/[\\/]Temp[\\/]+claude[\\/]+[^\\/\s]+[\\/]+[0-9a-f-]{36}/gi, ''), ID_START, whose); };
 // Lists that quote many chats: the open items and digests of archived ones.
 const QUOTES = /agent-view[\\/]+archive|open-items\.json|\bitems\s+list\b/;
 // The readable versions as a whole, without saying which.
 const ALL_TEXTS = /agent-view[\\/]+chats[\\/]+(?:text|work)\b/;
-const RAN = /(?:[\w.~:$%-]+[\\/]+)*[\w.-]+\.(?:py|js|mjs|cjs|ts|ps1|sh|bash|bat|cmd|sql|rb|php|vbs|r)(?![\w.])/gi;
+// A name is looked for from the start of its path only. Begun anew at every letter
+// of a long line, the search took a second for each MB (2026-12-26).
+const RAN = /(?<![\w.-]|[\w.~:$%-][\\/]{1,8})(?:[\w.~:$%-]{1,400}[\\/]+)*[\w.-]{1,400}\.(?:py|js|mjs|cjs|ts|ps1|sh|bash|bat|cmd|sql|rb|php|vbs|r)(?![\w.])/gi;
 const scriptName = (p) => String(p).toLowerCase().split(/[\\/]+/).slice(-2).join('/');
 // Files that may hold a report. A name that every folder has counts together
 // with its folder only.
-const DATA = /(?:[\w.~:$%-]+[\\/]+)*[\w.-]+\.(?:html?|csv|tsv|jsonl?|ya?ml|toml|ini|env|cfg|md|txt|xlsx?|ods|pdf|png|jpe?g|svg|db|sqlite)(?![\w.])/gi;
-const COMMON = /^(?:package(?:-lock)?|tsconfig|settings(?:\.local)?|skill|agents|claude|memory|readme|manifest|config|index|data|report|output|out|result|results|summary|test|tmp|temp|notes?|plan|a|b|x)\.\w+$/;
+const DATA = /(?<![\w.-]|[\w.~:$%-][\\/]{1,8})(?:[\w.~:$%-]{1,400}[\\/]+)*[\w.-]{1,400}\.(?:html?|csv|tsv|jsonl?|ya?ml|toml|ini|env|cfg|md|txt|xlsx?|ods|pdf|png|jpe?g|svg|db|sqlite)(?![\w.])/gi;
+const COMMON = /^(?:package(?:-lock)?|tsconfig|settings(?:\.local)?|skill|agents|claude|memory|readme|manifest|config|index|data|report|output|out|result|results|summary|timeline|test|tmp|temp|notes?|plan|a|b|x)\.\w+$/;
 // A name that says nothing: another chat's file is called the same.
 const PLAIN_NAME = new RegExp(`${COMMON.source}|^(?:\\w{1,3}|err|log|tail|list|body|prompt|text|all)[-_]?\\d*\\.\\w+$`);
 // Every repository has these, and every chat opens them: they carry nothing over.
@@ -240,7 +296,7 @@ function take(state, file, kind, partsFile, { guard = rules(null), rule = '', wh
 	const before = parts.length;
 	const was = JSON.stringify([state.title, state.aiTitle, state.privacy, state.files, state.branches, state.prs]);
 	state.offset = eachLine(file, state.offset, (raw) => {
-		const s = raw.toString('utf8');
+		const s = lean(raw).toString('utf8');
 		if (kind !== 'claude') {
 			let row = null;
 			try { row = JSON.parse(s); } catch (_) { return; }
@@ -253,14 +309,10 @@ function take(state, file, kind, partsFile, { guard = rules(null), rule = '', wh
 				if (guard.on) {
 					names(state, plain);
 					const p = (row && row.payload) || row || {};
-					let input = p.input || p.arguments || (p.tool_calls ? p : null);
-					try { if (typeof input === 'string' && /^\s*\{/.test(input)) input = JSON.parse(input); } catch (_) { /* a text */ }
-					if (input && typeof input === 'object' && !input.command && (input.cmd || input.CommandLine)) input = { command: input.cmd || input.CommandLine };
-					if (input && Array.isArray(input.command)) input = { command: input.command.join(' ') };
-					if (input) { leaves(state, { name: 'Bash', input }, parser.state.cwd, guard); for (const f of guard.programsOf(typeof input === 'string' ? input : String(input.command || ''))) add(state.scripts, scriptName(f)); }
+					for (const call of guard.callsIn(p)) leaves(state, call, parser.state.cwd, guard);
 				}
 			}
-			if (state.privacy !== 'worked' || state.derived || !state.spreads) judge(state, guard.line(row, s, parser.state.cwd), () => 'folder', 'said', { rule: guard.reason() || 'a call of another program', at: (row && (row.timestamp || row.created_at)) || null, record: null, file: null });
+			if (state.contact !== 'folder') judge(state, guard.line(row, s, parser.state.cwd), () => guard.how(), 'said', { rule: guard.reason() || 'a call of another program', at: (row && (row.timestamp || row.created_at)) || null, record: null, file: null });
 			try { parser.push(row, parts); } catch (_) { /* a record this reader does not know */ }
 			return;
 		}
@@ -284,7 +336,7 @@ function take(state, file, kind, partsFile, { guard = rules(null), rule = '', wh
 		if (row.isSidechain) return;
 		if (row.entrypoint && !state.entrypoint) state.entrypoint = row.entrypoint;
 		// What another chat reported stands in this one in full.
-		const from = row.type === 'assistant' ? [] : [...s.matchAll(/<cross-session-message\b[^>]*?\bfrom-name=\\"([^"]*?)\\"/g)].map((m) => m[1]);
+		const from = row.type === 'assistant' ? [] : [...s.matchAll(/<cross-session-message\b[^>]{0,1000}?\bfrom-name=\\"([^"]{0,300}?)\\"/g)].map((m) => m[1]);
 		const origin = (row.origin || (row.attachment && row.attachment.origin) || {}).name;
 		if (typeof origin === 'string') from.push(origin);
 		for (const f of from) ask(state, f, 'heard');
@@ -341,9 +393,10 @@ function takeSubagents(state, dir, { guard, whose }) {
 			if (size === from) continue;
 			state.subs[r] = eachLine(p, size < from ? 0 : from, (raw) => {
 				let row = null;
-				try { row = JSON.parse(raw.toString('utf8')); } catch (_) { return; }
+				const s = lean(raw).toString('utf8');
+				try { row = JSON.parse(s); } catch (_) { return; }
 				if (!row) return;
-				if (state.contact !== 'folder' && guard.names(raw.toString('utf8'))) { const found = guard.of(row, state.cwd); if (found === 'worked') judge(state, found, () => guard.opened(row, state.cwd), 'found', { rule: guard.reason(), at: row.timestamp || null, record: row.uuid || null, file: r }); }
+				if (state.contact !== 'folder' && guard.names(s)) { const found = guard.of(row, state.cwd); if (found === 'worked') judge(state, found, () => guard.opened(row, state.cwd), 'found', { rule: guard.reason(), at: row.timestamp || null, record: row.uuid || null, file: r }); }
 				note(state, row, whose, guard, true);
 			}, look);
 		}
@@ -373,7 +426,7 @@ function wrap(text) {
 	}).join('\n');
 }
 // A model's own list of the messages, which stand in this file in full.
-const withoutMessages = (text) => text.replace(/(^|\n)#*\s*\d+\.\s*\**All user messages\b[\s\S]*?(?=\n#*\s*\d+\.\s*\**[A-Z]|$)/, '$1');
+const withoutMessages = (text) => text.replace(/(^|\n)#*[^\S\n]*\d+\.\s*\**All user messages\b[\s\S]*?(?=\n#*[^\S\n]*\d+\.\s*\**[A-Z]|$)/, '$1');
 
 function firstLine(parts) {
 	const p = parts.find((x) => x.who === 'user' || x.who === 'peer');
@@ -476,7 +529,7 @@ function keptDays(claudeDir) {
 // known: keys of this PC that count wherever they stand (chat-check.cjs).
 // judge: the caller knows all keys of this machine. A verdict without them
 // stands until such a run looks at the chat again.
-function build(claudeDir, { known = [], judge = false, now = Date.now(), log = () => {}, alive = () => {} } = {}) {
+function build(claudeDir, { known = [], judge = false, now = Date.now(), log = () => {}, alive = () => {}, chatMs = CHAT_MS } = {}) {
 	const root = rootIn(claudeDir);
 	const work = path.join(root, 'work');
 	const texts = path.join(root, 'text');
@@ -525,15 +578,63 @@ function build(claudeDir, { known = [], judge = false, now = Date.now(), log = (
 	const seen = [];
 	const unread = [];
 	const unreadStates = [];
-	for (const c of chats.values()) {
+	// A chat that took too long is left alone for a while: an hour, then two, up
+	// to a day. New rules look at it at once.
+	const slow = readJson(slowFile(claudeDir)) || {};
+	const saveSlow = () => write(slowFile(claudeDir), JSON.stringify(slow));
+	const slowIds = Object.keys(slow).length;
+	for (const id of Object.keys(slow)) if (!chats.has(id) || slow[id].rule !== how.rule) delete slow[id];
+	if (Object.keys(slow).length !== slowIds) saveSlow();
+	const waits = (id) => !!slow[id] && now < slow[id].until && now >= slow[id].at;
+	let again = false;
+	const tooSlow = (c, state, ms, cpu) => {
+		// The PC slept, or something else had the processor: not the fault of the chat.
+		const idle = cpu < ms / 4;
+		const times = ((slow[c.id] || {}).times || 0) + 1;
+		const wait = idle && times < 3 ? 2 * 60000 : Math.min(24 * HOUR, HOUR * 2 ** Math.min(times - 1, 5));
+		const name = labels.names[c.key] || c.name || state.title || (was.get(c.id) || {}).name || c.id;
+		slow[c.id] = { at: now, until: now + wait, times, rule: how.rule, name };
+		saveSlow();
+		log(`"${name}" (${c.id}) took longer than ${Math.round(ms / 1000)} s to look through. It stays on this PC and is tried again in ${Math.round(wait / 60000)} minutes. The other chats go on.`, true);
+	};
+	const limited = (c, state, bytes, fn) => {
+		const ms = timeFor(bytes, chatMs);
+		const from = process.cpuUsage();
+		try { return inTime(ms, fn); } catch (err) {
+			if (isLate(err)) { const used = process.cpuUsage(from); tooSlow(c, state, ms, (used.user + used.system) / 1000); }
+			throw err;
+		}
+	};
+	// Nobody has looked at all of it: it stays, and what is known of it counts.
+	const held = (c) => {
+		const old = was.get(c.id);
+		const { sum, look, ...rest } = old || { v: VERSION, id: c.id, kind: c.kind, name: (slow[c.id] || {}).name || c.id.slice(0, 8), made: !labels.names[c.key], section: labels.sections[c.key] || null, archived: !!labels.archived[c.key], from: 0, at: c.file && fs.existsSync(c.file) ? Math.round(fs.statSync(c.file).mtimeMs) : 0, chars: 0, lines: 0, judged: null };
+		const stays = rest.stays || 'slow';
+		return { ...rest, sum: null, stays, why: stays === 'slow' ? [{ rule: 'it took too long to look through' }] : rest.why };
+	};
+	const setAside = (c) => {
+		const s = readJson(path.join(work, `${c.id}.json`));
+		const old = was.get(c.id);
+		const late = !!slow[c.id];
+		const bad = !!s && s.privacy === 'worked' && !!s.spreads;
+		const known = bad || (!!old && (old.stays === 'money' || (!s && old.stays === 'private')));
+		// unsure: nobody knows what stands in the part that was not looked through.
+		if (known || late) unread.push([c.id, { names: [...new Set([...((s && s.names) || []), s && s.title, old && old.name, labels.names[c.key], c.name, late && slow[c.id].name].filter(Boolean).map(fold))].filter((n) => n.length > 2), own: !bad || !s.derived || late, said: bad ? s.spreads === 'said' && !s.derived : known, unsure: !known }]);
+		if (s) unreadStates.push(s);
+		if (late) index.push(held(c)); else if (old) index.push(old);
+	};
+	// The quick ones first: what a short chat says is there when a long one ends the run.
+	const sizeOf = (c) => { try { return c.file ? fs.statSync(c.file).size : 0; } catch (_) { return 0; } };
+	for (const { c, size } of [...chats.values()].map((x) => ({ c: x, size: sizeOf(x) })).sort((a, b) => a.size - b.size)) {
 		alive();
+		if (waits(c.id)) { setAside(c); continue; }
 		try {
 			const stateFile = path.join(work, `${c.id}.json`);
 			const partsFile = path.join(work, `${c.id}.parts.jsonl`);
 			let state = {};
 			try { state = JSON.parse(fs.readFileSync(stateFile, 'utf8')); } catch (err) { if (err.code !== 'ENOENT' && !(err instanceof SyntaxError)) throw err; if (!c.file) throw err; }
 			const stood = `${state.offset}/${state.mtime}`;
-			let changed = c.file ? take(state, c.file, c.kind, partsFile, how) : false;
+			let changed = c.file ? limited(c, state, size, () => take(state, c.file, c.kind, partsFile, how)) : false;
 			// Its transcript is gone, and a folder was named private since: nobody can
 			// say any more whether it worked there.
 			if (!c.file && state.forNames && state.forNames !== forNames && names && state.privacy !== 'worked') { Object.assign(state, { privacy: 'worked', derived: true, spreads: null, why: [{ rule: 'a folder was named private after its transcript was gone', at: null, record: null, file: null, contact: null }] }); changed = true; }
@@ -544,13 +645,9 @@ function build(claudeDir, { known = [], judge = false, now = Date.now(), log = (
 			if (changed || `${state.offset}/${state.mtime}` !== stood) write(stateFile, JSON.stringify(state));
 			seen.push({ c, state, stateFile, partsFile });
 		} catch (err) {
-			log(`${c.id}: ${err.message}`);
+			if (!isLate(err)) log(`${c.id}: ${err.message}`);
 			// It could not be read this time: what is known of it still counts.
-			const s = readJson(path.join(work, `${c.id}.json`));
-			const old = was.get(c.id);
-			if ((s && s.privacy === 'worked' && s.spreads) || (!s && old && old.stays === 'private')) unread.push([c.id, { names: [...new Set([...((s && s.names) || []), old && old.name].filter(Boolean).map(fold))], own: !s || !s.derived, said: !s || (s.spreads === 'said' && !s.derived) }]);
-			if (s) unreadStates.push(s);
-			if (old) index.push(old);
+			setAside(c);
 		}
 	}
 	const nameOf = (c, state) => labels.names[c.key] || c.name || state.title || state.aiTitle || state.name || '';
@@ -564,7 +661,7 @@ function build(claudeDir, { known = [], judge = false, now = Date.now(), log = (
 		try { return lookOf(x.state.partsSize ? readLines(x.partsFile, x.state.partsSize) : []) === look; } catch (_) { return false; }
 	};
 	const secret = new Map(seen.filter((x) => x.state.privacy === 'worked' && x.state.spreads).map((x) => [x.c.id, { names: calledOf(x), own: !x.state.derived, clean: isClean(x), said: x.state.spreads === 'said' && !x.state.derived }]));
-	for (const [id, s] of unread) secret.set(id, s);
+	for (const [id, s] of unread) if (!s.unsure) secret.set(id, s);
 	for (const [id, g] of Object.entries(gone)) if (g.secret) secret.set(id, g);
 	// One with private money in its own text is the same, unless a reader said no.
 	for (const x of seen) if (!secret.has(x.c.id) && (foundIn(claudeDir, x.c.id) || ((was.get(x.c.id) || {}).stays === 'money' && !isClean(x)))) secret.set(x.c.id, { names: calledOf(x), own: true, said: true });
@@ -580,7 +677,12 @@ function build(claudeDir, { known = [], judge = false, now = Date.now(), log = (
 	const PLAIN = /^(?:patch|fix|test|run|tmp|temp|script|check|probe|main|index|build|ed|\w{1,3})[-_]?\w?\d*\./;
 	const short = new Set([...scripts].map((s) => s.split('/').pop()).filter((s) => !PLAIN.test(s)));
 	const own = (id) => secret.has(id) && secret.get(id).own;
-	for (let more = true; more;) {
+	// Then once more with the chats that nobody could look through. Who heard from
+	// one of these stays until that chat was looked through, and no longer.
+	const unsure = unread.filter(([, s]) => s.unsure);
+	let forNow = false;
+	for (let more = true; more || (!forNow && unsure.length);) {
+		if (!more) { forNow = true; for (const [id, s] of unsure) secret.set(id, s); }
 		more = false;
 		for (const x of seen) {
 			if (secret.has(x.c.id) || (x.state.privacy === 'worked' && !x.state.derived)) continue;
@@ -596,7 +698,8 @@ function build(claudeDir, { known = [], judge = false, now = Date.now(), log = (
 				|| first(saw, opens, 'opened a report made from the folder:')
 				|| first([...secret].filter(([, s]) => s.own && !s.clean && byName(s)).map(([id]) => id), () => true, 'a message or an answer from');
 			if (!from) continue;
-			if (x.state.privacy !== 'worked') {
+			if (forNow) x.forNow = { privacy: 'worked', derived: true, spreads: 'found', contact: null, why: [{ rule: `${from}, which was not looked through yet`, at: null, record: null, file: null, contact: null }] };
+			else if (x.state.privacy !== 'worked') {
 				Object.assign(x.state, { privacy: 'worked', derived: true, spreads: 'found', open: true, why: [{ rule: from, at: null, record: null, file: null, contact: null }] });
 				write(x.stateFile, JSON.stringify(x.state));
 			}
@@ -606,14 +709,16 @@ function build(claudeDir, { known = [], judge = false, now = Date.now(), log = (
 		}
 	}
 
-	for (const { c, state, stateFile, partsFile } of seen) {
+	// A state is finished once the list with its verdict is on disk.
+	const finished = [];
+	for (const { c, state, stateFile, partsFile, forNow: heardFrom } of seen) {
 		alive();
 		try {
 			if (c.kind === 'claude' && state.entrypoint && state.entrypoint !== 'claude-vscode' && !labels.names[c.key]) continue; // a program's run, not a chat of the list
 			const old = was.get(c.id);
 			const chat = { id: c.id, kind: c.kind, name: nameOf(c, state), section: labels.sections[c.key] || null, archived: !!labels.archived[c.key] };
-			const same = old && !state.open && (!old.look || (releasedOf(claudeDir, c.id) === old.look) === !old.stays) && (old.stays || !foundIn(claudeDir, c.id)) && old.v === VERSION && (!judge || old.judged === judged) && (!chat.name || old.name === chat.name) && old.section === chat.section && old.archived === chat.archived && fs.existsSync(path.join(texts, `${c.id}.md`));
-			if (same) { index.push(old); continue; }
+			const same = old && old.stays !== 'slow' && !old.forNow && !heardFrom && !state.open && (!old.look || (releasedOf(claudeDir, c.id) === old.look) === !old.stays) && (old.stays || !foundIn(claudeDir, c.id)) && old.v === VERSION && (!judge || old.judged === judged) && (!chat.name || old.name === chat.name) && old.section === chat.section && old.archived === chat.archived && fs.existsSync(path.join(texts, `${c.id}.md`));
+			if (same) { index.push(old); if (slow[c.id]) { delete slow[c.id]; saveSlow(); } continue; }
 			const parts = state.partsSize ? readLines(partsFile, state.partsSize) : [];
 			const said = parts.some((p) => p.who === 'user' || p.who === 'peer');
 			if (said) {
@@ -621,19 +726,22 @@ function build(claudeDir, { known = [], judge = false, now = Date.now(), log = (
 				// Only a name that somebody gave says nothing of what is in it.
 				if (!chat.made && !labels.names[c.key] && !state.title && !(state.given && state.given === chat.name)) chat.auto = true;
 				chat.name = chat.name || firstLine(parts) || c.id.slice(0, 8);
-				const r = render(chat, state, parts);
-				const text = wrap(r.text);
+				const { r, text, later, out } = limited(c, state, state.partsSize, () => {
+					const made = render(chat, state, parts);
+					return { r: made, text: wrap(made.text), later: made.older && wrap(made.older), out: forOthers(chat, heardFrom && state.privacy !== 'worked' ? { ...state, ...heardFrom } : state, made, known, guard, parts, releasedOf(claudeDir, c.id), foundIn(claudeDir, c.id)) };
+				});
 				write(path.join(texts, `${c.id}.md`), text);
-				if (r.older) write(path.join(texts, `${c.id}.older.md`), wrap(r.older)); else drop(path.join(texts, `${c.id}.older.md`));
-				const out = forOthers(chat, state, r, known, guard, parts, releasedOf(claudeDir, c.id), foundIn(claudeDir, c.id));
-				index.push({ v: VERSION, ...chat, from: r.from, at: r.to, chars: text.length, lines: text.split('\n').length, sum: out.sum, stays: out.stays, ...(out.why ? { why: out.why } : {}), ...(out.look ? { look: out.look } : {}), judged });
+				if (later) write(path.join(texts, `${c.id}.older.md`), later); else drop(path.join(texts, `${c.id}.older.md`));
+				index.push({ v: VERSION, ...chat, from: r.from, at: r.to, chars: text.length, lines: text.split('\n').length, sum: out.sum, stays: out.stays, ...(out.why ? { why: out.why } : {}), ...(heardFrom && out.stays ? { forNow: true } : out.look ? { look: out.look } : {}), judged });
 			}
 			if (state.open || (!chat.made && state.name !== chat.name)) {
 				delete state.open;
 				if (!chat.made) { state.name = chat.name; if (!chat.auto) state.given = chat.name; }
-				write(stateFile, JSON.stringify(state));
+				finished.push([stateFile, state]);
 			}
+			if (slow[c.id]) { delete slow[c.id]; saveSlow(); }
 		} catch (err) {
+			if (isLate(err)) { again = true; index.push(held(c)); continue; } // its state stays open
 			log(`${c.id}: ${err.message}`);
 			// Messages that cannot be read any more: the transcript has them.
 			if (err instanceof SyntaxError && c.file) drop(stateFile);
@@ -645,7 +753,9 @@ function build(claudeDir, { known = [], judge = false, now = Date.now(), log = (
 	let have = null;
 	try { have = fs.readFileSync(path.join(root, 'index.json'), 'utf8'); } catch (_) { /* none */ }
 	if (have !== text) write(path.join(root, 'index.json'), text);
-	return index;
+	for (const [file, state] of finished) write(file, JSON.stringify(state));
+	// Those who heard from a chat that only now turned out to be too slow.
+	return again ? build(claudeDir, { known, judge, now, log, alive, chatMs }) : index;
 }
 
 // What somebody read and found free of private data: these messages, and not
@@ -681,7 +791,10 @@ function textForOthers(claudeDir, chat, known, guard = guardOf(claudeDir)) {
 	const state = readJson(path.join(work, `${chat.id}.json`));
 	if (!state || state.open) return { stays: 'private', sum: null };
 	const parts = readLines(path.join(work, `${chat.id}.parts.jsonl`), state.partsSize);
-	return forOthers(chat, state, render(chat, state, parts), known, guard, parts, releasedOf(claudeDir, chat.id), foundIn(claudeDir, chat.id));
+	try { return inTime(timeFor(state.partsSize || 0), () => forOthers(chat, state, render(chat, state, parts), known, guard, parts, releasedOf(claudeDir, chat.id), foundIn(claudeDir, chat.id))); } catch (err) {
+		if (isLate(err)) return { stays: 'slow', sum: null };
+		throw err;
+	}
 }
 const guardOf = (claudeDir) => { const { labels } = sources(claudeDir); return rules(privateNames(new Set(labels.folders)), labels.folders); };
 // Whether what a chat knows must not be written down where it leaves the machine.
@@ -689,7 +802,7 @@ const guardOf = (claudeDir) => { const { labels } = sources(claudeDir); return r
 // looked at again. What cannot be judged stays.
 function keepsToItself(claudeDir, id, { file = null, kind = 'claude', root = null } = {}) {
 	const known = ((readJson(path.join(rootIn(claudeDir), 'index.json')) || {}).chats || []).find((c) => c.id === id);
-	if (known && (known.stays === 'private' || known.stays === 'money')) return true;
+	if (known && (known.stays === 'private' || known.stays === 'money' || known.stays === 'slow')) return true;
 	if (!file) return false;
 	const state = readJson(path.join(rootIn(claudeDir), 'work', `${id}.json`));
 	try {
@@ -703,17 +816,20 @@ function keepsToItself(claudeDir, id, { file = null, kind = 'claude', root = nul
 		const parts = path.join(rootIn(claudeDir), 'work', `${id}.${process.pid}.tmp`);
 		const now = {};
 		try {
-			take(now, file, kind, parts, { guard });
-			return now.privacy === 'worked' || (now.partsSize ? readLines(parts, now.partsSize) : []).some((p) => guard.aboutMoney(p.text));
+			return inTime(timeFor(st.size, 20000), () => {
+				take(now, file, kind, parts, { guard });
+				return now.privacy === 'worked' || (now.partsSize ? readLines(parts, now.partsSize) : []).some((p) => guard.aboutMoney(p.text));
+			});
 		} finally { drop(parts); }
 	} catch (_) { return true; }
 }
 
 // ── One run at a time ─────────────────────────────────────────────────────
 // -> a function that gives it back, with alive() to say that the run goes on
-function lock(claudeDir, waitMs = 0, name = 'lock') {
+// mark: more words for the lock file, behind the number of the process
+function lock(claudeDir, waitMs = 0, name = 'lock', mark = '') {
 	const file = path.join(rootIn(claudeDir), name);
-	const me = `${process.pid} ${crypto.randomBytes(6).toString('hex')}`;
+	const me = `${process.pid} ${crypto.randomBytes(6).toString('hex')}${mark && ` ${mark}`}`;
 	const mine = () => { try { return fs.readFileSync(file, 'utf8') === me; } catch (_) { return false; } };
 	fs.mkdirSync(path.dirname(file), DIR_MODE);
 	const until = Date.now() + waitMs;
@@ -749,7 +865,7 @@ const fold = (s) => String(s || '').toLowerCase().replace(/ä/g, 'ae').replace(/
 	.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
 function everyChat(claudeDir) {
 	const root = rootIn(claudeDir);
-	const own = ((readJson(path.join(root, 'index.json')) || {}).chats || []).map((c) => ({ ...c, stays: null, machine: null, file: path.join(root, 'text', `${c.id}.md`) }));
+	const own = ((readJson(path.join(root, 'index.json')) || {}).chats || []).map((c) => { const file = path.join(root, 'text', `${c.id}.md`); return { ...c, stays: null, slow: c.stays === 'slow', machine: null, file: c.stays !== 'slow' || fs.existsSync(file) ? file : null }; });
 	const ids = new Set(own.map((c) => c.id));
 	const { labels } = sources(claudeDir);
 	let hosts = [];
@@ -780,11 +896,13 @@ function search(chats, query, self = null) {
 	return hits.filter((h) => h.rank === best).sort((a, b) => Number(!!a.archived) - Number(!!b.archived) || b.at - a.at);
 }
 
-const STAYS = { private: 'it worked with files of a folder that never leaves the PC', money: 'its text looks like bank data', key: 'its text holds something that looks like a key or a password' };
+const STAYS = { private: 'it worked with files of a folder that never leaves the PC', money: 'its text looks like bank data', key: 'its text holds something that looks like a key or a password', slow: 'its text took too long to look through' };
 function describe(c) {
 	const where = [c.kind === 'claude' ? null : c.kind, c.section && `section ${c.section}`, c.archived && 'archived', c.machine && `ran on ${c.machine === 'pc' ? 'the PC' : c.machine}`, `last message ${stamp(c.at)} UTC`].filter(Boolean).join(', ');
 	const out = [`"${c.name}" (${where})`];
 	if (c.stays) return [...out, `  NOT HERE: this chat was kept on ${c.machine === 'pc' ? 'the PC' : c.machine}, because ${STAYS[c.stays] || STAYS.key}. Say so to the user. A chat on ${c.machine === 'pc' ? 'the PC' : c.machine} can read it.`];
+	if (c.slow && !c.file) return [...out, '  NOT READABLE YET: it took too long to look through. Agent View tries it again later. Say so to the user.'];
+	if (c.slow) out.push('  its newest messages may be missing: it took too long to look through');
 	out.push(`  file: ${c.file}`, `  size: ${c.chars} characters, ${c.lines} lines`);
 	if (c.chars > READ_ALONE) {
 		const n = Math.ceil(c.chars / SHARE);
@@ -836,4 +954,4 @@ if (require.main === module) {
 	try { process.exitCode = main(process.argv.slice(2)); } catch (err) { process.stderr.write(`${err.message}\n`); process.exitCode = 1; }
 }
 
-module.exports = { VERSION, rootIn, claudeDirOf, build, lock, take, render, everyChat, search, describe, forOthers, textForOthers, lookOf, readLines, guardOf, keepsToItself, eachLine, write, readJson, sumOf, fold, wrap, main, sources, drop };
+module.exports = { inTime, isLate, lean, slowFile, RAN, DATA, VERSION, rootIn, claudeDirOf, build, lock, take, render, everyChat, search, describe, forOthers, textForOthers, lookOf, readLines, guardOf, keepsToItself, eachLine, write, readJson, sumOf, fold, wrap, main, sources, drop };
