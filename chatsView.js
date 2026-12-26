@@ -765,6 +765,8 @@ const REFRESH_COALESCE_MS = 120;
 // disposed view) would otherwise park every later render; past this age the
 // next one goes ahead.
 const ROOT_PENDING_MAX_MS = 10000;
+// After a row was unknown to VS Code, it is marked once more.
+const REVEAL_AGAIN_MS = 1000;
 // Broken-tree watchdog (see rebuildView in register): how long after a root
 // render the child fetches must have arrived, how many silent renders in a row
 // rebuild the tree, and the least time between two automatic rebuilds.
@@ -6204,6 +6206,8 @@ function register(context, remote = null) {
 	// The row the selection last went to, by a key that outlives id changes:
 	// the chat's row key, or the section.
 	let lastRevealedKey = null;
+	// The row VS Code did not know when it was to be marked, tried once more.
+	let revealAgain = null;
 	const rebuildView = (reason) => {
 		if (rebuilding) return rebuilding;
 		lastRebuildAt = Date.now();
@@ -6288,8 +6292,16 @@ function register(context, remote = null) {
 		// retry on every update scrolled the list each time); one that fails on
 		// a broken tree rebuilds it, and the rebuilt tree marks the chat again.
 		Promise.resolve(view.reveal(item, { select: true, focus: false }))
-			.then(undefined, (err) => {
+			.then(() => { revealAgain = null; }, (err) => {
 				const msg = String(err && err.message ? err.message : err);
+				// Right after a start VS Code can ask for the rows once more while the
+				// row is looked up: it is gone from under the lookup, and the open chat
+				// stayed unmarked until the next tab switch.
+				if (/element not found/i.test(msg) && revealAgain !== key) {
+					revealAgain = key;
+					setTimeout(() => { if (lastRevealedKey === key) { lastRevealedKey = null; syncSelection(); } }, REVEAL_AGAIN_MS);
+					return;
+				}
 				log(`chats view: reveal failed: ${msg}`);
 				if (/Invalid tree location/i.test(msg)) autoRebuild('reveal hit a broken tree');
 			});
