@@ -133,6 +133,8 @@ const DATA = /(?:[\w.~:$%-]+[\\/]+)*[\w.-]+\.(?:html?|csv|tsv|jsonl?|ya?ml|toml|
 const COMMON = /^(?:package(?:-lock)?|tsconfig|settings(?:\.local)?|skill|agents|claude|memory|readme|manifest|config|index|data|report|output|out|result|results|summary|test|tmp|temp|notes?|plan|a|b|x)\.\w+$/;
 // A name that says nothing: another chat's file is called the same.
 const PLAIN_NAME = new RegExp(`${COMMON.source}|^(?:\\w{1,3}|err|log|tail|list|body|prompt|text|all)[-_]?\\d*\\.\\w+$`);
+// Every repository has these, and every chat opens them: they carry nothing over.
+const MANIFEST = /(?:^|[/ ])(?:package(?:-lock)?\.json|tsconfig[\w.-]*\.json|requirements[\w.-]*\.txt|pyproject\.toml|agents\.md|claude\.md|skill\.md)$/;
 const LAUNCHES = /[\\/]node_modules[\\/]|\.jsonl$/i;
 function leaves(facts, b, cwd, guard) {
 	const { programs, reports } = guard.made(b, cwd, facts.soon > 0);
@@ -567,15 +569,15 @@ function build(claudeDir, { known = [], judge = false, now = Date.now(), log = (
 	// One with private money in its own text is the same, unless a reader said no.
 	for (const x of seen) if (!secret.has(x.c.id) && (foundIn(claudeDir, x.c.id) || ((was.get(x.c.id) || {}).stays === 'money' && !isClean(x)))) secret.set(x.c.id, { names: calledOf(x), own: true, said: true });
 	const states = [...seen.map((x) => x.state), ...unreadStates];
-	const scripts = new Set([...states, ...Object.values(gone)].flatMap((s) => s.scripts || []));
+	const scripts = new Set([...states, ...Object.values(gone)].flatMap((s) => s.scripts || []).filter((n) => !MANIFEST.test(n)));
 	// Reports of the chats that worked there. Where one was opened again, its
 	// content is not known: whoever opens it knows of the folder.
-	const reports = new Set([...states.filter((s) => s.privacy === 'worked' && s.spreads).flatMap((s) => (s.derived ? [] : s.wrote || [])), ...Object.values(gone).flatMap((s) => s.wrote || [])]);
+	const reports = new Set([...states.filter((s) => s.privacy === 'worked' && s.spreads).flatMap((s) => (s.derived ? [] : s.wrote || [])), ...Object.values(gone).flatMap((s) => s.wrote || [])].filter((n) => !MANIFEST.test(n)));
 	const last = (n) => n.split('/').pop();
-	for (const s of states) for (const c of s.copied || []) { const [id, name] = c.split(' '); if (secret.has(id) && !secret.get(id).clean) reports.add(name); }
+	for (const s of states) for (const c of s.copied || []) { const [id, name] = c.split(' '); if (secret.has(id) && !secret.get(id).clean && !MANIFEST.test(name)) reports.add(name); }
 	const reportNames = new Set([...reports].map(last).filter((n) => !COMMON.test(n)));
 	const opens = (n) => reports.has(n) || reportNames.has(last(n));
-	const PLAIN = /^(?:patch|fix|test|run|tmp|temp|script|check|main|index|build|ed|\w{1,3})[-_]?\w?\d*\./;
+	const PLAIN = /^(?:patch|fix|test|run|tmp|temp|script|check|probe|main|index|build|ed|\w{1,3})[-_]?\w?\d*\./;
 	const short = new Set([...scripts].map((s) => s.split('/').pop()).filter((s) => !PLAIN.test(s)));
 	const own = (id) => secret.has(id) && secret.get(id).own;
 	for (let more = true; more;) {
@@ -599,7 +601,7 @@ function build(claudeDir, { known = [], judge = false, now = Date.now(), log = (
 				write(x.stateFile, JSON.stringify(x.state));
 			}
 			secret.set(x.c.id, { names: calledOf(x), own: false, said: false, clean: isClean(x) });
-			for (const s of isClean(x) ? [] : states) for (const c of s.copied || []) if (c.startsWith(`${x.c.id} `)) { reports.add(c.slice(x.c.id.length + 1)); reportNames.add(last(c)); }
+			for (const s of isClean(x) ? [] : states) for (const c of s.copied || []) if (c.startsWith(`${x.c.id} `) && !MANIFEST.test(c)) { reports.add(c.slice(x.c.id.length + 1)); reportNames.add(last(c)); }
 			more = true;
 		}
 	}
