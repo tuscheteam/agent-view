@@ -11,7 +11,8 @@
 //                when the connection, the window or the PC is gone. Ends with
 //                claude, or some minutes after the last connection.
 //   serve        questions Agent View asks: a piece of a transcript, the list
-//                of files, one file, the end of a chat. Ends with its ssh.
+//                of files, one file, the tokens a chat used, the end of a
+//                chat. Ends with its ssh.
 //   link         many of the two above over one ssh connection, which
 //                tools/remote-link.js on the PC keeps up.
 //   terminal <sid>     one chat in a terminal, for a Claude Code on the PC whose
@@ -552,6 +553,216 @@ function endChat({ sid }) {
 	});
 }
 
+// ── What a chat used ──────────────────────────────────────────────────────
+// Counting the tokens of a transcript. Agent View on the PC counts its own
+// chats with the same code (chatCost.js), so both sides agree. There are no
+// prices here: they stand in chatCost.js.
+const COUNT_CHUNK = 16 * 1024 * 1024;
+const LINE_MAX = 256 * 1024 * 1024;
+const BLOB_HEAD = Buffer.from('{"type":"api-request-blob"');
+
+// The complete lines of an open file from at.offset on, some at a time, as
+// text. at.offset moves along; a line still being written waits for the next
+// call. In pieces, because V8 refuses a string of more than 512 MB and
+// transcripts reach 2 GB. The logged request bodies (api-request-blob) are most
+// of the bytes and say nothing about the chat: they are dropped before they
+// become text, also when one ends in a later piece or a later call
+// (at.skipping). So is any line over LINE_MAX. Each piece yields, also an empty
+// text, so a caller can rest there.
+function* wholeLines(fd, at, size, bytes = COUNT_CHUNK) {
+	let pos = at.offset;
+	let carry = null;
+	while (pos < size) {
+		const buf = Buffer.allocUnsafe(Math.min(bytes, size - pos));
+		const got = fs.readSync(fd, buf, 0, buf.length, pos);
+		if (got <= 0) return; // shrank meanwhile: the next pass sees it
+		pos += got;
+		let piece = buf.subarray(0, got);
+		if (at.skipping) {
+			const lf = piece.indexOf(10);
+			if (lf < 0) { at.offset = pos; yield ''; continue; }
+			piece = piece.subarray(lf + 1);
+			at.offset = pos - piece.length;
+			at.skipping = false;
+		}
+		if (carry) piece = Buffer.concat([carry, piece]);
+		const end = piece.lastIndexOf(10);
+		if (end < 0) {
+			if (piece.length > LINE_MAX || isBlob(piece, 0)) { at.skipping = true; carry = null; at.offset = pos; }
+			else carry = piece;
+			yield '';
+			continue;
+		}
+		const tail = piece.subarray(end + 1);
+		at.skipping = isBlob(tail, 0);
+		at.offset = at.skipping ? pos : pos - tail.length;
+		carry = tail.length && !at.skipping ? Buffer.from(tail) : null;
+		yield textOf(piece, end + 1);
+	}
+}
+const isBlob = (buf, at) => buf.length - at >= BLOB_HEAD.length && buf.compare(BLOB_HEAD, 0, BLOB_HEAD.length, at, at + BLOB_HEAD.length) === 0;
+// The lines of buf up to `end`, without the logged request bodies.
+function textOf(buf, end) {
+	let text = '';
+	let from = 0;
+	for (let at = 0; at < end;) {
+		const next = buf.indexOf(10, at) + 1;
+		if (isBlob(buf, at)) { text += buf.toString('utf8', from, at); from = next; }
+		at = next;
+	}
+	return text + buf.toString('utf8', from, end);
+}
+
+// One answer: what it is billed as, and its tokens.
+//   key  model, then "f" for fast mode, "u" for processing in the US only, "l"
+//        for a prompt of more than 100,000 tokens (Haiku 5.5 costs more there)
+//   t    [answers, input, output, cache read, cache write 5m, cache write 1h]
+function answerOf(message) {
+	const u = message.usage;
+	const c = u.cache_creation || {};
+	const write1h = c.ephemeral_1h_input_tokens || 0;
+	// Older records carry only the total.
+	const write5m = c.ephemeral_5m_input_tokens || Math.max(0, (u.cache_creation_input_tokens || 0) - write1h);
+	const input = u.input_tokens || 0;
+	const read = u.cache_read_input_tokens || 0;
+	const flags = `${u.speed === 'fast' ? 'f' : ''}${/^us/i.test(u.inference_geo || '') ? 'u' : ''}${input + read + write5m + write1h > 100000 ? 'l' : ''}`;
+	return { key: `${message.model || ''}|${flags}`, t: [1, input, u.output_tokens || 0, read, write5m, write1h] };
+}
+
+// Claude Code writes one answer as several records, one per content block, and
+// each repeats the usage of the whole answer: a later record of the same id
+// replaces the earlier one. A fork starts with a copy of the chat it came
+// from; the copied answers name that chat and are counted there. Agent View copies
+// the transcripts of its subagents as they are: `chat`, set for a subagent, is
+// the chat whose folder the transcript lies in, and records of another chat are
+// copies.
+class UsageCount {
+	constructor(saved) {
+		const s = saved || {};
+		this.sums = {};
+		for (const [key, t] of Object.entries(s.sums || {})) this.sums[key] = [...t];
+		this.byId = new Map((s.open || []).map(([id, key, t]) => [id, { key, t }]));
+		this.last = s.last || null;
+		// The first answer of a subagent of the kind "fork" is one of its chat's.
+		this.first = s.first || null;
+		this.fork = !!s.fork;
+		this.chat = null;
+		this.searches = s.searches || 0;
+		this.copied = s.copied || 0;
+		this.lastCopied = s.lastCopied || null;
+		// Web searches that have no result yet.
+		this.asked = new Set(s.asked || []);
+		// What OpenRouter billed for the answers under a key with "b".
+		this.billed = s.billed || 0;
+	}
+
+	// -> the answer in this record, copied or not, or null.
+	add(record) {
+		const message = record.message;
+		if (!message) return null;
+		const blocks = Array.isArray(message.content) ? message.content : [];
+		if (!message.usage) {
+			// A web search costs a fee on top of tokens. Its own request is not in
+			// the transcript, so the answered calls are counted. A failed one is free.
+			for (const b of this.asked.size ? blocks : []) {
+				if (!b || b.type !== 'tool_result' || !this.asked.delete(b.tool_use_id) || b.is_error) continue;
+				const n = record.toolUseResult && record.toolUseResult.searchCount;
+				this.searches += Number.isFinite(n) ? n : 1;
+			}
+			return null;
+		}
+		const answer = answerOf(message);
+		const id = message.id;
+		const own = this.chat || record.sessionId;
+		if (own && [record.sessionId, record.requestSessionId, record.forkedFrom && record.forkedFrom.sessionId].some((s) => s && s !== own)) {
+			if (this.lastCopied !== id) this.copied++;
+			this.lastCopied = id || 'none';
+			return answer;
+		}
+		this.lastCopied = null;
+		if (!String(message.model || '').includes('/')) for (const b of blocks) if (b && b.type === 'tool_use' && b.name === 'WebSearch') this.asked.add(b.id);
+		if (!id) { this.sum(answer); return answer; }
+		if (!this.first || this.first[0] === id) { this.first = [id, answer.key, answer.t]; return answer; }
+		this.byId.set(id, answer);
+		this.last = id;
+		return answer;
+	}
+
+	// Whether a line can matter to add(), before it is parsed.
+	wants(line) {
+		return !line.startsWith('{"type":"api-request-blob"') && (line.includes('"usage"') || (this.asked.size > 0 && line.includes('"tool_result"')));
+	}
+
+	sum({ key, t }) { const s = this.sums[key] || (this.sums[key] = [0, 0, 0, 0, 0, 0]); t.forEach((n, i) => { s[i] += n; }); }
+
+	// What the next pass starts from, short. bill(id) -> what OpenRouter billed
+	// for an answer, undefined before the bill is there; such an answer stays
+	// open. So does the newest one: more of its records may come.
+	save(bill = null) {
+		const all = new UsageCount({ sums: this.sums, billed: this.billed });
+		const open = [];
+		for (const [id, a] of this.byId) {
+			const usd = bill && a.key.includes('/') ? bill(id) : null;
+			if (id === this.last || usd === undefined) open.push([id, a.key, a.t]);
+			else if (usd === null) all.sum(a);
+			else { all.billed += usd; all.sum({ key: `${a.key}b`, t: a.t }); }
+		}
+		const out = { sums: all.sums, open, last: this.last, first: this.first, fork: this.fork, searches: this.searches, copied: this.copied, lastCopied: this.lastCopied, asked: [...this.asked], billed: all.billed };
+		for (const k of Object.keys(out)) if (!out[k] || (Array.isArray(out[k]) && !out[k].length)) delete out[k];
+		return out;
+	}
+}
+
+// The transcripts of the subagents of a chat, those of its workflows included.
+function subagentFiles(base) {
+	const dirs = [base];
+	try { for (const d of fs.readdirSync(path.join(base, 'workflows'))) dirs.push(path.join(base, 'workflows', d)); } catch (_) { /* none */ }
+	return dirs.flatMap((dir) => { try { return fs.readdirSync(dir).filter((n) => /^agent-.*\.jsonl$/.test(n)).map((n) => path.join(dir, n)); } catch (_) { return []; } });
+}
+
+// The chat a subagent's transcript belongs to: the folder above "subagents".
+const chatOfSubagent = (file) => { const at = file.split(path.sep).lastIndexOf('subagents'); const sid = at > 0 ? file.split(path.sep)[at - 1] : ''; return UUID.test(sid) ? sid : null; };
+
+// The counts of a chat on this host and of its subagents. Only what was added
+// since the last question is read.
+const counted = new Map();
+async function countFile(file, isFork) {
+	const was = counted.get(file);
+	const { size } = fs.statSync(file);
+	const now = was && was.offset <= size ? { ...was } : { offset: 0, skipping: false, count: {} };
+	if (now.offset < size) {
+		const count = new UsageCount(now.count);
+		count.chat = chatOfSubagent(file);
+		const fd = fs.openSync(file, 'r');
+		try {
+			for (const text of wholeLines(fd, now, size)) {
+				for (const line of text.split('\n')) {
+					if (!count.wants(line)) continue;
+					let record;
+					try { record = JSON.parse(line); } catch (_) { continue; }
+					count.add(record);
+				}
+				// Others ask this process too.
+				await new Promise((r) => setImmediate(r));
+			}
+		} finally { fs.closeSync(fd); }
+		now.count = count.save();
+		counted.set(file, now);
+	}
+	return isFork ? { ...now.count, fork: true } : now.count;
+}
+async function usage({ sid }) {
+	const t = transcriptOf(sid);
+	if (!t) return { found: false };
+	const main = await countFile(t.file);
+	const subs = [];
+	for (const file of subagentFiles(path.join(t.file.slice(0, -'.jsonl'.length), 'subagents'))) {
+		const isFork = (readJson(`${file.slice(0, -'.jsonl'.length)}.meta.json`) || {}).agentType === 'fork';
+		try { subs.push(await countFile(file, isFork)); } catch (_) { /* gone meanwhile */ }
+	}
+	return { found: true, main, subs };
+}
+
 // ── What other chats learned ──────────────────────────────────────────────
 // The programs for it come from the PC and lie beside the texts, where the
 // chats of this host find them (tools/chat-sync.cjs).
@@ -582,7 +793,7 @@ function chats(q) {
 function serve() {
 	const ops = {
 		open: (q) => { const r = openTranscript(q); return { ...r, heldElsewhere: heldElsewhere(q.sid), running: !!holderOf(q.sid) }; },
-		before, put: putTranscript, rename, files: listFiles, find: findFile, read: readFile, end: endChat, release, status, chats,
+		before, put: putTranscript, rename, files: listFiles, find: findFile, read: readFile, end: endChat, release, status, chats, usage,
 		folder: () => ({ cwd: startFolder(config()), home: os.homedir() }),
 	};
 	process.stdout.on('error', () => process.exit(0));
@@ -1199,4 +1410,4 @@ if (require.main === module) {
 	else { console.error('usage: attach | hold <chat> | serve | link | terminal <chat> | interactive <chat>'); process.exit(2); }
 }
 
-module.exports = { Mux, LINK_READY, withSettings, notIn, shorter, putTranscript, keepSettings, isPick, openTranscript, before, titlesBefore, lineStart, listFiles, findFile, cwdOf };
+module.exports = { Mux, LINK_READY, withSettings, notIn, shorter, putTranscript, keepSettings, isPick, openTranscript, before, titlesBefore, lineStart, listFiles, findFile, cwdOf, wholeLines, answerOf, UsageCount, subagentFiles, chatOfSubagent, usage };

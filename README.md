@@ -22,8 +22,9 @@ your account's rate-limit windows drawn as bars above them.
 
 Hover a chat for everything else: status, time of the turn or of the last activity, context in
 play against the model's window (`450k/1.0M`: the last request's input + cache), tokens, cost,
-host of a remote chat, archived or not. The cost is what the session's tokens (subagents
-included) would bill at list API rates; a Claude subscription is not billed this way.
+host of a remote chat, archived or not. The cost is what the session's answers (subagents
+included) would cost at the list prices of the API; a Claude subscription is not billed this way.
+A model without a known price shows as unknown.
 
 The list is one history of both tools, newest first: open and closed Claude chats and
 Codex chats, ordered by their last activity the way Claude Code's and Codex's own

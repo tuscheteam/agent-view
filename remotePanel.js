@@ -31,6 +31,7 @@ const HOLDER = path.join(__dirname, 'tools', 'remote-holder.js');
 const NEW_CHAT_MS = 60000;
 const HOST_IDLE_MS = 10 * 60000;
 const CALL_MS = 90000;
+const COUNT_MS = 5 * 60000;
 // The panel reads at most 4 MB of a transcript for one page of history.
 const PAGE_BYTES = 6 * 1024 * 1024;
 // A copy that was brought up to date this long ago is not asked for again: the
@@ -180,7 +181,7 @@ class Host {
 				if (r.ready) { greeted(); this.ready = true; for (const w of this.waiting.values()) child.stdin.write(w.line); continue; }
 				const w = this.waiting.get(r.id);
 				if (!w) continue;
-				if (r.ok) w.resolve(r); else w.reject(new Error(r.error));
+				if (r.ok) w.resolve(r); else w.reject(Object.assign(new Error(r.error), { answered: true }));
 			}
 		});
 		const greeted = whenOver(child, (code) => {
@@ -606,6 +607,9 @@ class RemotePanel {
 			try { if (Number(fs.readFileSync(lock, 'utf8')) === process.pid) fs.unlinkSync(lock); } catch (_) { /* another window's */ }
 		}
 	}
+	// What a chat and its subagents used, counted on the host. The first count
+	// of a long chat reads all of it there.
+	usage(c) { return this._bulk(placeOf(c.host, c.login)).call('usage', { sid: c.sessionId }, COUNT_MS); }
 	_bulk(place) {
 		this.bulk = this.bulk || new Map();
 		if (!this.bulk.has(place)) this.bulk.set(place, this.d.host ? this.d.host(place) : new Host(place, { helper: this.helper, log: this.d.log, dir: this.d.dir, mode: 'bulk' }));

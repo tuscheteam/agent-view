@@ -331,13 +331,34 @@ exact tab label — that is what lines a transcript up with a tab — plus one `
 assistant message. Files are cached by mtime+size, so a refresh only re-reads what changed
 (multi-megabyte transcripts parse in on the order of 100 ms).
 
-Cost uses the list rates (`PRICING` in `chatsView.js`): input/output per model, cache reads at
-0.1x input or the model's own price (0.05x on Opus and Sonnet 5.5 and 5.6, 0.025x on Fable 5.1 and
-5.2), cache writes at 1.25x (5-minute TTL) and 2x (1-hour TTL). Haiku 5.5 has higher prices for a
-request with more than 100,000 prompt tokens. A new model needs its own row above its shorter
-prefix: without one, `claude-opus-5-6` was priced as `claude-opus-5`. A changed price also needs a
-new `PARSE_STATE_VERSION`, because the saved states hold finished sums. The cost is an
-API-equivalent figure: a Claude subscription is not billed this way.
+Cost is what the answers would cost at the list prices of the API. A Claude subscription is not
+billed this way.
+
+- **Prices** stand in `PRICING` in `chatCost.js`, with the date they were read: input and output per
+  model, cache reads at 0.1x input or the model's own price, cache writes at 1.25x (5 minutes) and
+  2x (1 hour), fast mode at 2x where the list has it, US-only processing at 1.1x, $0.01 per web
+  search, and the higher prices of Haiku 5.5 over 100,000 prompt tokens. A new model needs a row. A
+  model without one shows as "unknown (no price known for ...)": up to 0.16.38 it borrowed the
+  price of Opus 5 or of a model with a shorter name.
+- **Counting** is `UsageCount` in `tools/remote-holder.js`, so this PC and the other machines count
+  with the same code. One answer is several records with the same message id, and the last one
+  holds the final number. A fork begins with a copy of its chat: the copied answers name that chat
+  (`requestSessionId`, `forkedFrom`) and count there. Agent View's own fork also copies the
+  transcripts of the subagents; their records name the old chat in `sessionId`. The first answer in the transcript of a
+  subagent of the kind "fork" is one of its chat's.
+- **The parse cache** holds token counts per model and no prices, so a changed price works at once.
+  States of version 5 held finished sums; `countInBackground` reads those transcripts again.
+  It also counts the subagents of chats without an open tab.
+- **Transcripts are read in pieces** (`wholeLines`). V8 refuses a string over 512 MB, and up to
+  0.16.38 a transcript of that size counted as $0 when it was read from its start.
+- **A remote chat** has its subagents, and the beginning of a long transcript, only on its host. The
+  host counts (`usage` in `tools/remote-holder.js`), and the row says so until the answer is there.
+- **OpenRouter answers** cost what the router's log says OpenRouter billed. Before that line is
+  there, the cost is unknown.
+- **What is missing:** Claude Code keeps no record of some of its requests (compaction, reading web
+  search results, the checks of auto mode). Compared with Claude Code's own cost record
+  (`cost-state` in a transcript) on about 25 chats on 2026-12-26, the figure here was 1 to 6 percent
+  lower in most, and up to 14 percent in a chat with 459 web searches.
 
 Clicking a row focuses that chat. There is no API to activate an arbitrary tab and a webview tab
 has no URI to re-open, so it focuses the owning editor group and then jumps by tab index.

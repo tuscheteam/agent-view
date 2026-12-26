@@ -12,6 +12,8 @@ const { asOwner, placeOf, helperCommand, sshEnv } = require('./tools/remote-ssh'
 const { isRecent, UUID: CHAT_ID } = require('./remotePanel');
 const { writePins, fingerprintOfText } = require('./modelPins');
 const { resolveAliasedModel } = require('./router');
+const { ratesFor, contextLimitOf, isRoutedModel, routerCosts, billOf, resultOf, sumOf, mergeCounts, isOwn, ownSubagents, usageContribution, formatCost, costText, UsageCount } = require('./chatCost');
+const { wholeLines, subagentFiles, chatOfSubagent } = require('./tools/remote-holder');
 const restyle = require('./restyle');
 const claudeFix = require('./claudeFix');
 const { UsageViewProvider } = require('./usageView');
@@ -36,215 +38,14 @@ const reloadResume = require('./reloadResume');
 // record holding the exact tab label, plus one `usage` block per assistant
 // message. That title record is what lets us line a transcript up with a tab.
 
-// Per-million-token rates, from
-// platform.claude.com/docs/en/about-claude/pricing (read 2026-12-22). Cache
-// reads bill at 0.1x input unless the model has its own price; cache writes at
-// 1.25x for the 5-minute TTL and 2x for the 1-hour one.
-const CACHE_READ = 0.1;
-const CACHE_WRITE_5M = 1.25;
-const CACHE_WRITE_1H = 2;
-
-// cacheRead, where set, is the model's own cache-read price per MTok; others
-// read at CACHE_READ x input. long, where set, holds the higher prices of a
-// request whose whole prompt, cache included, is over that many tokens. Keys
-// are matched by prefix in insertion order, so a longer id (claude-opus-5-6)
-// must come before its prefix (claude-opus-5).
-const PRICING = {
-	'claude-fable-5-2': { in: 8, out: 40, cacheRead: 0.2, ctx: 1000000 },
-	'claude-fable-5-1': { in: 10, out: 50, cacheRead: 0.25, ctx: 1000000 },
-	'claude-fable-5': { in: 10, out: 50, ctx: 1000000 },
-	'claude-mythos-5-2': { in: 8, out: 40, cacheRead: 0.2, ctx: 1000000 },
-	'claude-mythos-5-1': { in: 10, out: 50, cacheRead: 0.25, ctx: 1000000 },
-	'claude-mythos-5': { in: 10, out: 50, ctx: 1000000 },
-	'claude-opus-5-6': { in: 4, out: 20, cacheRead: 0.2, ctx: 1000000 },
-	'claude-opus-5-5': { in: 4, out: 20, cacheRead: 0.2, ctx: 1000000 },
-	'claude-opus-5': { in: 5, out: 25, ctx: 1000000 },
-	'claude-opus-4-8': { in: 5, out: 25, ctx: 1000000 },
-	'claude-opus-4-7': { in: 5, out: 25, ctx: 1000000 },
-	'claude-opus-4-6': { in: 5, out: 25, ctx: 1000000 },
-	'claude-opus-4-5': { in: 5, out: 25, ctx: 200000 },
-	'claude-sonnet-5-6': { in: 2, out: 10, cacheRead: 0.1, ctx: 1000000 },
-	'claude-sonnet-5-5': { in: 2, out: 10, cacheRead: 0.1, ctx: 1000000 },
-	'claude-sonnet-5': { in: 2, out: 10, ctx: 1000000 },
-	'claude-sonnet-4-6': { in: 3, out: 15, ctx: 1000000 },
-	'claude-sonnet-4-5': { in: 3, out: 15, ctx: 1000000 },
-	'claude-haiku-5-5': { in: 0.1, out: 0.5, ctx: 1000000, long: { over: 100000, in: 0.5, out: 2.5 } },
-	'claude-haiku-4-5': { in: 1, out: 5, ctx: 200000 },
-};
-const DEFAULT_RATES = PRICING['claude-opus-5'];
-
 // Feature switches (package.json, all default on). Read on every use, so a
 // change applies at the next refresh without a reload.
 function settingOn(key) {
 	return vscode.workspace.getConfiguration('openEditorsTools').get(key, true) !== false;
 }
 
-// OpenRouter models ("vendor/model", reached through the model router) price
-// from the router's cost log, which holds what OpenRouter actually billed.
-// These rates only fill in for a reply the log has not recorded yet.
-const OPENROUTER_FALLBACK_RATES = { in: 0.1, out: 0.3, cacheRead: 0.02, ctx: 1000000 };
-
-// A model the router serves: listed in modelRouter.pickerModels, or an older
-// id the router maps to a listed one (deepseek/deepseek-v4.1-flash runs on
-// 1214 since 2026-12-19). Other "vendor/model" ids (OpenRouter used
-// directly, Bedrock ARNs) price as the Claude model they name (ratesFor).
-function isRoutedModel(model) {
-	if (!model || !model.includes('/')) return false;
-	let list = ['deepseek/deepseek-v4-flash-0731'];
-	try { list = vscode.workspace.getConfiguration('openEditorsTools').get('modelRouter.pickerModels', list); } catch (_) { /* tests without config */ }
-	const bare = model.replace(/\[1m\]$/i, '');
-	return Array.isArray(list) && (list.includes(bare) || list.includes(resolveAliasedModel(bare)));
-}
-
-function ratesFor(model) {
-	if (!model) return DEFAULT_RATES;
-	if (isRoutedModel(model)) return OPENROUTER_FALLBACK_RATES;
-	// Transcripts store the bare id ("claude-opus-5"); a dated or suffixed
-	// variant still starts with it. Another provider's id has the name further
-	// in ("anthropic/claude-opus-5-6", "global.anthropic.claude-opus-5-6"). A
-	// digit right after the key means another number or a date:
-	// "claude-fable-5-20260609" is Fable 5, not 5.2.
-	const name = model.slice(Math.max(0, model.indexOf('claude-')));
-	const hit = Object.keys(PRICING).find((id) => name.startsWith(id) && !/^\d/.test(name.slice(id.length)));
-	return hit ? PRICING[hit] : DEFAULT_RATES;
-}
-
-// The router appends one JSON line per OpenRouter reply: { id, cost, ... }.
-// Only the bytes after the last read are parsed, so a long session never
-// re-reads the whole log (a chat relay and the parse run on this thread).
-const ROUTER_LEDGER = path.join(os.homedir(), '.agent-view', 'router-usage.jsonl');
-const routerLedger = { mtimeMs: -1, size: 0, ino: -1, costs: new Map() };
-function routerCosts() {
-	let stat;
-	try { stat = fs.statSync(ROUTER_LEDGER); } catch (_) { routerLedger.costs.clear(); routerLedger.mtimeMs = 0; routerLedger.size = 0; routerLedger.ino = -1; return routerLedger; }
-	if (stat.mtimeMs === routerLedger.mtimeMs && stat.size === routerLedger.size && (stat.ino === undefined || stat.ino === routerLedger.ino)) return routerLedger;
-	// The file was replaced (rotated): its bytes have nothing to do with the
-	// offsets we hold. Start over.
-	if (stat.ino !== undefined && routerLedger.ino !== -1 && stat.ino !== routerLedger.ino) { routerLedger.costs.clear(); routerLedger.size = 0; }
-	routerLedger.ino = stat.ino === undefined ? routerLedger.ino : stat.ino;
-	let fd = null;
-	const tally = (lines) => {
-		for (const line of lines) {
-			if (!line) continue;
-			try {
-				const r = JSON.parse(line);
-				if (r && r.id && typeof r.cost === 'number') routerLedger.costs.set(r.id, r.cost);
-			} catch (_) { /* half-written line */ }
-		}
-	};
-	try {
-		// Read from the last offset: earlier bytes are already in the map.
-		fd = fs.openSync(ROUTER_LEDGER, fs.constants.O_RDONLY);
-		if (routerLedger.size > stat.size) { routerLedger.costs.clear(); routerLedger.size = 0; }
-		const buf = Buffer.alloc(stat.size - routerLedger.size);
-		if (buf.length) {
-			fs.readSync(fd, buf, 0, buf.length, routerLedger.size);
-			// Only up to the last newline: a half-written tail line must stay
-			// in the pending range or its cost is lost for good when the next
-			// chunk arrives.
-			const text = buf.toString('utf8');
-			const lastLf = text.lastIndexOf('\n');
-			const consumed = lastLf >= 0 ? routerLedger.size + lastLf + 1 : routerLedger.size;
-			tally(text.slice(0, lastLf >= 0 ? lastLf + 1 : 0).split('\n'));
-			routerLedger.size = consumed;
-		}
-	} catch (_) {
-		try { if (fd) fs.closeSync(fd); } catch (__) { /* none */ }
-		// Older Node runtimes lack openSync/readSync: fall back to a full read.
-		try { routerLedger.costs.clear(); tally(fs.readFileSync(ROUTER_LEDGER, 'utf8').split('\n')); }
-		catch (_) { return routerLedger; }
-	}
-	try { fs.closeSync(fd); } catch (_) { /* none */ }
-	routerLedger.mtimeMs = stat.mtimeMs;
-	routerLedger.size = stat.size;
-	return routerLedger;
-}
-
-// Token counts and cost of one assistant message's usage block.
-function usageContribution(message) {
-	const usage = message.usage;
-	const creation = usage.cache_creation || {};
-	const write1h = creation.ephemeral_1h_input_tokens || 0;
-	// Older records carry only the total, so derive the 5-minute share
-	// rather than dropping it.
-	const writeTotal = usage.cache_creation_input_tokens || 0;
-	const write5m = creation.ephemeral_5m_input_tokens || Math.max(0, writeTotal - write1h);
-	const input = usage.input_tokens || 0;
-	const output = usage.output_tokens || 0;
-	const cacheRead = usage.cache_read_input_tokens || 0;
-	const model = message.model;
-	const billed = model && model.includes('/') && message.id ? routerCosts().costs.get(message.id) : undefined;
-	const routed = typeof billed === 'number' || isRoutedModel(model);
-	const listed = routed ? OPENROUTER_FALLBACK_RATES : ratesFor(model);
-	const rates = listed.long && input + cacheRead + writeTotal > listed.long.over ? listed.long : listed;
-	let cost;
-	if (routed) {
-		cost = typeof billed === 'number'
-			? billed
-			: ((input + writeTotal) * rates.in + output * rates.out + cacheRead * rates.cacheRead) / 1000000;
-	} else {
-		const readRate = typeof rates.cacheRead === 'number' ? rates.cacheRead : rates.in * CACHE_READ;
-		cost = (input * rates.in
-			+ output * rates.out
-			+ cacheRead * readRate
-			+ write5m * rates.in * CACHE_WRITE_5M
-			+ write1h * rates.in * CACHE_WRITE_1H) / 1000000;
-	}
-	return { input, output, cacheRead, write5m, write1h, writeTotal, cost, routed };
-}
-
-// Claude Code writes one assistant message as several transcript records (one
-// per content block), and every record repeats the message's full usage. Keyed
-// by message id, a repeat replaces the earlier contribution; summing every
-// record counted one real chat's tokens and cost nearly twice.
 // A field JSON.stringify skips: the parse-state file never stores it.
 const hidden = (obj, key, value) => Object.defineProperty(obj, key, { value, writable: true, enumerable: false, configurable: true });
-
-class UsageTally {
-	constructor() {
-		this.byId = new Map();
-		this.loose = [];
-	}
-
-	add(message) {
-		const c = usageContribution(message);
-		// A routed (OpenRouter) contribution keeps what it was priced from: its
-		// billed cost often lands in the router ledger after the transcript
-		// record, and reprice() then fixes it without reading the file again.
-		if (c.routed) hidden(c, '_msg', { id: message.id, model: message.model, usage: message.usage });
-		if (message.id) this.byId.set(message.id, c);
-		else this.loose.push(c);
-		return c;
-	}
-
-	// Price the routed contributions again from the current router ledger.
-	reprice() {
-		const again = (c) => {
-			if (!c._msg) return c;
-			const n = usageContribution(c._msg);
-			hidden(n, '_msg', c._msg);
-			return n;
-		};
-		for (const [id, c] of this.byId) this.byId.set(id, again(c));
-		this.loose = this.loose.map(again);
-	}
-
-	result() {
-		const totals = { input: 0, output: 0, cacheRead: 0, write5m: 0, write1h: 0 };
-		let cost = 0;
-		let routed = false;
-		for (const c of [...this.byId.values(), ...this.loose]) {
-			totals.input += c.input;
-			totals.output += c.output;
-			totals.cacheRead += c.cacheRead;
-			totals.write5m += c.write5m;
-			totals.write1h += c.write1h;
-			cost += c.cost;
-			if (c.routed) routed = true;
-		}
-		return { totals, cost, messages: this.byId.size + this.loose.length, routed };
-	}
-}
 
 // ~/.claude/projects/c--Users-alice-projects-my-app — every
 // character that is not alphanumeric becomes a hyphen, drive colon and
@@ -288,7 +89,11 @@ function stampOf(record, fallback) {
 // 4: the state carries the effort of the newest answer.
 // 5: states saved by 4 hold costs at wrong rates for Fable 5.2, Opus 5.6,
 // Sonnet 5.5 and Haiku 5.5.
-const PARSE_STATE_VERSION = 5;
+// 6: the state holds token counts per model (UsageCount) and no price, so a
+// price that changes in chatCost.js needs no new version. States saved by 5
+// still load: their sum stays on screen until countInBackground() has read
+// the transcript again (`old`).
+const PARSE_STATE_VERSION = 6;
 
 // Why an answer ended. These end the agent's turn; tool_use (and a record
 // written before its stop reason is known) means it goes on.
@@ -324,10 +129,10 @@ function userRecordEffect(record) {
 
 function freshParseState() {
 	return {
-		// Totals of everything parsed in earlier passes, so a resumed parse
-		// still reports the whole chat.
-		base: null,
-		tally: new UsageTally(),
+		// What the answers used (tools/remote-holder.js).
+		count: new UsageCount(),
+		// The sum of a state saved by version 5, until it is counted again.
+		old: null,
 		pending: new Map(),
 		// tool_use id -> id of the answer that made the call, and the newest
 		// answer's id: calls of an older answer are leftovers of an aborted turn.
@@ -365,8 +170,10 @@ function freshParseState() {
 		askers: new Map(),
 		// The person stopped the last turn and nothing came after that.
 		stopped: false,
+		// The byte after the last complete line that was read; skipping: it lies
+		// inside a logged request body.
 		offset: 0,
-		leftover: '',
+		skipping: false,
 		// What the person typed first. It names the chat when a reload gives
 		// the session a new id, which is what the model pin hangs on.
 		firstUser: null,
@@ -383,15 +190,10 @@ function addTotals(a, b) {
 	};
 }
 
-function tallyResult(st) {
-	const now = st.tally.result();
-	if (!st.base) return now;
-	return {
-		totals: addTotals(st.base.totals, now.totals),
-		cost: (st.base.cost || 0) + now.cost,
-		messages: (st.base.messages || 0) + now.messages,
-		routed: Boolean(st.base.routed) || now.routed,
-	};
+function sumsOf(st) {
+	const now = resultOf(st.count);
+	if (!st.old) return now;
+	return { ...now, totals: addTotals(st.old.totals, now.totals), cost: (st.old.cost || 0) + now.cost, messages: (st.old.messages || 0) + now.messages, routed: Boolean(st.old.routed) || now.routed };
 }
 
 // The text of a tool_result block.
@@ -408,7 +210,7 @@ function parseRecords(st, lines) {
 	const { pending, pendingMsg, titles, bgTasks, bgFinished, bgLabels, toolInputs } = st;
 
 	for (const line of lines) {
-		if (!line) continue;
+		if (!line || line.startsWith('{"type":"api-request-blob"')) continue;
 		let record;
 		try { record = JSON.parse(line); } catch (_) { continue; }
 		// Claude Code also logs every request body (api-request-blob): the
@@ -549,24 +351,24 @@ function parseRecords(st, lines) {
 			}
 		}
 
-		const usage = message && message.usage;
-		if (!usage) continue;
+		const answer = st.count.add(record);
+		if (!answer) continue;
 
 		// Last one wins, so the row follows a mid-chat model switch. `<synthetic>`
 		// marks a replayed turn, not a model, and must not overwrite it. A
 		// sidechain record is a SUBAGENT turn: it does not speak for the chat.
 		if (!record.isSidechain && message.model && message.model !== '<synthetic>') { st.model = message.model; st.modelAt = stampOf(record, st.modelAt); }
 		if (!record.isSidechain && typeof record.effort === 'string' && record.effort) { st.effort = record.effort; st.effortAt = stampOf(record, st.effortAt); }
-		const c = st.tally.add(message);
 
 		// Context in play is whatever the most recent request carried, not the
 		// running total — cache reads replay the same prefix every turn.
-		st.contextTokens = c.input + c.cacheRead + c.writeTotal;
+		const [, input, , cacheRead, write5m, write1h] = answer.t;
+		st.contextTokens = input + cacheRead + write5m + write1h;
 	}
 }
 
 function transcriptSummary(st) {
-	const sums = tallyResult(st);
+	const sums = sumsOf(st);
 	return {
 		title: st.customTitle || st.aiTitle,
 		// The name a person or an agent gave the chat; the ai-title is Claude
@@ -581,8 +383,12 @@ function transcriptSummary(st) {
 		pickedModel: st.pickedModel,
 		pickedAt: st.pickedAt,
 		contextTokens: st.contextTokens,
-		contextLimit: ratesFor(st.model).ctx,
+		contextLimit: contextLimitOf(st.model),
 		cost: sums.cost,
+		// Models without a known price: name -> answers.
+		unpriced: sums.unpriced,
+		// Answers a fork copied from its chat; they are counted there.
+		copied: sums.copied,
 		messages: sums.messages,
 		totals: sums.totals,
 		routed: sums.routed,
@@ -601,8 +407,10 @@ function transcriptSummary(st) {
 }
 
 // Parse a transcript, from the beginning or from where its state left off.
-// The returned summary carries the state for the next pass.
-async function readTranscript(file, seed) {
+// The returned summary carries the state for the next pass. A long one is read
+// in pieces with a pause between them, so the window stays alive. incomplete:
+// the file could not be read to its end this time.
+async function readTranscript(file, seed, { bytes = undefined, pause = () => new Promise((r) => setImmediate(r)) } = {}) {
 	const st = seed || freshParseState();
 	let size = 0;
 	try { size = fs.statSync(file).size; } catch (_) { /* gone */ }
@@ -612,38 +420,33 @@ async function readTranscript(file, seed) {
 		const fresh = freshParseState();
 		for (const key of Object.keys(fresh)) st[key] = fresh[key];
 	}
-	let chunk = '';
+	let incomplete = false;
 	if (size > st.offset) {
+		let fd;
 		try {
-			const fd = fs.openSync(file, 'r');
-			try {
-				const buffer = Buffer.alloc(size - st.offset);
-				fs.readSync(fd, buffer, 0, buffer.length, st.offset);
-				chunk = buffer.toString('utf8');
-			} finally { fs.closeSync(fd); }
-		} catch (_) { chunk = ''; }
+			fd = fs.openSync(file, 'r');
+			let first = true;
+			for (const text of wholeLines(fd, st, size, bytes)) {
+				if (!first) await pause();
+				first = false;
+				// One by one: a record of an unknown shape costs only itself.
+				for (const line of text.split('\n')) try { parseRecords(st, [line]); } catch (_) { /* the next one */ }
+			}
+		} catch (_) { incomplete = true; } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch (_) { /* closed */ } }
 	}
-	st.offset = size;
-	const all = st.leftover + chunk;
-	const lines = all.split('\n');
-	// A half-written last line waits for the next pass.
-	st.leftover = lines.pop() || '';
-	parseRecords(st, lines);
 	const summary = transcriptSummary(st);
 	summary.parseState = st;
+	if (incomplete) summary.incomplete = true;
 	return summary;
 }
 
-// What a state looks like on disk: the tallies collapse into their sums, the
+// What a state looks like on disk: the answers collapse into their sums, the
 // maps into pairs.
 function serializeState(st) {
-	const sums = tallyResult(st);
 	return {
 		v: PARSE_STATE_VERSION,
-		totals: sums.totals,
-		cost: sums.cost,
-		messages: sums.messages,
-		routed: sums.routed,
+		count: st.count.save(billOf),
+		...(st.old ? { old: st.old } : {}),
 		titles: [...st.titles],
 		customTitle: st.customTitle,
 		aiTitle: st.aiTitle,
@@ -672,14 +475,15 @@ function serializeState(st) {
 		askers: [...st.askers],
 		stopped: st.stopped,
 		offset: st.offset,
-		leftover: st.leftover,
+		...(st.skipping ? { skipping: true } : {}),
 	};
 }
 
 function hydrateState(saved) {
-	if (!saved || saved.v !== PARSE_STATE_VERSION) return null;
+	if (!saved || (saved.v !== PARSE_STATE_VERSION && saved.v !== 5)) return null;
 	const st = freshParseState();
-	st.base = { totals: saved.totals, cost: saved.cost, messages: saved.messages, routed: saved.routed };
+	if (saved.v === 5) st.old = { totals: saved.totals, cost: saved.cost, messages: saved.messages, routed: saved.routed };
+	else { st.count = new UsageCount(saved.count); st.old = saved.old || null; }
 	st.titles = new Set(saved.titles || []);
 	st.customTitle = saved.customTitle || null;
 	st.aiTitle = saved.aiTitle || null;
@@ -707,8 +511,9 @@ function hydrateState(saved) {
 	st.idleSubs = new Map(saved.idleSubs || []);
 	st.askers = new Map(saved.askers || []);
 	st.stopped = !!saved.stopped;
-	st.offset = saved.offset || 0;
-	st.leftover = saved.leftover || '';
+	// Version 5 kept the beginning of an unfinished line beside the offset.
+	st.offset = Math.max(0, (saved.offset || 0) - Buffer.byteLength(saved.leftover || ''));
+	st.skipping = !!saved.skipping;
 	return st;
 }
 
@@ -1063,29 +868,25 @@ function metaName(meta) {
 // profiles of 2026-11-30, readSubagentSummary on top), and a refresh that slow
 // left the row repaints racing the root render. So a summary keeps
 // its read offset and its tally, and a grown file is read from the offset on.
-// Both live in non-enumerable fields: the parse-state file stores the summary
-// with JSON.stringify, which skips them, so after a reload a changed transcript
-// is read once from the start. The read runs in SUBAGENT_CHUNK pieces, so a
-// first read of a 250 MB transcript neither holds it whole nor passes V8's
-// string limit, and an api-request-blob line is dropped without being decoded.
-const SUBAGENT_CHUNK = 16 * 1024 * 1024;
-const BLOB_HEAD = Buffer.from('{"type":"api-request-blob"');
-
-function readSubagentSummary(file, stat) {
-	const cached = subagentCache.get(file);
+// The offset and the counts go into the parse-state file too, so a reload
+// carries on from there. wholeLines (tools/remote-holder.js) reads in pieces
+// and drops a long api-request-blob line without decoding it.
+//
+// A caller may still hold the previous summary, so each update is a fresh
+// object. Returns null when nothing is new.
+function subagentUpdate(file, stat, cached) {
 	const ledgerMoved = !!(cached && cached.routed && routerCosts().mtimeMs !== cached.ledgerMtimeMs);
 	// A summary built before meta.json landed must not stick for a transcript
 	// that never changes again: on such a hit, re-check for the meta file once
 	// per refresh and rebuild only when it has appeared.
 	if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size
-		&& (cached._metaApplied || !readSubagentMeta(file)) && !ledgerMoved) return cached;
+		&& (cached._metaApplied || !readSubagentMeta(file)) && !ledgerMoved) return null;
 
-	// Grown in place: carry on from the stored offset. A shorter file or a
-	// summary from the parse-state file (no tally) reads from the start. A
-	// moved router ledger only reprices the routed messages already counted.
-	const resume = !!(cached && cached._tally instanceof UsageTally && stat.size >= cached._offset);
-	// A fresh object per update: a caller may still hold the previous summary.
-	const summary = resume ? Object.assign({}, cached) : {
+	// Grown in place: carry on from the stored offset. A shorter file and a
+	// summary saved by version 5 (no counts) read from the start. A moved
+	// router ledger only prices again what is counted already.
+	const resume = !!(cached && cached.at && stat.size >= cached.at.offset);
+	const summary = resume ? { ...cached, at: { ...cached.at } } : {
 		mtimeMs: stat.mtimeMs,
 		size: stat.size,
 		model: null,
@@ -1097,15 +898,11 @@ function readSubagentSummary(file, stat) {
 		kind: null,
 		phase: null,
 		metaModel: null,
-		messages: 0,
-		cost: 0,
-		totals: { input: 0, output: 0, cacheRead: 0, write5m: 0, write1h: 0 },
+		at: { offset: 0, skipping: false },
 	};
-	hidden(summary, '_tally', resume ? cached._tally : new UsageTally());
-	hidden(summary, '_offset', resume ? cached._offset : 0);
-	hidden(summary, '_promptName', resume ? cached._promptName : null);
-	if (resume && ledgerMoved) summary._tally.reprice();
-
+	const count = resume ? cached._count || new UsageCount(cached.count) : new UsageCount();
+	hidden(summary, '_count', count);
+	hidden(summary, '_promptName', resume ? cached._promptName || cached.name : null);
 	if (!summary._metaApplied) {
 		const meta = readSubagentMeta(file);
 		summary._metaApplied = !!meta;
@@ -1116,6 +913,8 @@ function readSubagentSummary(file, stat) {
 			summary._metaName = metaName(meta);
 		}
 	}
+	count.fork = summary.kind === 'fork';
+	count.chat = chatOfSubagent(file);
 
 	const consume = (text) => {
 		for (const line of text.split('\n')) {
@@ -1124,84 +923,77 @@ function readSubagentSummary(file, stat) {
 			// record names the agent. Everything else, the api-request-blob records
 			// above all, is skipped before JSON.parse.
 			const wantUser = !summary._promptName && line.includes('"type":"user"');
-			if (!wantUser && !line.includes('"type":"assistant"')) continue;
+			if (!wantUser && !count.wants(line)) continue;
 			let record;
 			try { record = JSON.parse(line); } catch (_) { continue; }
 			if (record.type !== 'assistant' && record.type !== 'user') continue;
 			const message = record.message;
 			if (!message) continue;
 
-			if (!summary._promptName && message.role === 'user') summary._promptName = promptLabel(message.content);
+			if (!summary._promptName && message.role === 'user') hidden(summary, '_promptName', promptLabel(message.content));
 			// `<synthetic>` is what a replayed or cached turn reports; it is not a
-			// model and would price at the default rate. A sidechain record is a
-			// SUBAGENT turn stored in the same file, so its model must not become
-			// the chat's own: an Opus chat whose subagent ran DeepSeek would
-			// otherwise wear the DeepSeek logo and be priced as routed.
-			if (!record.isSidechain && message.model && message.model !== '<synthetic>') summary.model = message.model;
-
-			if (!message.usage) continue;
-			summary._tally.add(message);
+			// model. A sidechain record is a SUBAGENT turn stored in the same file,
+			// so its model must not become the chat's own: an Opus chat whose
+			// subagent ran DeepSeek would otherwise wear the DeepSeek logo.
+			if (count.add(record) && !record.isSidechain && message.model && message.model !== '<synthetic>') summary.model = message.model;
 		}
 	};
+	const finish = () => {
+		summary.mtimeMs = stat.mtimeMs;
+		summary.size = stat.size;
+		summary.name = summary._metaName || summary._promptName || null;
+		Object.assign(summary, resultOf(count));
+		summary.count = count.save(billOf);
+		summary.ledgerMtimeMs = summary.routed ? routerCosts().mtimeMs : 0;
+		subagentCache.set(file, summary);
+		subagentDirty = true;
+		return summary;
+	};
+	return { summary, consume, finish };
+}
 
-	// Only whole lines: a record still being written waits for the next pass.
-	// `carry` holds the unfinished line between chunks; a blob line longer than
-	// a chunk is dropped as it streams past (`skipping`).
+function readSubagentSummary(file, stat) {
+	const cached = subagentCache.get(file);
+	const update = subagentUpdate(file, stat, cached);
+	if (!update) return cached;
+	const { summary, consume, finish } = update;
 	let fd;
 	try {
-		if (summary._offset < stat.size) fd = fs.openSync(file, 'r');
-		let pos = fd === undefined ? stat.size : summary._offset;
-		let carry = null;
-		// A blob line still being written when the last pass ended: drop the
-		// rest of it up to its newline.
-		let skipping = !!(resume && cached._skipping);
-		while (pos < stat.size) {
-			const want = Math.min(SUBAGENT_CHUNK, stat.size - pos);
-			const buf = Buffer.allocUnsafe(want);
-			const got = fs.readSync(fd, buf, 0, want, pos);
-			if (got <= 0) break; // shrank since the stat: the next pass sees it
-			pos += got;
-			let chunk = buf.subarray(0, got);
-			if (skipping) {
-				const lf = chunk.indexOf(10);
-				if (lf < 0) { summary._offset = pos; continue; }
-				chunk = chunk.subarray(lf + 1);
-				summary._offset = pos - chunk.length;
-				skipping = false;
-			}
-			if (carry) chunk = Buffer.concat([carry, chunk]);
-			const end = chunk.lastIndexOf(10);
-			if (end < 0) {
-				// No line ends in this chunk. A blob line is dropped as it goes;
-				// any other line is carried until its newline arrives.
-				if (chunk.subarray(0, BLOB_HEAD.length).equals(BLOB_HEAD)) { skipping = true; carry = null; summary._offset = pos; }
-				else carry = chunk;
-				continue;
-			}
-			consume(chunk.toString('utf8', 0, end + 1));
-			summary._offset = pos - (chunk.length - end - 1);
-			carry = end + 1 < chunk.length ? Buffer.from(chunk.subarray(end + 1)) : null;
+		if (summary.at.offset < stat.size) {
+			fd = fs.openSync(file, 'r');
+			for (const text of wholeLines(fd, summary.at, stat.size)) consume(text);
 		}
-		hidden(summary, '_skipping', skipping);
 	} catch (_) {
 		// Vanished or locked: keep the previous summary and try again next time.
-		if (fd !== undefined) try { fs.closeSync(fd); } catch (__) { /* already closed */ }
-		return cached || summary;
-	}
-	if (fd !== undefined) try { fs.closeSync(fd); } catch (_) { /* already closed */ }
-	summary.mtimeMs = stat.mtimeMs;
-	summary.size = stat.size;
-	summary.name = summary._metaName || summary._promptName || null;
-	const sums = summary._tally.result();
-	summary.messages = sums.messages;
-	summary.totals = sums.totals;
-	summary.cost = sums.cost;
-	summary.routed = sums.routed;
-	summary.ledgerMtimeMs = sums.routed ? routerCosts().mtimeMs : 0;
+		// The counts in memory may hold a part of this read; the saved ones do not.
+		if (cached) hidden(cached, '_count', null);
+		return cached || Object.assign(summary, resultOf(new UsageCount()));
+	} finally { if (fd !== undefined) try { fs.closeSync(fd); } catch (_) { /* already closed */ } }
+	return finish();
+}
 
-	subagentCache.set(file, summary);
-	subagentDirty = true;
-	return summary;
+// The same for countInBackground(): in small pieces, and also when only the
+// counts are missing (a summary saved by version 5). Null when it cannot be
+// read now.
+async function countSubagent(file, stat, { bytes, pause }) {
+	const cached = subagentCache.get(file);
+	// The copy leaves the counts in memory out: a refresh may add to them.
+	const known = cached && cached.count ? { ...cached } : undefined;
+	const update = subagentUpdate(file, stat, known);
+	if (!update) return cached;
+	let fd;
+	try {
+		fd = fs.openSync(file, 'r');
+		for (const text of wholeLines(fd, update.summary.at, stat.size, bytes)) { update.consume(text); await pause(); }
+	} catch (_) { return null; } finally { if (fd !== undefined) try { fs.closeSync(fd); } catch (_) { /* closed */ } }
+	// A refresh was faster.
+	const now = subagentCache.get(file);
+	if (now && now !== cached && now.count) return now;
+	const done = update.finish();
+	// The saved counts are enough to go on from; every answer of every closed
+	// chat would stay in memory.
+	hidden(done, '_count', null);
+	return done;
 }
 
 // Naming an agent is harder than it looks. Fanned-out agents share a long
@@ -1243,25 +1035,11 @@ function promptLabel(content) {
 // all of them, while the child rows only show the ones still writing.
 function allSubagentFiles(projectDir, sessionId) {
 	const base = path.join(projectDir, sessionId, 'subagents');
-	const dirs = [base];
-	try {
-		for (const d of fs.readdirSync(path.join(base, 'workflows'))) {
-			dirs.push(path.join(base, 'workflows', d));
-		}
-	} catch (_) { /* no workflow runs */ }
-
-	const files = [];
-	for (const dir of dirs) {
-		let names;
-		try { names = fs.readdirSync(dir); } catch (_) { continue; }
-		for (const name of names) {
-			if (!name.startsWith('agent-') || !name.endsWith('.jsonl')) continue;
-			const full = path.join(dir, name);
-			// runId ties a workflow's agents to the workflow task that launched them.
-			try { files.push({ file: full, id: name.replace(/^agent-|\.jsonl$/g, ''), runId: dir === base ? null : path.basename(dir), stat: fs.statSync(full) }); } catch (_) { /* vanished */ }
-		}
-	}
-	return files;
+	return subagentFiles(base).flatMap((file) => {
+		const dir = path.dirname(file);
+		// runId ties a workflow's agents to the workflow task that launched them.
+		try { return [{ file, id: path.basename(file).replace(/^agent-|\.jsonl$/g, ''), runId: dir === base ? null : path.basename(dir), stat: fs.statSync(file) }]; } catch (_) { return []; /* vanished */ }
+	});
 }
 
 function subagentsFor(projectDir, sessionId, now = Date.now()) {
@@ -1272,9 +1050,9 @@ function subagentsFor(projectDir, sessionId, now = Date.now()) {
 	all.sort((a, b) => b.mtimeMs - a.mtimeMs);
 	return {
 		all,
+		n: all.filter(isOwn).length,
 		running: all.filter((a) => a.running),
-		cost: all.reduce((sum, a) => sum + a.cost, 0),
-		messages: all.reduce((sum, a) => sum + a.messages, 0),
+		...sumOf(all),
 	};
 }
 
@@ -2163,10 +1941,15 @@ class TranscriptIndex {
 		this.stateFile = file;
 		try {
 			const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
-			if (saved && saved.v === PARSE_STATE_VERSION && saved.files) this.states = new Map(Object.entries(saved.files));
-			if (saved && saved.v === PARSE_STATE_VERSION && saved.sub) {
-				for (const [file, summary] of Object.entries(saved.sub)) subagentCache.set(file, summary);
+			this.stateFileAt = fs.statSync(file).mtimeMs;
+			if (!saved || (saved.v !== PARSE_STATE_VERSION && saved.v !== 5)) return;
+			if (saved.files) this.states = new Map(Object.entries(saved.files));
+			for (const [file, summary] of Object.entries(saved.sub || {})) {
+				// The prices may have changed since.
+				if (summary.count) Object.assign(summary, resultOf(new UsageCount(summary.count)));
+				subagentCache.set(file, summary);
 			}
+			this.onHost = new Map(Object.entries(saved.onHost || {}));
 		} catch (_) { /* first run, or a file another version wrote */ }
 	}
 
@@ -2185,13 +1968,32 @@ class TranscriptIndex {
 		this.saveStates();
 	}
 
+	// Every window writes this one file. What another window wrote since is
+	// newer for the chats of its folder.
+	_takeOthers() {
+		let saved;
+		try {
+			if (fs.statSync(this.stateFile).mtimeMs === this.stateFileAt) return;
+			saved = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
+		} catch (_) { return; }
+		if (!saved || saved.v !== PARSE_STATE_VERSION) return;
+		for (const [file, state] of Object.entries(saved.files || {})) if (!this.byFile.has(file)) this.states.set(file, state);
+		for (const [file, summary] of Object.entries(saved.sub || {})) {
+			const mine = subagentCache.get(file);
+			if (summary.count && !(mine && mine.count)) subagentCache.set(file, Object.assign(summary, resultOf(new UsageCount(summary.count))));
+		}
+		for (const [sid, there] of Object.entries(saved.onHost || {})) if (!((this.onHost.get(sid) || {}).at >= there.at)) this.onHost.set(sid, there);
+	}
+
 	saveStates() {
 		if (!this.stateFile || !this.states) return;
 		try {
+			this._takeOthers();
 			fs.mkdirSync(path.dirname(this.stateFile), { recursive: true });
 			const tmp = `${this.stateFile}.${process.pid}.tmp`;
-			fs.writeFileSync(tmp, JSON.stringify({ v: PARSE_STATE_VERSION, files: Object.fromEntries(this.states), sub: Object.fromEntries(subagentCache) }));
+			fs.writeFileSync(tmp, JSON.stringify({ v: PARSE_STATE_VERSION, files: Object.fromEntries(this.states), sub: Object.fromEntries(subagentCache), onHost: Object.fromEntries(this.onHost) }));
 			fs.renameSync(tmp, this.stateFile);
+			this.stateFileAt = fs.statSync(this.stateFile).mtimeMs;
 		} catch (_) { /* the in-memory states still serve this window */ }
 	}
 
@@ -2212,6 +2014,15 @@ class TranscriptIndex {
 		this.states = new Map();
 		this.stateFile = null;
 		this.stateTimer = null;
+		// File -> the read of it that runs: two at once would share a state.
+		this.reading = new Map();
+		// Chat -> what its subagents cost, for chats without an open tab
+		// (countInBackground), and what the host of a remote chat counted.
+		this.subSums = new Map();
+		this.onHost = new Map();
+		this.counting = false;
+		this.pruned = false;
+		this.stateFileAt = 0;
 	}
 
 	async refresh(workspacePath) {
@@ -2221,8 +2032,13 @@ class TranscriptIndex {
 	}
 
 	// The entry of one transcript, read again only where the file grew. Null
-	// when it is gone or a line is half written.
-	async _entryOf(file) {
+	// when it is gone.
+	_entryOf(file) {
+		if (!this.reading.has(file)) this.reading.set(file, this._read(file).finally(() => this.reading.delete(file)));
+		return this.reading.get(file);
+	}
+
+	async _read(file) {
 		let stat;
 		try { stat = fs.statSync(file); } catch (_) { return null; }
 		const cached = this.byFile.get(file);
@@ -2239,18 +2055,98 @@ class TranscriptIndex {
 				// previous window wrote.
 				entry = await readTranscript(file, (cached && cached.parseState) || (this.states && hydrateState(this.states.get(file))) || undefined);
 			} catch (_) {
-				return null; // half-written line during an active session
+				return null;
 			}
-			entry.ledgerMtimeMs = entry.routed ? routerCosts().mtimeMs : 0;
-			entry.mtimeMs = stat.mtimeMs;
-			entry.size = stat.size;
-			this.rememberState(file, entry.parseState);
-			entry.sessionId = path.basename(file).replace(/\.jsonl$/, '');
-			this.byFile.set(file, entry);
+			this._keep(file, entry, stat);
 		}
 		entry.file = file;
 		entry.lastActivity = stat.mtimeMs;
 		return entry;
+	}
+
+	_keep(file, entry, stat) {
+		entry.ledgerMtimeMs = entry.routed ? routerCosts().mtimeMs : 0;
+		// A read that broke off goes on at the next refresh.
+		entry.mtimeMs = entry.incomplete ? 0 : stat.mtimeMs;
+		entry.size = stat.size;
+		entry.sessionId = path.basename(file).replace(/\.jsonl$/, '');
+		entry.file = file;
+		entry.lastActivity = stat.mtimeMs;
+		this.rememberState(file, entry.parseState);
+		this.byFile.set(file, entry);
+	}
+
+	// What a chat cost: { own, subs, total, missing }. subs is null before the
+	// subagents are counted; the caller passes them for a chat with an open tab.
+	// missing says what the total lacks: 'subagents', 'part' (only a part of a
+	// remote chat is on this PC) or null.
+	costOf(data, subagents = null) {
+		const remote = remoteOf(data.sessionId);
+		const host = data.host || (remote && remote.host) || null;
+		let own = data;
+		let subs = subagents;
+		let part = !!data.partial || !!(remote && remotePanel.isPart(data.sessionId));
+		if (host) {
+			const there = this.onHost.get(data.sessionId);
+			subs = there ? { n: there.n, ...resultOf(new UsageCount(there.subs)) } : null;
+			if (there && (part || there.at >= data.lastActivity)) { own = resultOf(new UsageCount(there.main)); part = false; }
+		} else if (!subs) {
+			const sum = this.subSums.get(data.sessionId);
+			subs = sum && sum.at === data.lastActivity ? sum : null;
+		}
+		return { own, subs, host, total: sumOf(subs ? [own, subs] : [own]), missing: part ? 'part' : subs ? null : 'subagents' };
+	}
+
+	// Reads in the background what no refresh reads: the chats whose sum an
+	// older version saved, and the subagents of chats without an open tab. They
+	// are tens of gigabytes, so it takes small pieces and rests as long as each
+	// one took. Newest chats first. -> whether anything changed.
+	async countInBackground(pause = (ms) => new Promise((r) => setTimeout(r, ms))) {
+		if (this.counting) return false;
+		this.counting = true;
+		let changed = false;
+		let from = Date.now();
+		const rest = async () => { await pause(Math.min(500, Date.now() - from)); from = Date.now(); };
+		const bytes = 4 * 1024 * 1024;
+		try {
+			for (const { file } of [...this.byFile.values()].filter((e) => e.file).sort((a, b) => b.lastActivity - a.lastActivity)) {
+				const was = this.byFile.get(file);
+				if (!was) continue;
+				if (was.parseState && was.parseState.old) {
+					let stat;
+					try { stat = fs.statSync(file); } catch (_) { continue; }
+					const entry = await readTranscript(file, undefined, { bytes, pause: rest });
+					// A refresh reads the same file in this moment: it must not end
+					// after this and put the old sum back.
+					if (this.reading.has(file)) await this.reading.get(file);
+					if (!entry.incomplete && this.byFile.has(file)) { this._keep(file, entry, stat); changed = true; }
+				}
+				const { sessionId, lastActivity } = this.byFile.get(file) || was;
+				const known = this.subSums.get(sessionId);
+				// A subagent can write on for hours while its chat waits for it.
+				if (Date.now() - lastActivity < SUBAGENT_ACTIVE_MS || (known && known.at === lastActivity && Date.now() - lastActivity > 86400000)) continue;
+				const all = [];
+				let complete = true;
+				for (const sub of allSubagentFiles(path.dirname(file), sessionId)) {
+					const sum = await countSubagent(sub.file, sub.stat, { bytes, pause: rest });
+					if (sum) all.push(sum); else complete = false;
+				}
+				const sum = { at: lastActivity, n: all.filter(isOwn).length, ...sumOf(all) };
+				if (complete && JSON.stringify(sum) !== JSON.stringify(known)) { this.subSums.set(sessionId, sum); this.stateDirty = true; changed = true; }
+				await rest();
+			}
+			// Once per window: transcripts that Claude Code has deleted.
+			for (const files of this.pruned ? [] : [this.states, subagentCache]) {
+				let n = 0;
+				for (const file of [...files.keys()]) {
+					if (!fs.existsSync(file)) { files.delete(file); this.stateDirty = true; }
+					if (++n % 200 === 0) await rest();
+				}
+			}
+			this.pruned = true;
+		} finally { this.counting = false; }
+		this.flushStates();
+		return changed;
 	}
 
 	async _scan(workspacePath) {
@@ -3598,9 +3494,16 @@ function formatSpan(ms) {
 	return `${Math.floor(mins / 60)}h ${mins % 60}m`;
 }
 
-function formatCost(usd) {
-	if (!usd) return '$0';
-	return usd < 1 ? `$${usd.toFixed(2)}` : `$${usd.toFixed(usd < 100 ? 2 : 0)}`;
+// What a cost lacks, as an addition to it (TranscriptIndex.costOf).
+function missingText({ missing, host }) {
+	if (missing === 'part') return ` for a part of the chat; the rest on ${host} is not counted yet`;
+	return missing ? ', its subagents not counted yet' : '';
+}
+// The cost of a chat in one line, for the rows whose hover text is short.
+function costLine(price) {
+	if (price.missing === 'part' && !price.own.cost) return `not counted yet on ${price.host}`;
+	const n = price.subs ? price.subs.n : 0;
+	return `${costText(price.total)}${n ? ` (${n} subagent${n > 1 ? 's' : ''}: ${costText(price.subs)})` : ''}${missingText(price)}`;
 }
 
 // Status shows as a file decoration rather than a coloured icon, because the
@@ -4935,7 +4838,7 @@ class ChatsProvider {
 					id: entry.sessionId,
 					name: entry.title || 'claude -p',
 					model: entry.model,
-					cost: entry.cost || 0,
+					price: this.index.costOf(entry),
 					messages: entry.messages || 0,
 					totals: entry.totals || { input: 0, output: 0, cacheRead: 0, write5m: 0, write1h: 0 },
 					lastActivity: entry.lastActivity,
@@ -5471,12 +5374,9 @@ class ChatsProvider {
 		if (data.model) md.appendMarkdown(`| Model | \`${data.model}\` |\n`);
 		md.appendMarkdown(`| Last activity | ${formatAge(data.lastActivity)} |\n`);
 		if (data.messages) md.appendMarkdown(`| Replies | ${data.messages} |\n`);
-		// A transcript too big to read in full has no trustworthy token figures.
-		if (data.partial) md.appendMarkdown(`| Transcript | too large to read in full; token figures unavailable |\n`);
-		else {
-			md.appendMarkdown(`| Context | ${formatTokens(data.contextTokens)} |\n`);
-			md.appendMarkdown(`| Cost | ${formatCost(data.cost)} |\n`);
-		}
+		// Of a long transcript only both ends are here.
+		if (!data.partial) md.appendMarkdown(`| Context | ${formatTokens(data.contextTokens)} |\n`);
+		if (!antigravity) md.appendMarkdown(`| API-equivalent cost | ${costLine(this.index.costOf(data))} |\n`);
 		md.appendMarkdown(`\n_Click to continue this chat${remotePanel && remotePanel.opensIn() !== 'terminal' ? '' : ` in a terminal on ${data.host}`}._`);
 		item.tooltip = md;
 		item.command = rowCommands.of(`remote:${data.host}:${data.sessionId}`, 'Continue on the host',
@@ -5504,7 +5404,7 @@ class ChatsProvider {
 		addHoverLine(item, [
 			formatAge(data.lastActivity) && `Last activity: ${formatAge(data.lastActivity)}`,
 			data.contextTokens ? `Context: ${formatTokens(data.contextTokens)}${data.contextLimit ? `/${formatTokens(data.contextLimit)}` : ''}` : null,
-			`API-equivalent cost: ${formatCost(data.cost)}`,
+			`API-equivalent cost: ${costLine(this.index.costOf(data))}`,
 		].filter(Boolean).join('\n'));
 		item.command = rowCommands.of(`claude:${data.sessionId}`, 'Reopen session',
 			() => vscode.commands.executeCommand('openEditorsTools.reopenClaudeSession', data.sessionId));
@@ -5536,12 +5436,12 @@ class ChatsProvider {
 				child.contextValue = 'subagent';
 				if (sub.isXprov) {
 					const xModel = sub.model ? sub.model.replace(/^claude-/, '') : null;
-					child.description = [xModel, sub.messages ? `${sub.messages} turns` : null, formatAge(sub.lastActivity), sub.cost ? formatCost(sub.cost) : null].filter(Boolean).join(' · ');
+					child.description = [xModel, sub.messages ? `${sub.messages} turns` : null, formatAge(sub.lastActivity), sub.messages ? costText(sub.price.total, true) : null].filter(Boolean).join(' · ');
 					const xmd = new vscode.MarkdownString();
 					xmd.appendMarkdown(`**${label}** _(cross-provider)_\n\n| | |\n|---|---|\n| Provider | Claude (Anthropic) |\n`);
 					if (sub.model) xmd.appendMarkdown(`| Model | \`${sub.model}\` |\n`);
 					if (sub.messages) xmd.appendMarkdown(`| Turns | ${sub.messages} |\n`);
-					if (sub.cost) xmd.appendMarkdown(`| Cost | **${formatCost(sub.cost)}** |\n`);
+					xmd.appendMarkdown(`| API-equivalent cost | ${costLine(sub.price)} |\n`);
 					xmd.appendMarkdown(`\n_Claude session matched to this Codex thread by time overlap._`);
 					child.tooltip = xmd;
 				} else {
@@ -5773,12 +5673,12 @@ class ChatsProvider {
 				child.contextValue = 'subagent';
 				if (sub.isXprov) {
 					const xModel = sub.model ? sub.model.replace(/^claude-/, '') : null;
-					child.description = [xModel, sub.messages ? `${sub.messages} turns` : null, formatAge(sub.lastActivity), sub.cost ? formatCost(sub.cost) : null].filter(Boolean).join(' · ');
+					child.description = [xModel, sub.messages ? `${sub.messages} turns` : null, formatAge(sub.lastActivity), sub.messages ? costText(sub.price.total, true) : null].filter(Boolean).join(' · ');
 					const xmd = new vscode.MarkdownString();
 					xmd.appendMarkdown(`**${label}** _(cross-provider)_\n\n| | |\n|---|---|\n| Provider | Claude (Anthropic) |\n`);
 					if (sub.model) xmd.appendMarkdown(`| Model | \`${sub.model}\` |\n`);
 					if (sub.messages) xmd.appendMarkdown(`| Turns | ${sub.messages} |\n`);
-					if (sub.cost) xmd.appendMarkdown(`| Cost | **${formatCost(sub.cost)}** |\n`);
+					xmd.appendMarkdown(`| API-equivalent cost | ${costLine(sub.price)} |\n`);
 					xmd.appendMarkdown(`\n_Claude session matched to this Codex thread by time overlap._`);
 					child.tooltip = xmd;
 				} else {
@@ -5835,7 +5735,7 @@ class ChatsProvider {
 						rowModel ? rowModel.replace(/^claude-/, '') : null,
 						rowTokens ? `${formatTokens(rowTokens)} tok` : null,
 						formatAge(sub.mtimeMs),
-						sub.cost ? formatCost(sub.cost) : null,
+						sub.messages ? costText(sub, true) : null,
 					].filter(Boolean).join(' · ');
 					const md = new vscode.MarkdownString();
 					md.appendMarkdown(`**${sub.name || 'subagent'}**\n\n`);
@@ -5847,7 +5747,7 @@ class ChatsProvider {
 					md.appendMarkdown(`| Input | ${sub.totals.input.toLocaleString()} |\n`);
 					md.appendMarkdown(`| Output | ${sub.totals.output.toLocaleString()} |\n`);
 					md.appendMarkdown(`| Cache read | ${sub.totals.cacheRead.toLocaleString()} |\n`);
-					md.appendMarkdown(`| Cost | **${formatCost(sub.cost)}** |\n`);
+					md.appendMarkdown(`| API-equivalent cost | **${costText(sub)}** |\n`);
 					md.appendMarkdown(`| Last write | ${formatAge(sub.mtimeMs)} |\n\n`);
 					md.appendMarkdown(`_The row disappears once this transcript is idle for 2 minutes._`);
 					child.tooltip = md;
@@ -5937,7 +5837,8 @@ class ChatsProvider {
 
 		const pct = data.contextLimit ? Math.round((data.contextTokens / data.contextLimit) * 100) : 0;
 		const subagents = row.subagents || { all: [], cost: 0, messages: 0 };
-		const totalCost = data.cost + subagents.cost;
+		const price = this.index.costOf(data, subagents);
+		const own = price.own;
 		// Pending background tasks keep the turn open: the chat resumes when they report back.
 		const worked = turnDuration(data, state === 'running' || tasks.length > 0, subagents);
 		const totalAgentCount = (subs ? subs.length : 0) + xprovSubs.length;
@@ -5952,8 +5853,8 @@ class ChatsProvider {
 			tasks.length ? `${tasks.length} task${tasks.length > 1 ? 's' : ''}${allQuiet ? ` silent ${formatSpan(quietFor)}` : ''}` : null,
 		].filter(Boolean).join(', ');
 
-		const billed = data.totals.input + data.totals.output + data.totals.cacheRead
-			+ data.totals.write5m + data.totals.write1h;
+		const billed = own.totals.input + own.totals.output + own.totals.cacheRead
+			+ own.totals.write5m + own.totals.write1h;
 		const md = new vscode.MarkdownString();
 		md.appendMarkdown(`**${tab.label}**\n\n`);
 		md.appendMarkdown(`| | |\n|---|---|\n`);
@@ -5974,17 +5875,19 @@ class ChatsProvider {
 		// raise that, so values that belong together share a line.
 		md.appendMarkdown(`| ${worked ? `${live ? 'Turn so far' : 'Last turn'} · last activity | ${worked} · ` : 'Last activity | '}${formatAge(data.lastActivity)} |\n`);
 		md.appendMarkdown(`| Context in play | ${data.contextTokens.toLocaleString()} / ${data.contextLimit.toLocaleString()} (${pct}%) |\n`);
-		md.appendMarkdown(`| Assistant turns | ${data.messages.toLocaleString()} |\n`);
-		md.appendMarkdown(`| Input · output | ${data.totals.input.toLocaleString()} · ${data.totals.output.toLocaleString()} |\n`);
-		md.appendMarkdown(`| Cache read | ${data.totals.cacheRead.toLocaleString()} |\n`);
-		md.appendMarkdown(`| Cache write 5m · 1h | ${data.totals.write5m.toLocaleString()} · ${data.totals.write1h.toLocaleString()} |\n`);
+		md.appendMarkdown(`| Assistant turns | ${own.messages.toLocaleString()} |\n`);
+		md.appendMarkdown(`| Input · output | ${own.totals.input.toLocaleString()} · ${own.totals.output.toLocaleString()} |\n`);
+		md.appendMarkdown(`| Cache read | ${own.totals.cacheRead.toLocaleString()} |\n`);
+		md.appendMarkdown(`| Cache write 5m · 1h | ${own.totals.write5m.toLocaleString()} · ${own.totals.write1h.toLocaleString()} |\n`);
 		md.appendMarkdown(`| Tokens billed | ${billed.toLocaleString()} |\n`);
-		md.appendMarkdown(`| This chat | ${formatCost(data.cost)} |\n`);
-		if (subagents.all.length) {
-			md.appendMarkdown(`| Subagents (${subagents.all.length}, ${subagents.messages} turns) | ${formatCost(subagents.cost)} |\n`);
+		if (own.copied) md.appendMarkdown(`| Copied answers | ${own.copied.toLocaleString()}, counted in the chat they come from |\n`);
+		// Without subagents the two parts are the same as the sum.
+		if (price.subs && price.subs.n) {
+			md.appendMarkdown(`| Cost of its own answers | ${costText(own)} |\n`);
+			md.appendMarkdown(`| Cost of its subagents (${price.subs.n}, ${price.subs.messages.toLocaleString()} turns) | ${costText(price.subs)} |\n`);
 		}
-		md.appendMarkdown(`| API-equivalent cost | **${formatCost(totalCost)}** |\n\n`);
-		md.appendMarkdown(`_Cost at API list prices: cache reads 0.025x to 0.1x input by model, writes 1.25x (5m) / 2x (1h). A Claude subscription is not billed this way._`);
+		md.appendMarkdown(`| API-equivalent cost | **${costText(price.total)}**${missingText(price)} |\n\n`);
+		md.appendMarkdown(`_Cost at API list prices${data.routed ? ', OpenRouter answers as billed' : ''}; a Claude subscription is not billed this way. Claude Code does not record all requests (compaction, web search, auto mode checks): the real figure is usually 1 to 6 percent higher._`);
 		if (restarted && routed(data.model) && !samePickerModel(nowModel, data.model)) {
 			// The menu row's id keeps the "[1m]" suffix, and with it the 1M window.
 			const id = pickerModelIds().find((m) => samePickerModel(m, data.model)) || data.model;
@@ -6109,6 +6012,44 @@ function register(context, remote = null) {
 		remotePanel.connect([...new Set(rows.filter((e) => e.login).map((e) => e.host))]);
 		remotePanel.fetchAhead(rows);
 	};
+	// A remote chat's subagents, and the beginning of a long one, are only on its
+	// host. The host counts the tokens (tools/remote-holder.js) and is asked
+	// again when the chat has moved on.
+	let askingHosts = false;
+	const saidWhy = new Map();
+	const askedAt = new Map();
+	const countOnHosts = async () => {
+		if (askingHosts || !remoteInPanel()) return false;
+		askingHosts = true;
+		let changed = false;
+		const away = new Set();
+		try {
+			for (const c of provider.remote.entries().filter((e) => e.kind !== 'antigravity').sort((a, b) => b.lastActivity - a.lastActivity)) {
+				// A subagent can write on while its chat waits for it: a chat of the
+				// last day is asked for again every ten minutes.
+				const known = index.onHost.get(c.sessionId);
+				const asked = askedAt.get(c.sessionId) || 0;
+				if (away.has(c.host) || (known && known.at === c.lastActivity && (Date.now() - c.lastActivity > 86400000 || Date.now() - asked < 600000))) continue;
+				askedAt.set(c.sessionId, Date.now());
+				const r = await remotePanel.usage(c).catch((err) => { if (!err.answered) away.add(c.host); if (saidWhy.get(c.host) !== err.message) log(`cost: ${c.host} did not count ${c.sessionId.slice(0, 8)}: ${err.message}`); saidWhy.set(c.host, err.message); return null; });
+				if (!r || !r.found) continue;
+				const there = { at: c.lastActivity, n: ownSubagents(r.subs), main: r.main, subs: mergeCounts(r.subs) };
+				if (JSON.stringify(there) === JSON.stringify(known)) continue;
+				index.onHost.set(c.sessionId, there);
+				index.stateDirty = true;
+				changed = true;
+			}
+		} finally { askingHosts = false; }
+		if (changed) index.flushStates();
+		return changed;
+	};
+	const countRest = () => {
+		index.countInBackground().then((changed) => { if (changed) provider.refresh(); }, (err) => log(`cost: counting stopped: ${err.message}`));
+		countOnHosts().then((changed) => { if (changed) provider.refresh(); }, (err) => log(`cost: counting on the hosts stopped: ${err.message}`));
+	};
+	const countSoon = setTimeout(countRest, 15000);
+	const countTick = setInterval(countRest, 60000);
+	context.subscriptions.push({ dispose: () => { clearTimeout(countSoon); clearInterval(countTick); } });
 	const soon = setTimeout(prepareRemote, 10000);
 	context.subscriptions.push({ dispose: () => clearTimeout(soon) });
 	provider.log = log;
@@ -8451,7 +8392,7 @@ function register(context, remote = null) {
 				.slice(0, 60)
 				.map((entry) => ({
 					label: entry.title,
-					description: [archivedChats.has(`claude:${entry.sessionId}`) ? 'archived' : null, formatAge(entry.lastActivity), entry.model && entry.model.replace(/^claude-/, ''), formatCost(entry.cost)]
+					description: [archivedChats.has(`claude:${entry.sessionId}`) ? 'archived' : null, formatAge(entry.lastActivity), entry.model && entry.model.replace(/^claude-/, ''), costText(index.costOf(entry).total, true)]
 						.filter(Boolean).join(' · '),
 					detail: entry.sessionId,
 					sessionId: entry.sessionId,
@@ -8672,7 +8613,7 @@ module.exports = {
 		backgroundLaunch, finishedTaskIds, liveBackgroundTasks, formatSpan, BG_TASK_MAX_AGE_MS,
 		shellTaskRunning, shellTaskEnded, taskOutputFile, taskDirsFor, taskDirs, processList, hasLiveDescendants,
 		taskQuietFor, TASK_QUIET_MS,
-		subagentsFor, promptLabel, readSubagentSummary, threadLabel, SUBAGENT_ACTIVE_MS,
+		TranscriptIndex, costLine, subagentsFor, promptLabel, readSubagentSummary, threadLabel, SUBAGENT_ACTIVE_MS,
 		columnOf, claudeColumn, codexColumn, claudeTabs, codexTabs,
 		resolveCodexTarget, openCodexInSidebar, openCodexInEditor, newCodexChat,
 		AntigravityIndex, antigravityStateOf, antigravityInWindow, antigravityState, openAntigravityConversation, newAntigravityChat,
