@@ -12,11 +12,11 @@ your account's rate-limit windows drawn as bars above them.
 | Element | Meaning |
 | --- | --- |
 | `Opus 5.6` | The model the chat runs on, by its name in the model menu of Claude Code or Antigravity; Codex rows show the model id. A chat whose model is not known shows nothing here |
-| monitor with a logo on its screen | A chat on another machine; the logo names its program (Claude Code or Antigravity) |
+| logo in a rounded frame | A chat on another machine; the logo names its program (Claude Code or Antigravity) |
 | blue `●` badge | The agent is working right now: from your message on (also while it still thinks before the first word), through tool calls, retries and hook feedback, and while background agents, workflows or monitors it waits for still run |
 | orange `?` badge | The agent asked a question (or shows a plan to approve) and is blocked on your answer. Answered questions clear at once |
 | green `●` badge | The agent replied and you have not read it yet. Clears when you look at the tab, or when you reply. Right-click an open chat → **Mark as Unread** makes a read chat green again, to answer later: it stays green until you open it again (after switching to another tab) or reply in it |
-| `⠹` child rows | Subagents working in the last 2 minutes, named by their spawn description, with model, total tokens, age and cost. Codex subagents appear the same way, named by the nickname Codex gave them. The rows start closed: the arrow in front of the chat shows them, and the chat's hover text says how many agents run |
+| child rows with a turning circle | Subagents working in the last 2 minutes, named by their spawn description, with model, total tokens, age and cost. Codex subagents appear the same way, named by the nickname Codex gave them. The rows start closed: the arrow in front of the chat shows them, and the chat's hover text says how many agents run |
 | `🕘` rows | Chats whose tab was closed; click to reopen the session. The hover text says when a chat still runs without a tab here, or sits in Claude Code's own side panel |
 | "N tabs without a transcript" | Open Claude tabs with nothing to list: a new chat with no message sent yet, or a chat whose transcript is no longer on this machine (Claude Code deletes chats idle longer than `cleanupPeriodDays`, 30 days unless set). Click to show or hide them |
 
@@ -261,7 +261,7 @@ A chat renamed while it runs keeps its old address until it is opened again;
 
 Long jobs belong on a server. With `openEditorsTools.remoteHosts` set to ssh
 hosts, the chats those hosts ran (Claude Code transcripts under
-`~/.claude/projects` there) join this list with a monitor in the icon and their host in the hover text. Click
+`~/.claude/projects` there) join this list with a frame around the logo and their host in the hover text. Click
 one and it opens in the Claude panel like a local chat, while its Claude Code
 runs on the host. **New Remote Chat…** starts a new one there.
 
@@ -863,7 +863,7 @@ Everything runs locally. Concretely, the extension:
 
 The Claude name and logo are trademarks of Anthropic, PBC. The ChatGPT/Codex name and logo are
 trademarks of OpenAI. The DeepSeek name and logo are trademarks of DeepSeek; the logo file comes
-from LobeHub's icon set. The monitor of a remote chat is from Microsoft's Codicons (CC BY 4.0). They are used here to identify those products; the logo files are not
+from LobeHub's icon set. They are used here to identify those products; the logo files are not
 covered by this project's MIT licence, and this project is not affiliated with or endorsed by
 Anthropic, OpenAI or DeepSeek.
 

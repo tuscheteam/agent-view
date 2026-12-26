@@ -409,9 +409,34 @@ Since 0.16.7:
   - **Reveal:** a reveal that fails with "Invalid tree location" rebuilds the tree.
   - **Command:** Rebuild Chats View in the view's `...` menu.
   Automatic rebuilds are at least 60 s apart, and each one is logged in the Agent View output.
-- **Spinner.** A tick fires one event with the child rows (leaves) only, which creates and removes
-  no rows. Ticks stay silent while a root render is pending and while the view is hidden. A stalled
-  background task keeps its pause mark.
+- **Spinner.** Until 0.16.38 a 200 ms tick repainted the child rows. Since then the icon turns by
+  itself (`loading~spin`), and a stalled background task shows `debug-pause`.
+
+### The popup of a row that works (0.16.39)
+
+Reported on 2026-12-26: the popup of a subagent showed for a split second, and a long popup had to be
+scrolled, which closes it.
+- **Cause.** Every repaint of a row makes VS Code build the row's popup anew (`IconLabel.setupHover`
+  disposes the old one), and with a still mouse it does not come back. The spinner repainted each
+  child row five times a second. A repaint of a chat also redraws its child rows, and a root render
+  redraws all of them. A repaint in the half second before a popup opens keeps it from opening.
+- **Fewer repaints.** The icon turns by CSS. The grey text of a row is repainted at most every 10 s
+  (`TEXT_REPAINT_MS`), its popup text at most every 30 s. Subagents of a chat keep the order on
+  screen; they came sorted by their last write, and each swap was a root render.
+- **The open popup.** VS Code calls `resolveTreeItem` when a popup opens, once per paint of the row
+  and only for a markdown text (`getTreeItem` turns plain texts into one). A click on a row without a
+  command calls it too, so sections and groups are left out. `_holdRow()` then keeps the row and the rows above it from being
+  repainted for grey text or popup text. A change of name, icon or menu still shows at once.
+  `releaseHover()` paints what waited. VS Code reports no closing popup, so the hold ends with the
+  next popup, another tab in front, the window losing the focus, or after 2 min
+  (`HOVER_HOLD_MS`). Child rows that come or go wait 30 s at most (`HOVER_CHILDREN_MS`).
+- **What still closes it.** A chat that comes, goes or moves in the list, and a changed badge.
+  Going from a child row back to its chat gives no new signal, so there the 2 min count from the
+  popup of the child row.
+- **Height.** VS Code cuts a popup at half the window height (`_maxHeightRatioRelativeToWindow`) and
+  500 px of text width, and gives an extension no setting for either. `_item()` therefore puts values
+  that belong together on one line. A window 1103 px high leaves 551 px.
+- `tests/spinnertest.js` covers the hold and the order of the child rows.
 
 ### Loading bar and sections that opened again (0.16.11)
 
@@ -431,7 +456,7 @@ Since 0.16.11:
 - **In-place updates.** `refresh()` builds the list in `_buildRoot()` without touching the tree.
   When the same rows stand in the same order and nesting, `_patch()` copies the new fields onto the
   rows VS Code already shows and fires only the rows whose label, description, tooltip, icon,
-  context value, URI or command changed (a tooltip alone at most every 30 s, since 0.16.37). A leaf repaint fetches no children, so no bar shows. A
+  context value, URI or command changed (a tooltip alone at most every 30 s, since 0.16.37, and grey text alone at most every 10 s, since 0.16.39). A leaf repaint fetches no children, so no bar shows. A
   row that came, went or moved still gets a root render, which builds the list anew.
 - **Closed sections are stored.** `sectionStore.state.collapsed` (workspace state) lists the
   sections the user closed, written from `onDidCollapseElement` and `onDidExpandElement`. A section
@@ -685,7 +710,7 @@ because each archived chat costs one Claude run.
   what was found, where the digest is, what the run cost.
 - **Tree.** A section's first child is "N open items" (since 0.16.26 below its master chats),
   closed until opened, with one row per item.
-  It is not a chat row: the spinner skips it, a drop on it does nothing, and it has no row key.
+  It is not a chat row: a drop on it does nothing, and it has no row key.
 - **Not done on purpose.** The run writes no file in the project. Up to 0.16.24 it wrote no memory
   note either; since 0.16.25 it saves checked facts (see "Whole chats and their facts").
 - **Tests.** `tests/archiveitemstest.js`; Claude and ssh are stand-in processes.

@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">
   <title>Antigravity on another machine</title>
-  <svg width="16" height="16" viewBox="1 1 14 14"><path fill="#C5C5C5" d="M3 1C1.895 1 1 1.895 1 3V10C1 11.105 1.895 12 3 12H5V14H3.5C3.224 14 3 14.224 3 14.5C3 14.776 3.224 15 3.5 15H12.5C12.776 15 13 14.776 13 14.5C13 14.224 12.776 14 12.5 14H11V12H13C14.105 12 15 11.105 15 10V3C15 1.895 14.105 1 13 1H3ZM10 12V14H6V12H10ZM2 3C2 2.448 2.448 2 3 2H13C13.552 2 14 2.448 14 3V10C14 10.552 13.552 11 13 11H3C2.448 11 2 10.552 2 10V3Z"/></svg>
-  <svg x="3.5" y="1.8" width="9" height="9" viewBox="13 14 86 86"><defs>
+  <rect x="0.5" y="0.5" width="15" height="15" rx="2.5" fill="none" stroke="#C5C5C5"/>
+  <svg x="2" y="2" width="12" height="12" viewBox="13 14 86 86"><defs>
     <linearGradient id="ag" x1="20%" y1="90%" x2="80%" y2="10%">
       <stop offset="0%" stop-color="#4285F4"/>
       <stop offset="52%" stop-color="#34A853"/>

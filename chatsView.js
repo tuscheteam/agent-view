@@ -945,28 +945,17 @@ function liveBackgroundTasks(data, processStartedAt, now = Date.now(), ctx = {})
 // "running", and the first line's prompt text names the agent.
 const SUBAGENT_ACTIVE_MS = 120000;
 
-// Frames of the cli-spinners "dots" set. Child rows draw one as label text
-// so a running agent reads as work in progress; one shared frame index keeps
-// every row in step. A 200 ms timer advances it, with two guards learned the
-// hard way. The 0.13.9 timer fired a refresh for EVERY parent row per 80 ms
-// tick, and that starved VS Code's tree: AsyncDataTree.refreshNode makes a
-// root refresh wait for every in-flight child refresh that intersects it,
-// re-checking after each one resolves — with child refreshes arriving faster
-// than they completed, the root refresh (file watchers, the 45 s sweep)
-// never got a gap, and the panel sat frozen for 10+ minutes while agents
-// finished underneath it. 0.13.10 dropped the timer and advanced the frame
-// once per root render, which starved nothing but crawled — the glyph moved
-// only when a watcher or the sweep happened to fire. So now: each tick
-// repaints the child rows themselves (since 0.16.7; one parent row before),
-// and while a root refresh is pending or the view is hidden the tick fires
-// nothing at all (see spinnerTick).
+// Child rows show this icon while they work. VS Code turns it with CSS, so a
+// row that works needs no repaint. Up to 0.16.38 a 200 ms timer wrote the next
+// frame into every child label, and each of those repaints closed the popup of
+// the row under the mouse.
+const WORKING_ICON = 'loading~spin';
+
 const REFRESH_COALESCE_MS = 120;
 
-const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-const SPINNER_INTERVAL_MS = 200;
 // A requested root refresh that never lands (a throw inside getChildren, a
-// disposed view) would otherwise mute the spinner forever; past this age the
-// pending flag is treated as stale and dropped.
+// disposed view) would otherwise park every later render; past this age the
+// next one goes ahead.
 const ROOT_PENDING_MAX_MS = 10000;
 // Broken-tree watchdog (see rebuildView in register): how long after a root
 // render the child fetches must have arrived, how many silent renders in a row
@@ -976,7 +965,7 @@ const TREE_STRIKES = 2;
 const TREE_REBUILD_GAP_MS = 60000;
 // Row fields an in-place update leaves alone: the row's identity, its place
 // in the tree and whether VS Code shows it open (VS Code keeps that itself).
-const PATCH_KEEP = new Set(['id', 'collapsibleState', 'subagentItems', 'parentItem', 'paintedTooltip', 'tooltipAt']);
+const PATCH_KEEP = new Set(['id', 'collapsibleState', 'subagentItems', 'parentItem', 'paintedTooltip', 'tooltipAt', 'paintedText', 'textAt']);
 // Appended to the id of a row while it has child rows, so VS Code builds the
 // row anew, open, when its first child row appears (see _buildRoot).
 const PARENT_ID_SUFFIX = '#rows';
@@ -984,6 +973,18 @@ const PARENT_ID_SUFFIX = '#rows';
 // transcript write. A row where nothing else changed is repainted for its
 // hover text at most this often.
 const TOOLTIP_REPAINT_MS = 30000;
+// The same for the grey text of a row (time, tokens, cost of a subagent). A
+// repaint in the half second before a popup opens also keeps it from opening,
+// and with one every 2 s about a third of the popups never came.
+const TEXT_REPAINT_MS = 10000;
+// VS Code closes the popup of a row when it repaints the row. It tells an
+// extension when a popup opens (resolveTreeItem) and never when it closes, so
+// the row keeps its text from then on until another popup opens, another tab
+// comes to the front, the window loses the focus, or this time has passed.
+const HOVER_HOLD_MS = 120000;
+// A subagent or background task that comes or goes needs a root render, which
+// repaints every row. While a popup is open it waits this long at most.
+const HOVER_CHILDREN_MS = 30000;
 const tooltipKeyOf = (item) => {
 	const t = item.tooltip;
 	return t && typeof t === 'object' ? `md:${t.value}` : String(t === undefined || t === null ? '' : t);
@@ -1059,7 +1060,7 @@ function metaName(meta) {
 // every turn, so a busy workflow agent reaches tens of megabytes. Reading each
 // one whole on every refresh blocked the extension host for up to 4 s (CPU
 // profiles of 2026-11-30, readSubagentSummary on top), and a refresh that slow
-// left the spinner racing the root render (see spinnerTick). So a summary keeps
+// left the row repaints racing the root render. So a summary keeps
 // its read offset and its tally, and a grown file is read from the offset on.
 // Both live in non-enumerable fields: the parse-state file stores the summary
 // with JSON.stringify, which skips them, so after a reload a changed transcript
@@ -1985,6 +1986,19 @@ function claudeModelName(model) {
 	if (older) return `${word(older[3])} ${older[1]}${older[2] ? `.${older[2]}` : ''}`;
 	return bare.split('/').pop();
 }
+
+// A plain popup text as markdown, line by line.
+function plainHover(text) {
+	const md = new vscode.MarkdownString();
+	text.split('\n').forEach((line, i) => {
+		if (i) md.appendMarkdown('  \n');
+		md.appendText(line);
+	});
+	return md;
+}
+
+// A subagent or a background task of a chat.
+const isChildRow = (it) => it.contextValue === 'subagent' || it.contextValue === 'backgroundTask';
 
 // One more line in the hover text of a row, whichever form it has.
 function addHoverLine(item, text) {
@@ -4379,8 +4393,8 @@ class ChatsProvider {
 		this.codexIcon = vscode.Uri.joinPath(extensionUri, 'resources', 'codex.svg');
 		this.deepseekIcon = vscode.Uri.joinPath(extensionUri, 'resources', 'deepseek.svg');
 		this.antigravityIcon = vscode.Uri.joinPath(extensionUri, 'resources', 'antigravity.svg');
-		// A chat on another machine: the monitor with the logo of its program on
-		// the screen. VS Code draws one 16 px icon per row, so both share it.
+		// A chat on another machine: the logo of its program in a rounded frame.
+		// VS Code draws one 16 px icon per row, so both share it.
 		const remoteIcon = (kind) => ({
 			light: vscode.Uri.joinPath(extensionUri, 'resources', `remote-${kind}-light.svg`),
 			dark: vscode.Uri.joinPath(extensionUri, 'resources', `remote-${kind}-dark.svg`),
@@ -4397,20 +4411,14 @@ class ChatsProvider {
 		// selection is driven from these — see syncSelection() in register().
 		this.items = [];
 		this.itemByTab = new Map();
-		// Shared spinner frame, advanced by the 200 ms tick (spinnerTick).
-		this._spinnerFrame = 0;
-		this._spinnerTimer = null;
-		// The tree view, set by register(): a hidden view gets no ticks.
+		// The row whose popup is open (see HOVER_HOLD_MS): the row, the ids of it
+		// and the rows above it, the rows whose repaint waits, and the timer.
+		this._hover = null;
+		// The tree view, set by register().
 		this.view = null;
 		// register() watches for a broken tree through these (see rebuildView).
 		this.onRootRendered = null;
 		this.onChildrenFetched = null;
-		// True from "a root refresh was requested" until the root getChildren
-		// returned. Ticks stay silent while it is set: a tick's own refresh is
-		// exactly the kind of in-flight work AsyncDataTree makes the root wait
-		// for, and enough of them back to back starve it out entirely.
-		this._rootPending = false;
-		this._rootPendingSince = 0;
 		// _render(): a build in progress, another render asked for meanwhile,
 		// a root render asked of VS Code and not yet fetched, and a root render
 		// requested whatever the comparison says.
@@ -4483,14 +4491,11 @@ class ChatsProvider {
 	}
 
 	refresh(full) {
-		// The one place a render is requested. Marking it before the work
-		// lets spinnerTick yield until the render lands. Calls that arrive
-		// within a moment of each other collapse into one render: a burst of
-		// file events used to queue a render per event, and the tree sat with
-		// its progress bar on while they drained. full asks for a root render
-		// even when no row changed (a new tree view needs its rows).
-		this._rootPending = true;
-		this._rootPendingSince = Date.now();
+		// The one place a render is requested. Calls that arrive within a moment
+		// of each other collapse into one render: a burst of file events used to
+		// queue a render per event, and the tree sat with its progress bar on
+		// while they drained. full asks for a root render even when no row
+		// changed (a new tree view needs its rows).
 		if (full) this._fullRender = true;
 		if (this._refreshTimer) return;
 		this._refreshTimer = setTimeout(() => {
@@ -4503,70 +4508,68 @@ class ChatsProvider {
 		}, REFRESH_COALESCE_MS);
 	}
 
-	// Advance the shared frame, rewrite every running child label in place and
-	// repaint those child rows: leaves, never a parent. A bare fire() would
-	// re-read every transcript five times a second. Up to 0.16.6 each tick
-	// repainted one parent row, which makes VS Code fetch that row's children
-	// again; a leaf repaint creates and removes no rows at all, so it is the
-	// smallest change the tree can be asked for. (It was not shown to cause the
-	// broken-tree state of 2026-11: VS Code 1.147 queues every repaint behind
-	// the previous one. See rebuildView() in register() for that.) Ticks stay
-	// silent while a root render is pending and while the view is hidden.
-	spinnerTick() {
-		this._spinnerFrame = (this._spinnerFrame + 1) % SPINNER_FRAMES.length;
-		const frame = SPINNER_FRAMES[this._spinnerFrame];
-		const leaves = [];
-		const visit = (item) => {
-			// A section holds chat rows, not subagents: visit the rows inside it.
-			if (item.sectionId) { for (const child of item.subagentItems || []) visit(child); return; }
-			// Open items are a list, not work in progress: nothing spins there.
-			if (item.contextValue === 'openItems') return;
-			for (const child of item.subagentItems || []) {
-				// A stalled task keeps its pause mark and does not spin.
-				if (child.stalled) continue;
-				child.label = `${frame} ${child.baseLabel}`;
-				leaves.push(child);
-			}
-		};
-		for (const item of this.items) visit(item);
-		if (this._rootPending && Date.now() - this._rootPendingSince > ROOT_PENDING_MAX_MS) {
-			this._rootPending = false;
-			if (this.log) this.log('spinner: root refresh watchdog cleared');
-		}
-		if (this._rootPending || !leaves.length) return;
-		if (this.view && this.view.visible === false) return;
-		this._onDidChangeTreeData.fire(leaves);
+	// VS Code asks this when the popup of a row opens (once per paint of the
+	// row). The popup text is on the row already; the question itself says that
+	// the mouse rests there, so the row and the rows above it keep still. A
+	// click on a section asks the same, so rows that only group are left out.
+	resolveTreeItem(item, element) {
+		if (element.command || isChildRow(element)) this._holdRow(element);
+		// A row without a popup text shows its name.
+		if (item.tooltip === undefined) item.tooltip = item.label && typeof item.label === 'object' ? item.label.label : item.label;
+		return item;
 	}
 
-	// Called after every root render: the interval runs only while a child
-	// row is on screen, so an idle tree costs nothing.
-	updateSpinner() {
-		// A section holds chats, not subagents: counting it would run the
-		// timer for a list that has nothing to animate.
-		const parents = [];
-		const visit = (item) => {
-			if (item.sectionId) { for (const child of item.subagentItems || []) visit(child); return; }
-			if (item.contextValue === 'openItems') return;
-			if (item.subagentItems && item.subagentItems.length) parents.push(item);
-		};
-		for (const item of this.items) visit(item);
-		const rows = parents.length;
-		if (rows && !this._spinnerTimer) {
-			this._spinnerTimer = setInterval(() => this.spinnerTick(), SPINNER_INTERVAL_MS);
-			if (this.log) this.log(`spinner on: ${rows} row(s)`);
-		} else if (!rows) {
-			this.stopSpinner();
-		}
+	_holdRow(row) {
+		const last = this._hover;
+		if (last && last.row === row) return;
+		const ids = new Set();
+		for (let at = row, n = 0; at && n < 50; at = at.parentItem, n++) ids.add(at.id);
+		const hover = { row, ids, at: Date.now(), late: new Set(), childrenLate: false, timer: setTimeout(() => this.releaseHover(), HOVER_HOLD_MS) };
+		if (typeof hover.timer.unref === 'function') hover.timer.unref();
+		const freed = this._endHover();
+		this._hover = hover;
+		// The next popup does not extend the wait of a child row.
+		if (last && last.childrenLate) Object.assign(hover, { at: last.at, childrenLate: true });
+		// A row above the new one stays still: its repaint would redraw the rows
+		// below it too.
+		for (const it of freed) if (ids.has(it.id)) hover.late.add(it);
+		this._repaintRows(freed.filter((it) => !ids.has(it.id)));
 	}
 
-	stopSpinner() {
-		if (!this._spinnerTimer) return;
-		clearInterval(this._spinnerTimer);
-		this._spinnerTimer = null;
-		if (this.log) this.log('spinner off');
+	// Ends the hold. -> the rows to repaint: those that waited, and the row
+	// itself, because VS Code asks again only for a freshly painted row.
+	_endHover() {
+		const hover = this._hover;
+		if (!hover) return [];
+		this._hover = null;
+		clearTimeout(hover.timer);
+		return [...hover.late.add(hover.row)];
 	}
 
-	getTreeItem(element) { return element; }
+	releaseHover() {
+		const childrenLate = this._hover && this._hover.childrenLate;
+		this._repaintRows(this._endHover());
+		if (childrenLate) this.refresh();
+	}
+
+	_markPainted(row, at = Date.now()) {
+		row.paintedText = row.description;
+		row.textAt = at;
+		row.paintedTooltip = tooltipKeyOf(row);
+		row.tooltipAt = at;
+	}
+
+	_repaintRows(rows) {
+		if (!rows.length) return;
+		for (const it of rows) this._markPainted(it);
+		this._onDidChangeTreeData.fire(rows);
+	}
+
+	// VS Code reports an opening popup (resolveTreeItem) for markdown texts only.
+	getTreeItem(element) {
+		if (typeof element.tooltip !== 'string' || !element.tooltip) return element;
+		return Object.create(element, { tooltip: { value: plainHover(element.tooltip), writable: true, enumerable: true } });
+	}
 
 	// Drag a chat onto a section to file it there. VS Code puts the dragged
 	// elements on the transfer under the tree's own mime type, whose spelling
@@ -4683,14 +4686,6 @@ class ChatsProvider {
 			return element.subagentItems || [];
 		}
 
-		// Root render underway: a spinner tick that fired now would hand
-		// AsyncDataTree another child refresh to wait on, so ticks go silent
-		// until this pass returns. Set here as well as in refresh(), because
-		// VS Code also calls the root getChildren on its own — view reveal,
-		// collapse-state changes — with no fire() beforehand.
-		this._rootPending = true;
-		this._rootPendingSince = Date.now();
-
 		// VS Code keeps only the root fetch that started last; an older one
 		// that finishes later must not replace the rows on screen.
 		const seq = ++this._rootSeq;
@@ -4701,7 +4696,6 @@ class ChatsProvider {
 			// A failed root fetch must not park later renders behind it.
 			if (seq === this._rootSeq) {
 				this._awaitingRoot = false;
-				this._rootPending = false;
 				this._afterRender();
 			}
 			throw err;
@@ -5252,13 +5246,12 @@ class ChatsProvider {
 
 	// A new root list: VS Code replaces every row.
 	_commitRoot(built) {
+		this._endHover();
 		this.renderStats.root += 1;
 		this.items = built.items;
 		this._applyTables(built, (item) => item);
 		this._awaitingRoot = false;
 		this._onDidRender.fire();
-		this._rootPending = false;
-		this.updateSpinner();
 		if (this.onRootRendered) this.onRootRendered(this.items);
 		this._afterRender();
 		return this.items;
@@ -5328,8 +5321,6 @@ class ChatsProvider {
 			this.renderStats.repainted += patch.changed.length;
 			this._applyTables(built, (item) => patch.pairs.get(item) || item);
 			this._onDidRender.fire();
-			this._rootPending = false;
-			this.updateSpinner();
 			if (patch.changed.length) this._onDidChangeTreeData.fire(patch.changed);
 		}
 		this._afterRender();
@@ -5349,41 +5340,83 @@ class ChatsProvider {
 		this.refresh();
 	}
 
+	// The child rows of a chat (subagents, background tasks) come sorted by
+	// their last write, so two that work swap places every few seconds. They
+	// keep the order on screen, and while a popup is open also their number.
+	_keepChildren(oldList, newList) {
+		const hover = this._hover && Date.now() - this._hover.at < HOVER_CHILDREN_MS ? this._hover : null;
+		// A chat has another id while it has child rows (PARENT_ID_SUFFIX).
+		const idOf = (it) => String(it.id).replace(PARENT_ID_SUFFIX, '');
+		const olds = new Map(oldList.map((it) => [idOf(it), it]));
+		for (const n of newList) {
+			const o = olds.get(idOf(n));
+			if (!o) continue;
+			const was = o.subagentItems || [];
+			const now = n.subagentItems || [];
+			const first = was[0] || now[0];
+			if (!first) continue;
+			if (!isChildRow(first)) { this._keepChildren(was, now); continue; }
+			const fresh = new Map(now.map((it) => [it.id, it]));
+			const same = fresh.size === was.length && was.every((it) => fresh.has(it.id));
+			if (!same && !hover) continue;
+			if (!same) {
+				hover.childrenLate = true;
+				n.id = o.id;
+				n.collapsibleState = o.collapsibleState;
+				n.expandable = o.expandable;
+			}
+			n.subagentItems = was.map((it) => fresh.get(it.id) || it);
+		}
+	}
+
 	// Copies a fresh build onto the rows on screen when both have the same
 	// rows in the same places (ids, order, nesting, expandable or not).
 	// Returns null otherwise. changed lists the rows whose visible fields
 	// differ, also inside a closed section: VS Code keeps those rows and
 	// shows them as they were when the section opens again, so they must be
 	// repainted too. A row the tree does not hold is dropped by VS Code.
-	// A row where only the hover text changed waits until its last repaint is
-	// TOOLTIP_REPAINT_MS old; _tooltipTimer brings the text that waits.
+	// A row where only the grey text or the hover text changed waits until its
+	// last repaint is TEXT_REPAINT_MS or TOOLTIP_REPAINT_MS old; _tooltipTimer
+	// brings the text that waits. The row whose popup is open waits until the
+	// popup is gone. A change of name, icon or menu shows at once.
 	_patch(oldList, newList) {
+		this._keepChildren(oldList, newList);
 		const shape = (list) => (list || []).map((it) => `${it.id}${it.collapsibleState ? '+' : '-'}(${shape(it.subagentItems)})`).join(',');
 		if (!oldList.length || shape(oldList) !== shape(newList)) return null;
 		const pairs = new Map();
 		const changed = [];
 		const at = Date.now();
-		let wait = 0;
+		let wait = Infinity;
+		const hover = this._hover;
 		const walk = (olds, news) => {
 			olds.forEach((o, i) => {
 				const n = news[i];
 				pairs.set(n, o);
 				const before = visibleKeyOf(o);
-				if (o.paintedTooltip === undefined) o.paintedTooltip = tooltipKeyOf(o);
+				const greyText = o.description;
+				if (o.paintedTooltip === undefined) { o.paintedTooltip = tooltipKeyOf(o); o.paintedText = greyText; }
 				for (const k of Object.keys(o)) if (!PATCH_KEEP.has(k) && !Object.prototype.hasOwnProperty.call(n, k)) delete o[k];
 				for (const k of Object.keys(n)) if (!PATCH_KEEP.has(k)) o[k] = n[k];
-				const tooltip = tooltipKeyOf(o);
-				const due = (o.tooltipAt || 0) + TOOLTIP_REPAINT_MS - at;
-				if (visibleKeyOf(o) !== before || (tooltip !== o.paintedTooltip && due <= 0)) {
-					o.paintedTooltip = tooltip;
-					o.tooltipAt = at;
+				const newText = o.description !== o.paintedText;
+				const newTooltip = tooltipKeyOf(o) !== o.paintedTooltip;
+				const due = Math.min(newText ? (o.textAt || 0) + TEXT_REPAINT_MS : Infinity, newTooltip ? (o.tooltipAt || 0) + TOOLTIP_REPAINT_MS : Infinity) - at;
+				if (visibleKeyOf({ ...o, description: greyText }) !== before || (due <= 0 && !(hover && hover.ids.has(o.id)))) {
+					this._markPainted(o, at);
 					changed.push(o);
-				} else if (tooltip !== o.paintedTooltip) wait = wait ? Math.min(wait, due) : due;
+				} else if (hover && hover.ids.has(o.id)) {
+					if (newText || newTooltip) hover.late.add(o);
+				} else wait = Math.min(wait, due);
 				walk(o.subagentItems || [], n.subagentItems || []);
 			});
 		};
 		walk(oldList, newList);
-		if (wait && !this._tooltipTimer) {
+		// A repaint of the row or of one above it closed the popup.
+		if (hover && changed.some((it) => hover.ids.has(it.id))) {
+			for (const it of this._endHover()) if (!changed.includes(it)) { this._markPainted(it, at); changed.push(it); }
+			if (hover.childrenLate) wait = 0;
+		} else if (hover && hover.childrenLate) wait = Math.min(wait, Math.max(0, hover.at + HOVER_CHILDREN_MS - at));
+		if (this._tooltipTimer) { clearTimeout(this._tooltipTimer); this._tooltipTimer = null; }
+		if (wait < Infinity) {
 			this._tooltipTimer = setTimeout(() => { this._tooltipTimer = null; this.refresh(); }, wait + 50);
 			if (typeof this._tooltipTimer.unref === 'function') this._tooltipTimer.unref();
 		}
@@ -5495,8 +5528,8 @@ class ChatsProvider {
 		if (allSubs.length) {
 			item.subagentItems = allSubs.map((sub) => {
 				const label = sub.isXprov ? (sub.name || 'claude -p') : sub.name;
-				const child = new vscode.TreeItem(`${SPINNER_FRAMES[this._spinnerFrame]} ${label}`, vscode.TreeItemCollapsibleState.None);
-				child.baseLabel = label;
+				const child = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.None);
+				child.iconPath = new vscode.ThemeIcon(WORKING_ICON);
 				child.id = sub.isXprov ? `${item.id}:xprov:${sub.id}` : `${item.id}:agent:${sub.id}`;
 				child.parentItem = item;
 				child.contextValue = 'subagent';
@@ -5512,6 +5545,7 @@ class ChatsProvider {
 					child.tooltip = xmd;
 				} else {
 					child.description = [sub.model, sub.tokens ? `${formatTokens(sub.tokens)} tok` : null, formatAge(sub.lastActivity)].filter(Boolean).join(' · ');
+					child.tooltip = `${sub.name} — Codex subagent of this thread. The row disappears once its thread is idle for 2 minutes.`;
 				}
 				return child;
 			});
@@ -5648,8 +5682,8 @@ class ChatsProvider {
 
 		if (hasSubs) {
 			item.subagentItems = subs.map((sub) => {
-				const child = new vscode.TreeItem(`${SPINNER_FRAMES[this._spinnerFrame]} ${sub.name}`, vscode.TreeItemCollapsibleState.None);
-				child.baseLabel = sub.name;
+				const child = new vscode.TreeItem(sub.name, vscode.TreeItemCollapsibleState.None);
+				child.iconPath = new vscode.ThemeIcon(WORKING_ICON);
 				child.id = `${item.id}:agent:${sub.id}`;
 				child.parentItem = item;
 				child.contextValue = 'subagent';
@@ -5731,8 +5765,8 @@ class ChatsProvider {
 		if (allSubs.length) {
 			item.subagentItems = allSubs.map((sub) => {
 				const label = sub.isXprov ? (sub.name || 'claude -p') : sub.name;
-				const child = new vscode.TreeItem(`${SPINNER_FRAMES[this._spinnerFrame]} ${label}`, vscode.TreeItemCollapsibleState.None);
-				child.baseLabel = label;
+				const child = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.None);
+				child.iconPath = new vscode.ThemeIcon(WORKING_ICON);
 				child.id = sub.isXprov ? `${item.id}:xprov:${sub.id}` : `${item.id}:agent:${sub.id}`;
 				child.parentItem = item;
 				child.contextValue = 'subagent';
@@ -5790,8 +5824,8 @@ class ChatsProvider {
 			if (subs) {
 				for (const sub of subs) {
 					const name = sub.name || `agent ${sub.id.slice(0, 8)}`;
-					const child = new vscode.TreeItem(`${SPINNER_FRAMES[this._spinnerFrame]} ${name}`, vscode.TreeItemCollapsibleState.None);
-					child.baseLabel = name;
+					const child = new vscode.TreeItem(name, vscode.TreeItemCollapsibleState.None);
+					child.iconPath = new vscode.ThemeIcon(WORKING_ICON);
 					child.contextValue = 'subagent';
 					const rowModel = sub.model || sub.metaModel;
 					const rowTokens = sub.totals.input + sub.totals.cacheRead
@@ -5823,8 +5857,8 @@ class ChatsProvider {
 			}
 			for (const xsub of xprovSubs) {
 				const xname = xsub.name || 'codex exec';
-				const xchild = new vscode.TreeItem(`${SPINNER_FRAMES[this._spinnerFrame]} ${xname}`, vscode.TreeItemCollapsibleState.None);
-				xchild.baseLabel = xname;
+				const xchild = new vscode.TreeItem(xname, vscode.TreeItemCollapsibleState.None);
+				xchild.iconPath = new vscode.ThemeIcon(WORKING_ICON);
 				xchild.contextValue = 'subagent';
 				xchild.description = [
 					xsub.model || null,
@@ -5848,14 +5882,12 @@ class ChatsProvider {
 			for (const task of tasks) {
 				const quiet = taskQuietFor(task, data && data.sessionId, now);
 				const stalled = quiet > TASK_QUIET_MS;
-				const icon = stalled ? '⏸' : SPINNER_FRAMES[this._spinnerFrame];
-				const tchild = new vscode.TreeItem(`${icon} ${task.label}`, vscode.TreeItemCollapsibleState.None);
-				tchild.baseLabel = task.label;
+				const tchild = new vscode.TreeItem(task.label, vscode.TreeItemCollapsibleState.None);
 				tchild.stalled = stalled;
 				tchild.contextValue = 'backgroundTask';
 				tchild.description = [`${task.kind} · ${formatSpan(now - task.startedAt)}`,
 					stalled ? `no output ${formatSpan(quiet)}` : null].filter(Boolean).join(' · ');
-				if (stalled) tchild.iconPath = new vscode.ThemeIcon('debug-pause');
+				tchild.iconPath = new vscode.ThemeIcon(stalled ? 'debug-pause' : WORKING_ICON);
 				const tmd = new vscode.MarkdownString();
 				tmd.appendMarkdown(`**${task.label}** _(background ${task.kind})_\n\n`);
 				tmd.appendMarkdown(`| | |\n|---|---|\n`);
@@ -5937,22 +5969,21 @@ class ChatsProvider {
 		if (switchedKind) md.appendMarkdown(`| Last reply | \`${data.model}\` |\n`);
 		if (working) md.appendMarkdown(`| Working now | ${working} |\n`);
 		if (row.inSide) md.appendMarkdown(`| Place | side panel |\n`);
-		if (worked) md.appendMarkdown(`| ${live ? 'Turn so far' : 'Last turn'} | ${worked} |\n`);
-		md.appendMarkdown(`| Last activity | ${formatAge(data.lastActivity)} |\n`);
+		// VS Code cuts a popup at half the window height and an extension cannot
+		// raise that, so values that belong together share a line.
+		md.appendMarkdown(`| ${worked ? `${live ? 'Turn so far' : 'Last turn'} · last activity | ${worked} · ` : 'Last activity | '}${formatAge(data.lastActivity)} |\n`);
 		md.appendMarkdown(`| Context in play | ${data.contextTokens.toLocaleString()} / ${data.contextLimit.toLocaleString()} (${pct}%) |\n`);
 		md.appendMarkdown(`| Assistant turns | ${data.messages.toLocaleString()} |\n`);
-		md.appendMarkdown(`| Input | ${data.totals.input.toLocaleString()} |\n`);
-		md.appendMarkdown(`| Output | ${data.totals.output.toLocaleString()} |\n`);
+		md.appendMarkdown(`| Input · output | ${data.totals.input.toLocaleString()} · ${data.totals.output.toLocaleString()} |\n`);
 		md.appendMarkdown(`| Cache read | ${data.totals.cacheRead.toLocaleString()} |\n`);
-		md.appendMarkdown(`| Cache write 5m | ${data.totals.write5m.toLocaleString()} |\n`);
-		md.appendMarkdown(`| Cache write 1h | ${data.totals.write1h.toLocaleString()} |\n`);
+		md.appendMarkdown(`| Cache write 5m · 1h | ${data.totals.write5m.toLocaleString()} · ${data.totals.write1h.toLocaleString()} |\n`);
 		md.appendMarkdown(`| Tokens billed | ${billed.toLocaleString()} |\n`);
 		md.appendMarkdown(`| This chat | ${formatCost(data.cost)} |\n`);
 		if (subagents.all.length) {
 			md.appendMarkdown(`| Subagents (${subagents.all.length}, ${subagents.messages} turns) | ${formatCost(subagents.cost)} |\n`);
 		}
 		md.appendMarkdown(`| API-equivalent cost | **${formatCost(totalCost)}** |\n\n`);
-		md.appendMarkdown(`_Cost is what these tokens would bill at list API rates: cache reads at 0.025x to 0.1x input, depending on the model, writes at 1.25x (5m) / 2x (1h). A Claude subscription is not billed this way._`);
+		md.appendMarkdown(`_Cost at API list prices: cache reads 0.025x to 0.1x input by model, writes 1.25x (5m) / 2x (1h). A Claude subscription is not billed this way._`);
 		if (restarted && routed(data.model) && !samePickerModel(nowModel, data.model)) {
 			// The menu row's id keeps the "[1m]" suffix, and with it the 1M window.
 			const id = pickerModelIds().find((m) => samePickerModel(m, data.model)) || data.model;
@@ -6364,7 +6395,7 @@ function register(context, remote = null) {
 	} catch (_) { /* still readable on the sweep */ }
 
 	// A finished subagent stops writing, which means no event ever fires to
-	// clear its spinner — sweep on a timer, but only while spinners are up.
+	// take its row away — sweep on a timer, but only while such rows are up.
 	const sweep = setInterval(() => {
 		if (provider.hasRunningSubagents) provider.refresh();
 	}, 45000);
@@ -7770,6 +7801,13 @@ function register(context, remote = null) {
 			{ dispose: () => { clearInterval(saveTimer); clearTimeout(afterClose); } });
 	}
 
+	const inFront = () => (vscode.window.tabGroups.activeTabGroup || {}).activeTab;
+	let frontTab = inFront();
+	const onFrontTab = () => {
+		if (inFront() === frontTab) return;
+		frontTab = inFront();
+		provider.releaseHover();
+	};
 	context.subscriptions.push(
 		{ dispose: () => { requests.dispose(); if (healTimer) clearInterval(healTimer); } },
 		output,
@@ -8574,12 +8612,17 @@ function register(context, remote = null) {
 		// instant — the 1.5s transcript debounce is for file writes, not clicks.
 		vscode.window.tabGroups.onDidChangeTabs(() => provider.refresh()),
 		vscode.window.onDidChangeWindowState(() => provider.refresh()),
+		// Another tab in front, or another program: no popup is open any more. A
+		// tab event also comes when a working chat changes its title.
+		vscode.window.tabGroups.onDidChangeTabs(onFrontTab),
+		vscode.window.tabGroups.onDidChangeTabGroups(onFrontTab),
+		vscode.window.onDidChangeWindowState((e) => { if (e && !e.focused) provider.releaseHover(); }),
 		// A tool's item that came while this window was in the back comes now.
 		vscode.window.onDidChangeWindowState((e) => {
 			if (!e || !e.focused || !openItemsWatcher) return;
 			try { notifyToolItems(); } catch (err) { log(`archive: notification failed: ${err && err.message ? err.message : err}`); }
 		}),
-		{ dispose: () => { pendingSections.clear(); if (pending) clearTimeout(pending); clearInterval(sweep); clearInterval(agySweep); clearInterval(usageTick); clearInterval(renderLog); clearInterval(archiveTick); if (openItemsTimer) clearTimeout(openItemsTimer); if (provider._parkTimer) clearTimeout(provider._parkTimer); leaderboard.dispose(); provider.stopSpinner(); watchers.forEach((w) => w.close()); accountWatchers.forEach((w) => w.close()); if (accountsDebounce) clearTimeout(accountsDebounce); } }
+		{ dispose: () => { pendingSections.clear(); if (pending) clearTimeout(pending); clearInterval(sweep); clearInterval(agySweep); clearInterval(usageTick); clearInterval(renderLog); clearInterval(archiveTick); if (openItemsTimer) clearTimeout(openItemsTimer); if (provider._parkTimer) clearTimeout(provider._parkTimer); leaderboard.dispose(); provider._endHover(); watchers.forEach((w) => w.close()); accountWatchers.forEach((w) => w.close()); if (accountsDebounce) clearTimeout(accountsDebounce); } }
 	);
 	return { log, beforeWindowGoes: () => (resume ? resume.flush() : undefined) };
 }
